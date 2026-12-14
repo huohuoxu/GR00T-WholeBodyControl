@@ -67,7 +67,7 @@ instance/
 .scrapy
 
 # Sphinx documentation
-data/
+/data/
 
 # PyBuilder
 .pybuilder/
@@ -206,7 +206,7 @@ xrobotoolkit_sdk.cpython-*-*-*.so
 teleop_vids/
 *.code-workspace
 # Motion/training data (large local datasets, not tracked in git)
-data/
+/data/
 bones_seed_smpl/
 sonic_release/
 # Training output logs
@@ -219,3 +219,7 @@ models/
 # Downloaded from HuggingFace (hf download)
 sample_data/
 sonic_release/
+low_latency/
+sonic_v1_1/
+gear_sonic_deploy/policy/low_latency/
+gear_sonic_deploy/policy/sonic_v1_1/

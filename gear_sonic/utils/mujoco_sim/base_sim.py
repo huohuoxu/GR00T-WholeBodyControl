@@ -22,6 +22,13 @@ from scipy.spatial.transform import Rotation
 from unitree_sdk2py.core.channel import ChannelFactoryInitialize
 
 from gear_sonic.utils.mujoco_sim.metric_utils import check_contact, check_height
+from gear_sonic.utils.mujoco_sim.revo2_hand_bridge import (
+    REVO2_ACTIVE_SUFFIXES,
+    REVO2_ALL_SUFFIXES,
+    REVO2_TOUCH_SENSORS,
+    REVO2_UPPER_LIMITS,
+    Revo2HandZmqBridge,
+)
 from gear_sonic.utils.mujoco_sim.sim_utils import get_subtree_body_names
 from gear_sonic.utils.mujoco_sim.unitree_sdk2py_bridge import ElasticBand, UnitreeSdk2Bridge
 from gear_sonic.utils.mujoco_sim.robot import Robot
@@ -59,9 +66,15 @@ class DefaultEnv:
 
         self.reward_lock = Lock()
         self.unitree_bridge = None
+        self.hand_type = self.config.get("HAND_TYPE", "dex3")
+        self.revo2_bridge = None
         self.onscreen = onscreen
 
         self.init_scene()
+        if self.hand_type == "revo2":
+            self.revo2_bridge = Revo2HandZmqBridge(
+                port=int(self.config.get("REVO2_ZMQ_PORT", 5560))
+            )
         self.last_reward = 0
 
         self.offscreen = offscreen
@@ -234,18 +247,79 @@ class DefaultEnv:
                 ]
             ):
                 self.body_joint_index.append(i)
-            elif "left_hand" in name:
+            elif self.hand_type != "revo2" and "left_hand" in name:
                 self.left_hand_index.append(i)
-            elif "right_hand" in name:
+            elif self.hand_type != "revo2" and "right_hand" in name:
                 self.right_hand_index.append(i)
+
+        if self.hand_type == "revo2":
+            self.left_hand_index = [
+                mujoco.mj_name2id(self.mj_model, mujoco.mjtObj.mjOBJ_JOINT, f"left_{s}")
+                for s in REVO2_ACTIVE_SUFFIXES
+            ]
+            self.right_hand_index = [
+                mujoco.mj_name2id(self.mj_model, mujoco.mjtObj.mjOBJ_JOINT, f"right_{s}")
+                for s in REVO2_ACTIVE_SUFFIXES
+            ]
+            self.left_hand_all_qpos = [
+                (
+                    f"left_{s}",
+                    int(
+                        self.mj_model.jnt_qposadr[
+                            mujoco.mj_name2id(self.mj_model, mujoco.mjtObj.mjOBJ_JOINT, f"left_{s}")
+                        ]
+                    ),
+                )
+                for s in REVO2_ALL_SUFFIXES
+            ]
+            self.right_hand_all_qpos = [
+                (
+                    f"right_{s}",
+                    int(
+                        self.mj_model.jnt_qposadr[
+                            mujoco.mj_name2id(
+                                self.mj_model, mujoco.mjtObj.mjOBJ_JOINT, f"right_{s}"
+                            )
+                        ]
+                    ),
+                )
+                for s in REVO2_ALL_SUFFIXES
+            ]
+            self.revo2_touch_sensor_adrs = {}
+            for sname in REVO2_TOUCH_SENSORS:
+                sid = mujoco.mj_name2id(self.mj_model, mujoco.mjtObj.mjOBJ_SENSOR, sname)
+                if sid != -1:
+                    self.revo2_touch_sensor_adrs[sname] = int(self.mj_model.sensor_adr[sid])
 
         assert len(self.body_joint_index) == self.robot.NUM_JOINTS
         assert len(self.left_hand_index) == self.robot.NUM_HAND_JOINTS
         assert len(self.right_hand_index) == self.robot.NUM_HAND_JOINTS
 
-        self.body_joint_index = np.array(self.body_joint_index)
-        self.left_hand_index = np.array(self.left_hand_index)
-        self.right_hand_index = np.array(self.right_hand_index)
+        self.body_joint_index = np.array(self.body_joint_index, dtype=int)
+        self.left_hand_index = np.array(self.left_hand_index, dtype=int)
+        self.right_hand_index = np.array(self.right_hand_index, dtype=int)
+
+        # Native MuJoCo qpos/dof/actuator address maps (supports passive mimic joints cleanly)
+        joint_to_act = {
+            int(self.mj_model.actuator_trnid[a, 0]): a
+            for a in range(self.mj_model.nu)
+            if self.mj_model.actuator_trntype[a] == mujoco.mjtTrn.mjTRN_JOINT
+        }
+        self.body_qpos_adr = self.mj_model.jnt_qposadr[self.body_joint_index]
+        self.body_dof_adr = self.mj_model.jnt_dofadr[self.body_joint_index]
+        self.body_act_index = np.array([joint_to_act[int(j)] for j in self.body_joint_index], dtype=int)
+
+        if self.num_hand_dof > 0:
+            self.left_hand_qpos_adr = self.mj_model.jnt_qposadr[self.left_hand_index]
+            self.left_hand_dof_adr = self.mj_model.jnt_dofadr[self.left_hand_index]
+            self.left_hand_act_index = np.array(
+                [joint_to_act[int(j)] for j in self.left_hand_index], dtype=int
+            )
+            self.right_hand_qpos_adr = self.mj_model.jnt_qposadr[self.right_hand_index]
+            self.right_hand_dof_adr = self.mj_model.jnt_dofadr[self.right_hand_index]
+            self.right_hand_act_index = np.array(
+                [joint_to_act[int(j)] for j in self.right_hand_index], dtype=int
+            )
 
     def init_renderers(self):
         self.renderers = {}
@@ -277,12 +351,12 @@ class DefaultEnv:
                         + self.unitree_bridge.low_cmd.motor_cmd[i].kp
                         * (
                             self.unitree_bridge.low_cmd.motor_cmd[i].q
-                            - self.mj_data.qpos[self.body_joint_index[i] + self.qpos_offset - 1]
+                            - self.mj_data.qpos[self.body_qpos_adr[i]]
                         )
                         + self.unitree_bridge.low_cmd.motor_cmd[i].kd
                         * (
                             self.unitree_bridge.low_cmd.motor_cmd[i].dq
-                            - self.mj_data.qvel[self.body_joint_index[i] + self.qvel_offset - 1]
+                            - self.mj_data.qvel[self.body_dof_adr[i]]
                         )
                     )
         return body_torques
@@ -298,6 +372,34 @@ class DefaultEnv:
         return self.mj_data.qvel[:6]
 
     def compute_hand_torques(self) -> np.ndarray:
+        if self.hand_type == "revo2":
+            # Revo2 uses built-in MuJoCo <position> actuators: ctrl is target angle in [0, upper] rad
+            left_tgt = np.zeros(self.num_hand_dof)
+            right_tgt = np.zeros(self.num_hand_dof)
+            has_zmq = False
+            if self.revo2_bridge is not None:
+                left_tgt, right_tgt, has_zmq = self.revo2_bridge.get_targets()
+            if not has_zmq and self.unitree_bridge is not None:
+                if self.unitree_bridge.left_hand_cmd_received:
+                    left_tgt = np.clip(
+                        [
+                            self.unitree_bridge.left_hand_cmd.motor_cmd[i].q
+                            for i in range(self.num_hand_dof)
+                        ],
+                        0.0,
+                        REVO2_UPPER_LIMITS,
+                    )
+                if self.unitree_bridge.right_hand_cmd_received:
+                    right_tgt = np.clip(
+                        [
+                            self.unitree_bridge.right_hand_cmd.motor_cmd[i].q
+                            for i in range(self.num_hand_dof)
+                        ],
+                        0.0,
+                        REVO2_UPPER_LIMITS,
+                    )
+            return np.concatenate((left_tgt, right_tgt))
+
         left_hand_torques = np.zeros(self.num_hand_dof)
         right_hand_torques = np.zeros(self.num_hand_dof)
         if self.unitree_bridge is not None and self.unitree_bridge.low_cmd:
@@ -307,12 +409,12 @@ class DefaultEnv:
                     + self.unitree_bridge.left_hand_cmd.motor_cmd[i].kp
                     * (
                         self.unitree_bridge.left_hand_cmd.motor_cmd[i].q
-                        - self.mj_data.qpos[self.left_hand_index[i] + self.qpos_offset - 1]
+                        - self.mj_data.qpos[self.left_hand_qpos_adr[i]]
                     )
                     + self.unitree_bridge.left_hand_cmd.motor_cmd[i].kd
                     * (
                         self.unitree_bridge.left_hand_cmd.motor_cmd[i].dq
-                        - self.mj_data.qvel[self.left_hand_index[i] + self.qvel_offset - 1]
+                        - self.mj_data.qvel[self.left_hand_dof_adr[i]]
                     )
                 )
                 right_hand_torques[i] = (
@@ -320,12 +422,12 @@ class DefaultEnv:
                     + self.unitree_bridge.right_hand_cmd.motor_cmd[i].kp
                     * (
                         self.unitree_bridge.right_hand_cmd.motor_cmd[i].q
-                        - self.mj_data.qpos[self.right_hand_index[i] + self.qpos_offset - 1]
+                        - self.mj_data.qpos[self.right_hand_qpos_adr[i]]
                     )
                     + self.unitree_bridge.right_hand_cmd.motor_cmd[i].kd
                     * (
                         self.unitree_bridge.right_hand_cmd.motor_cmd[i].dq
-                        - self.mj_data.qvel[self.right_hand_index[i] + self.qvel_offset - 1]
+                        - self.mj_data.qvel[self.right_hand_dof_adr[i]]
                     )
                 )
         return np.concatenate((left_hand_torques, right_hand_torques))
@@ -370,27 +472,47 @@ class DefaultEnv:
         )
         obs["secondary_imu_vel"] = pose[7:13]
 
-        obs["body_q"] = self.mj_data.qpos[self.body_joint_index + 7 - 1]
-        obs["body_dq"] = self.mj_data.qvel[self.body_joint_index + 6 - 1]
-        obs["body_ddq"] = self.mj_data.qacc[self.body_joint_index + 6 - 1]
-        obs["body_tau_est"] = self.mj_data.actuator_force[self.body_joint_index - 1]
+        obs["body_q"] = self.mj_data.qpos[self.body_qpos_adr]
+        obs["body_dq"] = self.mj_data.qvel[self.body_dof_adr]
+        obs["body_ddq"] = self.mj_data.qacc[self.body_dof_adr]
+        obs["body_tau_est"] = self.mj_data.actuator_force[self.body_act_index]
         if self.num_hand_dof > 0:
-            obs["left_hand_q"] = self.mj_data.qpos[self.left_hand_index + self.qpos_offset - 1]
-            obs["left_hand_dq"] = self.mj_data.qvel[self.left_hand_index + self.qvel_offset - 1]
-            obs["left_hand_ddq"] = self.mj_data.qacc[self.left_hand_index + self.qvel_offset - 1]
-            obs["left_hand_tau_est"] = self.mj_data.actuator_force[self.left_hand_index - 1]
-            obs["right_hand_q"] = self.mj_data.qpos[self.right_hand_index + self.qpos_offset - 1]
-            obs["right_hand_dq"] = self.mj_data.qvel[self.right_hand_index + self.qvel_offset - 1]
-            obs["right_hand_ddq"] = self.mj_data.qacc[self.right_hand_index + self.qvel_offset - 1]
-            obs["right_hand_tau_est"] = self.mj_data.actuator_force[self.right_hand_index - 1]
+            obs["left_hand_q"] = self.mj_data.qpos[self.left_hand_qpos_adr]
+            obs["left_hand_dq"] = self.mj_data.qvel[self.left_hand_dof_adr]
+            obs["left_hand_ddq"] = self.mj_data.qacc[self.left_hand_dof_adr]
+            obs["left_hand_tau_est"] = self.mj_data.actuator_force[self.left_hand_act_index]
+            obs["right_hand_q"] = self.mj_data.qpos[self.right_hand_qpos_adr]
+            obs["right_hand_dq"] = self.mj_data.qvel[self.right_hand_dof_adr]
+            obs["right_hand_ddq"] = self.mj_data.qacc[self.right_hand_dof_adr]
+            obs["right_hand_tau_est"] = self.mj_data.actuator_force[self.right_hand_act_index]
+            if self.hand_type == "revo2" and self.revo2_bridge is not None:
+                left_all = {
+                    jn: float(self.mj_data.qpos[adr]) for jn, adr in self.left_hand_all_qpos
+                }
+                right_all = {
+                    jn: float(self.mj_data.qpos[adr]) for jn, adr in self.right_hand_all_qpos
+                }
+                touch_forces = {
+                    sn: float(self.mj_data.sensordata[adr])
+                    for sn, adr in self.revo2_touch_sensor_adrs.items()
+                }
+                self.revo2_bridge.update_state(
+                    sim_time=self.mj_data.time,
+                    left_q_active=obs["left_hand_q"],
+                    right_q_active=obs["right_hand_q"],
+                    left_q_all=left_all,
+                    right_q_all=right_all,
+                    touch_forces=touch_forces,
+                )
         obs["time"] = self.mj_data.time
         return obs
 
     def sim_step(self):
         self.obs = self.prepare_obs()
-        self.unitree_bridge.PublishLowState(self.obs)
-        if self.unitree_bridge.joystick:
-            self.unitree_bridge.PublishWirelessController()
+        if self.unitree_bridge is not None:
+            self.unitree_bridge.PublishLowState(self.obs)
+            if self.unitree_bridge.joystick:
+                self.unitree_bridge.PublishWirelessController()
         if self.elastic_band:
             if self.elastic_band.enable and self.use_floating_root_link:
                 pose = np.concatenate(
@@ -414,13 +536,18 @@ class DefaultEnv:
                 self.mj_data.xfrc_applied[self.band_attached_link] = np.zeros(6)
         body_torques = self.compute_body_torques()
         hand_torques = self.compute_hand_torques()
-        # -1: actuator array is 0-based while joint indices from the model are 1-based
-        self.torques[self.body_joint_index - 1] = body_torques
+        self.torques[self.body_act_index] = body_torques
         if self.num_hand_dof > 0:
-            self.torques[self.left_hand_index - 1] = hand_torques[: self.num_hand_dof]
-            self.torques[self.right_hand_index - 1] = hand_torques[self.num_hand_dof :]
+            self.torques[self.left_hand_act_index] = hand_torques[: self.num_hand_dof]
+            self.torques[self.right_hand_act_index] = hand_torques[self.num_hand_dof :]
 
-        self.torques = np.clip(self.torques, -self.torque_limit, self.torque_limit)
+        if self.hand_type == "revo2":
+            lower_lim = -self.torque_limit.copy()
+            lower_lim[self.left_hand_act_index] = 0.0
+            lower_lim[self.right_hand_act_index] = 0.0
+            self.torques = np.clip(self.torques, lower_lim, self.torque_limit)
+        else:
+            self.torques = np.clip(self.torques, -self.torque_limit, self.torque_limit)
 
         if self.config["FREE_BASE"]:
             # Prepend 6 zeros for the floating-base root DOF actuators
@@ -645,6 +772,8 @@ class BaseSimulator:
     def close(self):
         self._running = False
         try:
+            if self.sim_env.revo2_bridge is not None:
+                self.sim_env.revo2_bridge.close()
             if self.sim_env.image_publish_process is not None:
                 self.sim_env.image_publish_process.stop()
             if self.sim_env.viewer is not None:
