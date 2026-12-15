@@ -238,6 +238,11 @@
                           <joint name="left_wrist_yaw_joint" pos="0 0 0" axis="0 0 1" range="-1.61443 1.61443" actuatorfrcrange="-5 5" class="wrist_motor" />
                           <geom type="mesh" contype="0" conaffinity="0" group="1" density="0" mesh="left_wrist_yaw_link" material="g1_silver_metal" />
                           <geom type="mesh" mesh="left_wrist_yaw_link" group="3" material="g1_silver_metal" />
+                          <!-- G1 EDU U8 Left Wrist Camera (Abham UVC HHW001, palm-side mount, ~19.5 mm behind Revo2 flange) -->
+                          <geom name="left_wrist_cam_collar" type="cylinder" fromto="0.008 0 0 0.020 0 0" size="0.0315" contype="0" conaffinity="0" group="1" density="0" material="revo2_black_body" />
+                          <geom name="left_wrist_cam_housing" type="box" pos="0.010 -0.041 0" size="0.009 0.009 0.013" contype="0" conaffinity="0" group="1" density="0" material="revo2_black_body" />
+                          <geom name="left_wrist_cam_lens" type="cylinder" fromto="0.017 -0.044 0 0.020 -0.044 0" size="0.0075" contype="0" conaffinity="0" group="1" density="0" material="revo2_tactile_pad" />
+                          <camera name="left_wrist_camera" pos="0.022 -0.044 0" xyaxes="0 0 1 0.087156 0.996195 0" fovy="72" />
                           <body name="left_base_link" pos="0.0415 0.003 0" quat="0.5 -0.5 0.5 -0.5">
                             <inertial pos="-0.00526250771717109 0.00339255905687133 0.0521379173026012" mass="0.238" fullinertia="2.10902217235295E-05 1.44592446991944E-05 7.99782051792634E-06 -3.91382468722039E-08 9.20954665152033E-08 1.10000625250951E-06" />
                             <geom type="mesh" mesh="revo2_left_left_base_link" material="revo2_black_body" contype="0" conaffinity="0" group="1" density="0" />
@@ -387,6 +392,11 @@
                           <joint name="right_wrist_yaw_joint" pos="0 0 0" axis="0 0 1" range="-1.61443 1.61443" actuatorfrcrange="-5 5" class="wrist_motor" />
                           <geom type="mesh" contype="0" conaffinity="0" group="1" density="0" mesh="right_wrist_yaw_link" material="g1_silver_metal" />
                           <geom type="mesh" mesh="right_wrist_yaw_link" group="3" material="g1_silver_metal" />
+                          <!-- G1 EDU U8 Right Wrist Camera (Abham UVC HHW002, palm-side mount, ~19.5 mm behind Revo2 flange) -->
+                          <geom name="right_wrist_cam_collar" type="cylinder" fromto="0.008 0 0 0.020 0 0" size="0.0315" contype="0" conaffinity="0" group="1" density="0" material="revo2_black_body" />
+                          <geom name="right_wrist_cam_housing" type="box" pos="0.010 0.041 0" size="0.009 0.009 0.013" contype="0" conaffinity="0" group="1" density="0" material="revo2_black_body" />
+                          <geom name="right_wrist_cam_lens" type="cylinder" fromto="0.017 0.044 0 0.020 0.044 0" size="0.0075" contype="0" conaffinity="0" group="1" density="0" material="revo2_tactile_pad" />
+                          <camera name="right_wrist_camera" pos="0.022 0.044 0" xyaxes="0 0 -1 0.087156 -0.996195 0" fovy="72" />
                           <body name="right_base_link" pos="0.0415 -0.003 0" quat="0.5 0.5 0.5 0.5">
                             <inertial pos="-0.0052437813922142 -0.00340380255263376 0.0521266765719498" mass="0.238" fullinertia="2.10911666669912E-05 1.44621914759073E-05 7.99811499549963E-06 3.86322047662032E-08 9.36399145709391E-08 -1.09576502000447E-06" />
                             <geom type="mesh" mesh="revo2_right_right_base_link" material="revo2_black_body" contype="0" conaffinity="0" group="1" density="0" />

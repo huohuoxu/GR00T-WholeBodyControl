@@ -4,6 +4,22 @@ ROBOT_SCENE: "gear_sonic/data/robot_model/model_data/g1/scene_g1_edu_u8.xml"
 HAND_TYPE: "revo2"
 REVO2_ZMQ_PORT: 5560
 
+# Cameras published when --enable-offscreen --enable-image-publish are passed
+# Matches real G1 EDU U8: head D435i + dual palm-side Abham UVC wrist cameras (HHW001=left, HHW002=right)
+CAMERA_CONFIGS:
+  ego_view:
+    height: 480
+    width: 640
+    mjcf_name: "head_camera"
+  left_wrist:
+    height: 480
+    width: 640
+    mjcf_name: "left_wrist_camera"
+  right_wrist:
+    height: 480
+    width: 640
+    mjcf_name: "right_wrist_camera"
+
 DOMAIN_ID: 0
 INTERFACE: "lo"
 SIMULATOR: "mujoco"

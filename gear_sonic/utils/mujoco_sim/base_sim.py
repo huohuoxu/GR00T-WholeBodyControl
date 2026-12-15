@@ -60,9 +60,12 @@ class DefaultEnv:
         self.camera_configs = camera_configs
 
         if not camera_configs and offscreen and enable_image_publish:
-            self.camera_configs = {
-                "ego_view": {"height": 480, "width": 640, "mjcf_name": "head_camera"},
-            }
+            self.camera_configs = self.config.get(
+                "CAMERA_CONFIGS",
+                {
+                    "ego_view": {"height": 480, "width": 640, "mjcf_name": "head_camera"},
+                },
+            )
 
         self.reward_lock = Lock()
         self.unitree_bridge = None
