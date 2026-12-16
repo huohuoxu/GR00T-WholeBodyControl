@@ -23,7 +23,9 @@ class ImageMessageSchema:
     def serialize(self) -> Dict[str, Any]:
         serialized_msg = {"timestamps": self.timestamps, "images": {}}
         for key, image in self.images.items():
-            serialized_msg["images"][key] = ImageUtils.encode_image(image)
+            serialized_msg["images"][key] = ImageUtils.encode_image(
+                image, lossless=("depth" in key.lower())
+            )
         return serialized_msg
 
     @staticmethod
@@ -72,8 +74,11 @@ class SensorServer:
 
 class ImageUtils:
     @staticmethod
-    def encode_image(image: np.ndarray) -> str:
-        _, color_buffer = cv2.imencode(".jpg", image, [int(cv2.IMWRITE_JPEG_QUALITY), 80])
+    def encode_image(image: np.ndarray, lossless: bool = False) -> str:
+        if lossless:
+            _, color_buffer = cv2.imencode(".png", image)
+        else:
+            _, color_buffer = cv2.imencode(".jpg", image, [int(cv2.IMWRITE_JPEG_QUALITY), 80])
         return base64.b64encode(color_buffer).decode("utf-8")
 
     @staticmethod

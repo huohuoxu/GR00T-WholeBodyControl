@@ -330,6 +330,8 @@ class DefaultEnv:
             renderer = mujoco.Renderer(
                 self.mj_model, height=camera_config["height"], width=camera_config["width"]
             )
+            if camera_config.get("is_depth", False):
+                renderer.enable_depth_rendering()
             self.renderers[camera_name] = renderer
 
     def compute_body_torques(self) -> np.ndarray:
@@ -517,6 +519,20 @@ class DefaultEnv:
             if self.unitree_bridge.joystick:
                 self.unitree_bridge.PublishWirelessController()
         if self.elastic_band:
+            if self.revo2_bridge is not None:
+                eb_override = self.revo2_bridge.pop_elastic_band_override()
+                if eb_override is not None:
+                    if eb_override:
+                        self.elastic_band.length = 0.0
+                        self.elastic_band.enable = True
+                        self._eb_releasing = False
+                    else:
+                        self._eb_releasing = True
+            if getattr(self, "_eb_releasing", False) and self.elastic_band.enable:
+                self.elastic_band.length -= 0.0022  # Smooth hoist lower (~0.44 m/s over 0.55s)
+                if self.elastic_band.length <= -0.25:
+                    self.elastic_band.enable = False
+                    self._eb_releasing = False
             if self.elastic_band.enable and self.use_floating_root_link:
                 pose = np.concatenate(
                     [
@@ -617,7 +633,15 @@ class DefaultEnv:
                 renderer.update_scene(self.mj_data, camera=camera_config["mjcf_name"])
             else:
                 renderer.update_scene(self.mj_data, camera=camera_name)
-            render_caches[camera_name + "_image"] = renderer.render()
+            raw_img = renderer.render()
+            if camera_config.get("is_depth", False):
+                depth_mm = np.clip(raw_img * 1000.0, 0.0, 65535.0).astype(np.uint16)
+                low8 = (depth_mm & 0xFF).astype(np.uint8)
+                high8 = ((depth_mm >> 8) & 0xFF).astype(np.uint8)
+                vis8 = np.clip((1.0 - np.clip(raw_img, 0.0, 2.5) / 2.5) * 255.0, 0.0, 255.0).astype(np.uint8)
+                render_caches[camera_name + "_image"] = np.stack([low8, high8, vis8], axis=-1)
+            else:
+                render_caches[camera_name + "_image"] = raw_img
 
         if self.image_publish_process is not None:
             self.image_publish_process.update_shared_memory(render_caches)
