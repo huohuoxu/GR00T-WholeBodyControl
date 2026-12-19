@@ -1,0 +1,25 @@
+# Reference systemd service unit installed by `install_orin_autostart.sh`
+# Target path on G1 Orin NX: /etc/systemd/system/g1-onboard-teleop.service
+
+[Unit]
+Description=Unitree G1 EDU U8 Onboard Teleop Server (Revo2 Hands + Tri-Cameras)
+After=network-online.target multi-user.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=unitree
+Group=unitree
+SupplementaryGroups=dialout video
+WorkingDirectory=/home/unitree/g1-bringup
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/home/unitree/miniconda3/envs/g1-sdk311/bin/python -u /home/unitree/g1-bringup/g1_onboard_server.py --port 8765 --hands-only --tri-cameras
+Restart=always
+RestartSec=3
+KillMode=control-group
+TimeoutStopSec=5
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
