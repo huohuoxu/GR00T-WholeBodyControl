@@ -2,7 +2,7 @@
 """G1 Onboard Sensor & Revo2 Tactile Hand Bridge (`g1_onboard_server.py`).
 
 Runs directly on G1 Orin NX (`192.168.123.164`) inside the pre-installed `g1-sdk311` Conda env
-with ZERO extra dependencies:
+with pyorbbecsdk2 2.1.3 (import name: pyorbbecsdk) for the Gemini 335 head camera:
   /home/unitree/miniconda3/envs/g1-sdk311/bin/python /home/unitree/g1-bringup/g1_onboard_server.py --port 8765 --iface eth0
 
 Exposes over direct Ethernet (`http://192.168.123.164:8765`):
@@ -12,9 +12,9 @@ Exposes over direct Ethernet (`http://192.168.123.164:8765`):
 - `POST /hand/primitive`      : Run Orin 50 Hz staged tactile grasp + hybrid position/current force-hold + slip reflex
 - `POST /hand/calibrate_touch`: Hardware tactile zero-drift reset+calibrate (`0x1F`) + software baseline capture
 - `POST /hand/command`        : Direct 6-DOF pure-position fallback (disarms primitive engine on commanded side)
-- `GET  /cameras/snapshot`    : Synchronized Left Wrist RGB (`HHW001`), Right Wrist RGB (`HHW002`),
-                                Head D435i RGB (passive DDS `rt/frontvideostream` H.264 -> GStreamer pipe),
-                                and Head D435i 16-bit millimeter Depth (`Z16` in `/dev/shm`, never touching `/dev/video4`!)
+- `GET  /cameras/snapshot`    : Latest left/right wrist JPEGs + matched Gemini 335 rectified color JPEG
+                                and aligned 16-bit depth PNG (mm; 0 invalid). Only the head pair is synced.
+- `GET  /cameras/{head,left_wrist,right_wrist}.{jpg,mjpg}` : Single JPEG or live MJPEG.
 """
 
 from __future__ import annotations
@@ -23,18 +23,20 @@ import argparse
 import asyncio
 import base64
 from collections import deque
-from dataclasses import fields, is_dataclass
 import fcntl
 import glob
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 import struct
+from pathlib import Path
+import signal
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+import xml.etree.ElementTree as ET
 from typing import Any, Dict, List, Optional, Tuple
 
 import cv2
@@ -50,13 +52,10 @@ BRAINCO_USB_PID = "55ec"  # Dual RS-485 CH343; strictly skip 1a86:55e7 onboard c
 LEFT_SLAVE_ID = 0x7E
 RIGHT_SLAVE_ID = 0x7F
 
-HEAD_RGB_UDEV = "/dev/g1_cam_head_rgb"
 LEFT_WRIST_UDEV = "/dev/g1_cam_left_wrist"
 RIGHT_WRIST_UDEV = "/dev/g1_cam_right_wrist"
 LEFT_WRIST_UVC = "/dev/v4l/by-id/usb-Abham_Abham_Image_HHW001-video-index0"
 RIGHT_WRIST_UVC = "/dev/v4l/by-id/usb-Abham_Abham_Image_HHW002-video-index0"
-D435I_DEPTH_BIN = "/home/unitree/g1-bringup/g1_d435i_depth"
-FRONT_VIDEO_TOPIC = "rt/frontvideostream"
 
 
 def _encode_jpg_b64(img_bgr: Optional[np.ndarray], quality: int = 82) -> str:
@@ -73,101 +72,11 @@ def _encode_png16_b64(depth_mm: Optional[np.ndarray]) -> str:
     return base64.b64encode(buf.tobytes()).decode("ascii") if ok else ""
 
 
-def discover_realsense_rgb_v4l2() -> Optional[str]:
-    """Auto-discover Intel RealSense D435i (`8086:0b3a`) V4L2 RGB Color node (`YUYV`).
-
-    Prioritizes fixed udev symlink `/dev/g1_cam_head_rgb` when installed.
-    """
-    if os.path.exists(HEAD_RGB_UDEV):
-        return os.path.realpath(HEAD_RGB_UDEV)
-    vidioc_enum_fmt = 0xC0405602  # 64-bit Linux struct v4l2_fmtdesc
-    for sys_v in sorted(glob.glob("/sys/class/video4linux/video*")):
-        real_path = os.path.realpath(sys_v)
-        parts = real_path.split("/")
-        vid, pid = "", ""
-        for idx in range(len(parts), 1, -1):
-            cand = "/".join(parts[:idx])
-            vf, pf = os.path.join(cand, "idVendor"), os.path.join(cand, "idProduct")
-            if os.path.isfile(vf) and os.path.isfile(pf):
-                try:
-                    vid = open(vf, "r", encoding="utf-8").read().strip().lower()
-                    pid = open(pf, "r", encoding="utf-8").read().strip().lower()
-                except OSError:
-                    pass
-                break
-        if (vid, pid) != ("8086", "0b3a"):
-            continue
-        dev_node = "/dev/" + os.path.basename(sys_v)
-        try:
-            fd = os.open(dev_node, os.O_RDONLY | os.O_NONBLOCK)
-            try:
-                for fmt_idx in range(8):
-                    buf = bytearray(struct.pack("=II32sI20s", fmt_idx, 1, b"", 0, b""))
-                    try:
-                        fcntl.ioctl(fd, vidioc_enum_fmt, buf)
-                    except OSError:
-                        break
-                    _, _, _, _, pixfmt, _ = struct.unpack("=III32sI16s", buf)
-                    fourcc = struct.pack("<I", pixfmt).decode("latin1", "replace")
-                    if fourcc == "YUYV":
-                        return dev_node
-            finally:
-                os.close(fd)
-        except OSError:
-            continue
-    return None
-
-
-_DDS_INIT_LOCK = threading.Lock()
-_DDS_INITIALIZED = False
-
-
-def _ensure_dds_channel(net_iface: str) -> None:
-    """Initialize CycloneDDS / unitree_sdk2py channel once per process."""
-    global _DDS_INITIALIZED
-    with _DDS_INIT_LOCK:
-        if _DDS_INITIALIZED:
-            return
-        from unitree_sdk2py.core.channel import ChannelFactoryInitialize
-
-        ChannelFactoryInitialize(0, net_iface)
-        _DDS_INITIALIZED = True
-
-
 def _is_video4_held_by_videohub() -> bool:
     try:
         out = subprocess.check_output(["ps", "-eo", "args"], text=True)
         return any("videohub_pc4" in ln and "/dev/video4" in ln for ln in out.splitlines())
     except Exception:
-        return False
-
-
-def _release_videohub_pc4_via_sdk(net_iface: str) -> bool:
-    """Officially stop Unitree `video_hub_pc4` (protect=0) via RobotStateClient.ServiceSwitch.
-
-    Releases `/dev/video4` cleanly for 1280x720@30fps direct V4L2 capture without touching
-    `/unitree/etc/` or any motion/safety services. Fully reversible via ServiceSwitch(..., True).
-    """
-    try:
-        _ensure_dds_channel(net_iface)
-        from unitree_sdk2py.go2.robot_state.robot_state_client import RobotStateClient
-
-        client = RobotStateClient()
-        client.SetTimeout(3.0)
-        client.Init()
-        code = client.ServiceSwitch("video_hub_pc4", False)
-        print(
-            f"[Onboard Camera] Official SDK2 ServiceSwitch('video_hub_pc4', False) => code={code}",
-            flush=True,
-        )
-        if code == 0:
-            for _ in range(15):
-                if not _is_video4_held_by_videohub():
-                    return True
-                time.sleep(0.15)
-        return not _is_video4_held_by_videohub()
-    except Exception as exc:
-        print(f"[Onboard Camera] SDK2 ServiceSwitch('video_hub_pc4', False) failed: {exc}", flush=True)
         return False
 
 
@@ -1614,8 +1523,84 @@ class Revo2HardwareWorker:
         }
 
 
+def _gemini_context(ob: Any) -> Any:
+    """Use V4L2 without editing the installed SDK or resetting other USB devices."""
+    xml = ET.parse(Path(ob.__file__).with_name("OrbbecSDKConfig.xml"))
+    for key, value in {
+        "LinuxUVCBackend": "V4L2",
+        "LinuxUVCAutoRebootOnFault": "false",
+        "EnumerateNetDevice": "false",
+        "FileLogLevel": "5",
+    }.items():
+        nodes = xml.findall(".//" + key)
+        if not nodes:
+            raise RuntimeError(f"Missing {key} in Orbbec SDK config")
+        for node in nodes:
+            node.text = value
+    with tempfile.NamedTemporaryFile(suffix=".xml") as fp:
+        xml.write(fp, encoding="utf-8")
+        fp.flush()
+        return ob.Context(fp.name)
+
+
+def _gemini_stream(ob: Any, ctx: Any, width: int, height: int, depth: bool) -> tuple:
+    devices = ctx.query_devices()
+    matches = []
+    for i in range(devices.get_count()):
+        device = devices.get_device_by_index(i)
+        info = device.get_device_info()
+        if (info.get_vid(), info.get_pid()) == (0x2BC5, 0x0800):
+            matches.append(device)
+    if len(matches) != 1:
+        raise RuntimeError(f"Expected one Gemini 335 (2bc5:0800), found {len(matches)}")
+
+    pipe = ob.Pipeline(matches[0])
+    cfg = ob.Config()
+
+    def enable(sensor: Any, fmt: Any) -> Any:
+        profiles = pipe.get_stream_profile_list(sensor)
+        p = profiles.get_video_stream_profile(width, height, fmt, 30)
+        if p is None or (p.get_width(), p.get_height(), p.get_format(), p.get_fps()) != (width, height, fmt, 30):
+            raise RuntimeError(f"Missing Gemini 335 profile: {width}x{height} {fmt} @30")
+        cfg.enable_stream(p)
+        return p
+
+    if depth:
+        enable(ob.OBSensorType.DEPTH_SENSOR, ob.OBFormat.Y16)
+    color = enable(ob.OBSensorType.COLOR_SENSOR, ob.OBFormat.YUYV)
+    align = None
+    if depth:
+        cfg.set_frame_aggregate_output_mode(ob.OBFrameAggregateOutputMode.FULL_FRAME_REQUIRE)
+        pipe.enable_frame_sync()
+        align = ob.AlignFilter(ob.OBStreamType.COLOR_STREAM)
+
+    # SDK software D2C targets the rectified color grid. Use the active profile,
+    # not the principal point of a previously tested crop or a different device.
+    K, distortion = _gemini_optics(color)
+    maps = cv2.initUndistortRectifyMap(K, distortion, None, K, (width, height), cv2.CV_16SC2)
+    pipe.start(cfg)
+    return pipe, align, K, maps
+
+
+def _gemini_optics(profile: Any) -> tuple[np.ndarray, np.ndarray]:
+    i, d = profile.get_intrinsic(), profile.get_distortion()
+    K = np.array([[i.fx, 0, i.cx], [0, i.fy, i.cy], [0, 0, 1]], dtype=np.float64)
+    return K, np.array([d.k1, d.k2, d.p1, d.p2, d.k3, d.k4, d.k5, d.k6], dtype=np.float64)
+
+
+def _depth_mm(frame: Any, height: int, width: int) -> np.ndarray:
+    scale = frame.get_depth_scale()
+    if not np.isfinite(scale) or scale <= 0:
+        raise ValueError("Invalid Gemini 335 depth scale")
+    raw = np.frombuffer(frame.get_data(), dtype="<u2").reshape(height, width)
+    # SDK buffers can be reused as soon as the next frameset is received.
+    if scale == 1.0:
+        return raw.copy()
+    return np.rint(raw.astype(np.float32) * scale).clip(0, 65535).astype(np.uint16)
+
+
 class OnboardCameraHub:
-    """Continuously captures dual wrist UVC MJPG streams + Head D435i RGB (& optional Z16 depth)."""
+    """Dual wrist UVC MJPG and a single synchronized Orbbec Gemini 335 pipeline."""
 
     def __init__(
         self,
@@ -1633,7 +1618,8 @@ class OnboardCameraHub:
         self._running = True
         self._head_rgb_only = bool(head_rgb_only)
         self._enable_depth = bool(enable_depth) and not self._head_rgb_only
-        self._auto_release_videohub = bool(auto_release_videohub)
+        # Retain the old DDS/videohub arguments for existing launchers; never switch robot services.
+        self._stop = threading.Event()
         self._head_req_w = int(head_width)
         self._head_req_h = int(head_height)
         self._left_bgr: Optional[np.ndarray] = None
@@ -1649,10 +1635,14 @@ class OnboardCameraHub:
             "head_rgb": 0.0,
             "head_depth": 0.0,
         }
-        self._head_stream_tag: str = ""
+        self._head_stream_tag = "starting:gemini335"
+        self._head_stamps: tuple[Optional[int], Optional[int]] = (None, None)
+        self._head_last_mono = 0.0
+        self._head_K: Optional[np.ndarray] = None
         self._wrist_tags: Dict[str, str] = {"left_wrist": "", "right_wrist": ""}
 
-        threading.Thread(target=self._head_rgb_loop, args=(net_iface,), daemon=True).start()
+        self._head_thread = threading.Thread(target=self._head_rgb_loop, name="Gemini335", daemon=True)
+        self._head_thread.start()
         if not self._head_rgb_only:
             threading.Thread(
                 target=self._uvc_loop, args=((LEFT_WRIST_UDEV, LEFT_WRIST_UVC), "left_wrist"), daemon=True
@@ -1660,15 +1650,6 @@ class OnboardCameraHub:
             threading.Thread(
                 target=self._uvc_loop, args=((RIGHT_WRIST_UDEV, RIGHT_WRIST_UVC), "right_wrist"), daemon=True
             ).start()
-            if self._enable_depth:
-                threading.Thread(target=self._head_depth_loop, daemon=True).start()
-
-    def _update_head_frame(self, frame: np.ndarray) -> None:
-        with self._head_cond:
-            self._head_bgr = frame
-            self._head_seq += 1
-            self._ts["head_rgb"] = time.time()
-            self._head_cond.notify_all()
 
     def _update_wrist_frame(self, key: str, frame: np.ndarray) -> None:
         cond = self._left_cond if key == "left_wrist" else self._right_cond
@@ -1704,7 +1685,10 @@ class OnboardCameraHub:
                     return self._head_seq
                 return self._left_seq if cam_key == "left_wrist" else self._right_seq
 
-            if after_seq >= 0 and _cur_seq() == after_seq:
+            if cam_key == "head_rgb":
+                if not cond.wait_for(lambda: self._fresh_head() and self._head_seq != after_seq, timeout):
+                    return self._head_seq, None
+            elif after_seq >= 0 and _cur_seq() == after_seq:
                 cond.wait(timeout=timeout)
             seq = _cur_seq()
             src = (
@@ -1854,386 +1838,115 @@ class OnboardCameraHub:
                         pass
             time.sleep(0.8)
 
-    def _pipe_bgr_reader(self, r_fd: int) -> None:
-        frame_bytes = 640 * 480 * 3
-        buf = bytearray()
-        try:
-            while self._running:
-                chunk = os.read(r_fd, 65536)
-                if not chunk:
-                    break
-                buf.extend(chunk)
-                while len(buf) >= frame_bytes:
-                    raw = bytes(buf[:frame_bytes])
-                    del buf[:frame_bytes]
-                    frame = np.frombuffer(raw, dtype=np.uint8).reshape((480, 640, 3)).copy()
-                    self._update_head_frame(frame)
-        except OSError:
-            pass
-        finally:
-            try:
-                os.close(r_fd)
-            except OSError:
-                pass
-
-    def _head_rgb_loop(self, net_iface: str) -> None:
-        """Auto-select Head D435i RGB source with full boot & USB hotplug self-healing:
-        - Continuously checks for a free RealSense `YUYV` V4L2 node (`/dev/g1_cam_head_rgb` or
-          `8086:0b3a` scan) not held by `videohub_pc4`; opens directly at 1280x720@30fps.
-        - If D435i is not enumerated yet (cold boot / USB reset), keeps polling V4L2 every 2s
-          so it comes online automatically the instant USB enumerates (NEVER permanently stuck!).
-        - If D435i is on `/dev/video4` held by `videohub_pc4`, passively decodes DDS
-          `rt/frontvideostream` and periodically re-checks V4L2 if DDS stalls or finishes.
-        """
-        dds_ready = False
-        dds_failed = False
-        dp = None
-        pub = None
-        InstanceState = None
-        get_types_for_typeid = None
-        Policy = None
-        Qos = None
-        DataReader = None
-        Topic = None
-        duration = None
-        last_wait_log = 0.0
-        last_release_attempt = 0.0
-
+    def _head_rgb_loop(self) -> None:
+        # One owner for both sensors. A missing head or SDK never blocks the hands or wrists.
         while self._running:
-            rgb_dev = discover_realsense_rgb_v4l2()
-            if (
-                rgb_dev == "/dev/video4"
-                and self._auto_release_videohub
-                and _is_video4_held_by_videohub()
-                and (time.monotonic() - last_release_attempt >= 20.0)
-            ):
-                last_release_attempt = time.monotonic()
-                if _release_videohub_pc4_via_sdk(net_iface):
-                    time.sleep(0.3)
-
-            if rgb_dev and not (rgb_dev == "/dev/video4" and _is_video4_held_by_videohub()):
-                cap = None
-                try:
-                    # Plain CAP_V4L2 open (OpenCV's cap_v4l rejects extra timeout params on Jetson/Ubuntu!)
-                    cap = cv2.VideoCapture(rgb_dev, cv2.CAP_V4L2)
-                    if not cap.isOpened():
-                        print(f"[Onboard Camera] Failed to open {rgb_dev}; retrying in 0.8s...", flush=True)
-                        time.sleep(0.8)
-                        continue
-
-                    cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"YUYV"))
-                    # Default 848x480@30fps (16:9, ~195 Mbps vs 442 Mbps at 720p) cuts USB3 link resets dramatically!
-                    cap.set(cv2.CAP_PROP_FRAME_WIDTH, self._head_req_w)
-                    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, self._head_req_h)
-                    cap.set(cv2.CAP_PROP_FPS, 30)
-                    cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
-                    act_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
-                    act_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
-                    act_fps = float(cap.get(cv2.CAP_PROP_FPS))
-                    if act_w < 640 or act_fps < 20.0:
-                        cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
-                        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
-                        cap.set(cv2.CAP_PROP_FPS, 30)
-                        act_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
-                        act_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
-                        act_fps = float(cap.get(cv2.CAP_PROP_FPS))
-                    self._head_stream_tag = f"v4l2:{rgb_dev}:{act_w}x{act_h}@{act_fps:.0f}fps"
-                    print(
-                        f"[Onboard Camera] Direct V4L2 Head D435i active: {self._head_stream_tag}",
-                        flush=True,
-                    )
-
-                    # Fast watchdog: if cap.read() stalls > 1.5s (USB reset), release immediately for ~2s recovery.
-                    last_frame_mono = [time.monotonic()]
-                    cap_done = threading.Event()
-
-                    def _stall_guard(c=cap, dev=rgb_dev) -> None:
-                        while not cap_done.wait(0.4):
-                            if time.monotonic() - last_frame_mono[0] > 1.5:
-                                print(
-                                    f"[Onboard Camera] V4L2 {dev} stalled >1.5s (USB reset?), fast reopening...",
-                                    flush=True,
-                                )
-                                try:
-                                    c.release()
-                                except Exception:
-                                    pass
-                                return
-
-                    threading.Thread(target=_stall_guard, daemon=True).start()
-                    try:
-                        while self._running and cap.isOpened():
-                            ok, frame = cap.read()
-                            if not ok or frame is None:
-                                print(f"[Onboard Camera] V4L2 {rgb_dev} EOF/timeout; fast re-scanning...", flush=True)
-                                break
-                            last_frame_mono[0] = time.monotonic()
-                            self._update_head_frame(frame)
-                    finally:
-                        cap_done.set()
-                except Exception as exc:
-                    print(f"[Onboard Camera] V4L2 error on {rgb_dev}: {exc}; retrying...", flush=True)
-                finally:
-                    if cap is not None:
-                        try:
-                            cap.release()
-                        except Exception:
-                            pass
-                time.sleep(0.25)
-                continue
-
-            # If D435i is momentarily absent (mid-USB-reset / re-enumerating), fast-poll V4L2 every 0.25s
-            # instead of wasting 3+ seconds probing CycloneDDS!
-            now = time.time()
-            if rgb_dev is None:
-                self._head_stream_tag = "reconnecting:d435i_usb"
-                if now - last_wait_log >= 5.0:
-                    last_wait_log = now
-                    print(
-                        "[Onboard Camera] Head D435i V4L2 temporarily absent (USB re-enumerating?); fast polling...",
-                        flush=True,
-                    )
-                time.sleep(0.25)
-                continue
-
-            self._head_stream_tag = f"busy:{rgb_dev}(videohub)->dds"
-
-            # Lazy-init CycloneDDS once for fallback when videohub_pc4 owns /dev/video4
-            if not dds_ready and not dds_failed:
-                try:
-                    from cyclonedds.builtin import BuiltinDataReader, BuiltinTopicDcpsPublication
-                    from cyclonedds.core import InstanceState as _InstanceState
-                    from cyclonedds.domain import DomainParticipant
-                    from cyclonedds.dynamic import get_types_for_typeid as _get_types
-                    from cyclonedds.qos import Policy as _Policy, Qos as _Qos
-                    from cyclonedds.sub import DataReader as _DataReader
-                    from cyclonedds.topic import Topic as _Topic
-                    from cyclonedds.util import duration as _duration
-
-                    _ensure_dds_channel(net_iface)
-                    dp = DomainParticipant(0)
-                    pub = BuiltinDataReader(dp, BuiltinTopicDcpsPublication)
-                    InstanceState = _InstanceState
-                    get_types_for_typeid = _get_types
-                    Policy = _Policy
-                    Qos = _Qos
-                    DataReader = _DataReader
-                    Topic = _Topic
-                    duration = _duration
-                    dds_ready = True
-                except Exception as exc:
-                    dds_failed = True
-                    print(f"[Onboard Camera] CycloneDDS fallback unavailable ({exc}); will keep polling V4L2.", flush=True)
-
-            if not dds_ready or pub is None or dp is None:
-                time.sleep(2.0)
-                continue
-
-            # Brief 2.0s DDS discovery probe; if no publisher exists, loop RIGHT BACK to re-check V4L2!
-            writers: Dict[Any, Any] = {}
-            deadline = time.monotonic() + 2.0
-            while self._running and time.monotonic() < deadline and not writers:
-                while batch := pub.take(128):
-                    for ep in batch:
-                        if not ep.sample_info.valid_data:
-                            continue
-                        if ep.sample_info.instance_state != InstanceState.Alive:
-                            writers.pop(ep.key, None)
-                        elif ep.topic_name == FRONT_VIDEO_TOPIC:
-                            writers[ep.key] = ep
-                if not writers:
-                    time.sleep(0.1)
-
-            if not writers:
-                time.sleep(1.0)
-                continue
-
-            w = next(iter(writers.values()))
-            if w.type_id is None:
-                time.sleep(1.0)
-                continue
-
             try:
-                model, _ = get_types_for_typeid(dp, w.type_id, duration(seconds=3))
+                self._capture_gemini()
             except Exception as exc:
-                print(f"[Onboard Camera] Dynamic type lookup failed ({exc}); re-checking V4L2...", flush=True)
-                time.sleep(1.0)
-                continue
+                with self._head_cond:
+                    self._head_bgr = self._head_depth_mm = None
+                    self._head_stream_tag = "reconnecting:gemini335"
+                    self._head_cond.notify_all()
+                print(f"[Onboard Camera] Gemini 335: {exc}; reopening...", flush=True)
+                self._stop.wait(2.0)
 
-            if not is_dataclass(model):
-                time.sleep(1.0)
-                continue
+    def _capture_gemini(self) -> None:
+        import pyorbbecsdk as ob
 
-            f_names = [f.name for f in fields(model)]
-            print(f"[Onboard Camera] Matched {FRONT_VIDEO_TOPIC} dynamic layout={f_names}", flush=True)
-
-            reader = DataReader(
-                dp,
-                Topic(dp, FRONT_VIDEO_TOPIC, model),
-                qos=Qos(
-                    Policy.Reliability.BestEffort,
-                    Policy.Durability.Volatile,
-                    Policy.History.KeepLast(24),
-                ),
-            )
-
-            r_fd, w_fd = os.pipe()
-            gst_cmd = [
-                "gst-launch-1.0",
-                "-q",
-                "fdsrc",
-                "fd=0",
-                "!",
-                "h264parse",
-                "!",
-                "avdec_h264",
-                "!",
-                "videoconvert",
-                "!",
-                "videoscale",
-                "!",
-                "video/x-raw,format=BGR,width=640,height=480",
-                "!",
-                "fdsink",
-                f"fd={w_fd}",
-            ]
-            proc = subprocess.Popen(
-                gst_cmd,
-                stdin=subprocess.PIPE,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                pass_fds=(w_fd,),
-                bufsize=0,
-            )
-            os.close(w_fd)
-            threading.Thread(target=self._pipe_bgr_reader, args=(r_fd,), daemon=True).start()
-
-            active_res: Optional[int] = None
-            has_res_layout = f_names == ["time_frame", "resolution", "data"]
-            res_probe_deadline = time.monotonic() + 0.5
-            seen_res: set[int] = set()
-            last_dds_rx = time.monotonic()
-            last_v4l2_recheck = time.monotonic()
-
-            try:
-                while self._running and proc.poll() is None:
-                    now_m = time.monotonic()
-                    # Periodically check if a free Direct V4L2 node appeared (upgrade from 15fps DDS to 30fps 720p!)
-                    if now_m - last_v4l2_recheck >= 5.0:
-                        last_v4l2_recheck = now_m
-                        cand = discover_realsense_rgb_v4l2()
-                        if cand and not (cand == "/dev/video4" and _is_video4_held_by_videohub()):
-                            print(f"[Onboard Camera] Free Direct V4L2 node detected ({cand}); upgrading from DDS...", flush=True)
-                            break
-                    batch = reader.take(16)
-                    if not batch:
-                        if now_m - last_dds_rx >= 6.0:
-                            print("[Onboard Camera] DDS rt/frontvideostream idle >6s; re-checking V4L2...", flush=True)
-                            break
-                        time.sleep(0.01)
+        ctx = _gemini_context(ob)
+        width, height = self._head_req_w, self._head_req_h
+        pipe, align, K, maps = _gemini_stream(ob, ctx, width, height, self._enable_depth)
+        try:
+            last = time.monotonic()
+            previous = None
+            tag = f"v4l2:gemini335:{width}x{height}@30fps"
+            while self._running:
+                if time.monotonic() - last > 3.0:
+                    raise TimeoutError("No fresh Gemini 335 frames for 3 s")
+                fs = pipe.wait_for_frames(500)
+                if not fs:
+                    continue
+                rgb = fs.get_color_frame()
+                if not rgb:
+                    continue
+                if rgb.get_format() != ob.OBFormat.YUYV:
+                    raise ValueError("Unexpected Gemini color format")
+                rgb_us = int(rgb.get_timestamp_us())
+                if previous and rgb_us <= previous[0]:
+                    continue
+                depth_us, depth_mm = None, None
+                if align is not None:
+                    raw = fs.get_depth_frame()
+                    if not raw:
                         continue
-                    last_dds_rx = now_m
-                    for msg in batch:
-                        if not msg.sample_info.valid_data:
-                            continue
-                        if has_res_layout:
-                            res_tag = int(msg.resolution)
-                            payload = bytes(msg.data)
-                            if not payload:
-                                continue
-                            if active_res is None:
-                                seen_res.add(res_tag)
-                                # Prefer 720p whenever available instead of blindly locking onto 360p
-                                if res_tag >= 720 or time.monotonic() >= res_probe_deadline:
-                                    active_res = max(seen_res)
-                                    self._head_stream_tag = f"resolution-{active_res}"
-                                    print(
-                                        f"[Onboard Camera] Streaming {FRONT_VIDEO_TOPIC} ({self._head_stream_tag}, seen={sorted(seen_res)}) -> GStreamer BGR 640x480",
-                                        flush=True,
-                                    )
-                                else:
-                                    continue
-                            if res_tag != active_res:
-                                continue
-                        else:
-                            payload = b""
-                            for layer in ("video360p", "video720p", "video180p"):
-                                val = getattr(msg, layer, None)
-                                if val:
-                                    payload = bytes(val)
-                                    if not self._head_stream_tag:
-                                        self._head_stream_tag = layer
-                                    break
-                            if not payload:
-                                continue
+                    depth_us = int(raw.get_timestamp_us())
+                    if abs(rgb_us - depth_us) > 20_000 or (previous and depth_us <= previous[1]):
+                        continue
+                    aligned = align.process(fs)
+                    z = aligned.as_frame_set().get_depth_frame() if aligned else None
+                    if not z:
+                        continue
+                    if (z.get_width(), z.get_height(), z.get_format()) != (width, height, ob.OBFormat.Y16):
+                        raise ValueError("Invalid Gemini D2C frame")
+                    if previous is None:
+                        k_z, d_z = _gemini_optics(z.get_stream_profile().as_video_stream_profile())
+                        if not np.allclose(k_z, K, atol=1e-4) or not np.allclose(d_z, 0):
+                            raise ValueError("D2C does not match the rectified color grid")
+                    depth_mm = _depth_mm(z, height, width)
 
-                        if payload.startswith((b"\xff\xd8\xff", b"\x89PNG\r\n\x1a\n")):
-                            im = cv2.imdecode(np.frombuffer(payload, dtype=np.uint8), cv2.IMREAD_COLOR)
-                            if im is not None:
-                                self._update_head_frame(cv2.resize(im, (640, 480)))
-                        elif proc.stdin is not None:
-                            proc.stdin.write(payload)
-                            proc.stdin.flush()
-            except (BrokenPipeError, OSError) as exc:
-                print(f"[Onboard Camera] GStreamer pipe reset ({exc}); restarting...", flush=True)
-            finally:
-                try:
-                    if proc.stdin:
-                        proc.stdin.close()
-                except OSError:
-                    pass
-                try:
-                    proc.terminate()
-                    proc.wait(timeout=1.5)
-                except Exception:
-                    proc.kill()
-            time.sleep(0.5)
+                yuyv = np.frombuffer(rgb.get_data(), np.uint8).reshape(height, width, 2)
+                bgr = cv2.cvtColor(yuyv, cv2.COLOR_YUV2BGR_YUY2)
+                frame = cv2.remap(bgr, *maps, cv2.INTER_LINEAR)
+                if previous is None:
+                    print(f"[Onboard Camera] {tag} depth={self._enable_depth} K={K.tolist()}", flush=True)
+                previous = (rgb_us, depth_us)
+                last = time.monotonic()
+                with self._head_cond:
+                    self._head_bgr, self._head_depth_mm = frame, depth_mm
+                    self._head_stamps = previous
+                    self._head_stream_tag = tag
+                    self._head_K = K
+                    self._head_last_mono = last
+                    self._ts["head_rgb"] = time.time()
+                    if depth_mm is not None:
+                        self._ts["head_depth"] = self._ts["head_rgb"]
+                    self._head_seq += 1
+                    self._head_cond.notify_all()
+        finally:
+            pipe.stop()
 
-    def _head_depth_loop(self) -> None:
-        """Continuously sample 640x480 Z16 depth (mm) via `g1_d435i_depth` inside `/dev/shm` tmpfs."""
-        if not os.path.isfile(D435I_DEPTH_BIN):
-            print(f"[Onboard Camera] {D435I_DEPTH_BIN} not found; depth disabled.", flush=True)
-            return
-        shm_root = "/dev/shm" if os.path.isdir("/dev/shm") else None
-        printed = False
-        while self._running:
-            try:
-                with tempfile.TemporaryDirectory(prefix="rua-d435-", dir=shm_root) as td:
-                    res = subprocess.run(
-                        [D435I_DEPTH_BIN], cwd=td, capture_output=True, text=True, timeout=4.0
-                    )
-                    if res.returncode == 0:
-                        for sub in os.listdir(td):
-                            pgm = os.path.join(td, sub, "depth16.pgm")
-                            if os.path.isfile(pgm):
-                                dep = cv2.imread(pgm, cv2.IMREAD_UNCHANGED)
-                                if dep is not None and dep.size > 0:
-                                    dep16 = dep.astype(np.uint16)
-                                    if dep16.shape[:2] != (480, 640):
-                                        dep16 = cv2.resize(dep16, (640, 480), interpolation=cv2.INTER_NEAREST)
-                                    with self._lock:
-                                        self._head_depth_mm = dep16
-                                        self._ts["head_depth"] = time.time()
-                                    if not printed:
-                                        printed = True
-                                        print(
-                                            "[Onboard Camera] Head D435i Z16 16-bit depth active (640x480 mm in /dev/shm).",
-                                            flush=True,
-                                        )
-                                break
-            except Exception:
-                pass
-            time.sleep(0.25)
+    def _fresh_head(self) -> bool:
+        return self._head_bgr is not None and time.monotonic() - self._head_last_mono < 1.0
+
+    def close(self) -> None:
+        self._running = False
+        self._stop.set()
+        self._head_thread.join(timeout=3.0)
+
+    def _head_metadata(self, fresh: bool) -> Dict[str, Any]:
+        rgb_us, depth_us = self._head_stamps if fresh else (None, None)
+        return {
+            "head_source": "gemini335",
+            "head_seq": self._head_seq if fresh else None,
+            "head_rgb_timestamp_us": rgb_us,
+            "head_depth_timestamp_us": depth_us,
+            "head_K": self._head_K.tolist() if fresh else None,
+            "head_depth_unit": "mm" if depth_us is not None else None,
+            "head_depth_aligned_to": "rectified_color" if depth_us is not None else None,
+        }
 
     def health_info(self) -> Dict[str, Any]:
-        now = time.time()
         with self._lock:
+            now = time.time()
+            fresh = self._fresh_head()
             return {
+                **self._head_metadata(fresh),
                 "head_stream_tag": self._head_stream_tag,
                 "left_wrist_tag": self._wrist_tags["left_wrist"],
                 "right_wrist_tag": self._wrist_tags["right_wrist"],
-                "head_rgb_ready": self._head_bgr is not None,
-                "head_depth_ready": self._head_depth_mm is not None,
+                "head_rgb_ready": fresh,
+                "head_depth_ready": fresh and self._head_depth_mm is not None,
                 "left_wrist_ready": self._left_bgr is not None,
                 "right_wrist_ready": self._right_bgr is not None,
                 "ages_sec": {
@@ -2243,11 +1956,14 @@ class OnboardCameraHub:
 
     def snapshot_payload(self) -> Dict[str, Any]:
         with self._lock:
-            ego = None if self._head_bgr is None else self._head_bgr.copy()
+            fresh = self._fresh_head()
+            metadata = self._head_metadata(fresh)
+            ego = self._head_bgr if fresh else None
             lw = None if self._left_bgr is None else self._left_bgr.copy()
             rw = None if self._right_bgr is None else self._right_bgr.copy()
-            dep = None if self._head_depth_mm is None else self._head_depth_mm.copy()
+            dep = self._head_depth_mm if fresh else None
         return {
+            **metadata,
             "ok": True,
             "timestamp": time.time(),
             "ego_view_jpg_b64": _encode_jpg_b64(ego),
@@ -2270,60 +1986,41 @@ def main() -> None:
     parser.add_argument(
         "--head-camera",
         action="store_true",
-        help="With --hands-only, also start lightweight Head D435i RGB capture (1280x720@30fps) for PICO FPV",
+        help="With --hands-only, enable Gemini 335 RGB only (no depth or wrists)",
     )
     parser.add_argument(
         "--tri-cameras",
         action="store_true",
-        help="With --hands-only, start Head D435i RGB + Left/Right Wrist UVC RGB (skips depth binary) for PICO Tri-View",
+        help="With --hands-only, enable Gemini 335 RGB-D + both wrist RGB streams",
     )
     parser.add_argument(
         "--keep-videohub",
         action="store_true",
-        help="Do not call official SDK2 ServiceSwitch('video_hub_pc4', False) when D435i lands on /dev/video4",
+        help="Compatibility flag; Gemini 335 never switches the Unitree video service",
     )
     parser.add_argument(
         "--head-width",
         type=int,
         default=848,
-        help="Head D435i V4L2 capture width (default: 848 for rock-solid 16:9 848x480@30fps; use 1280 for 720p)",
+        help="Gemini 335 RGB and aligned depth width at 30 fps (default 848)",
     )
     parser.add_argument(
         "--head-height",
         type=int,
         default=480,
-        help="Head D435i V4L2 capture height (default: 480; use 720 for 720p)",
+        help="Gemini 335 RGB and aligned depth height at 30 fps (default 480)",
     )
     args = parser.parse_args()
 
     hands = Revo2HardwareWorker()
-    auto_rel = not bool(args.keep_videohub)
-    if args.hands_only and args.tri_cameras:
-        cams: Optional[OnboardCameraHub] = OnboardCameraHub(
-            net_iface=args.iface,
-            head_rgb_only=False,
-            enable_depth=False,
-            auto_release_videohub=auto_rel,
-            head_width=args.head_width,
-            head_height=args.head_height,
-        )
-    elif args.hands_only and args.head_camera:
+    cams: Optional[OnboardCameraHub] = None
+    if not args.hands_only or args.tri_cameras or args.head_camera:
+        head_only = args.hands_only and args.head_camera and not args.tri_cameras
         cams = OnboardCameraHub(
             net_iface=args.iface,
-            head_rgb_only=True,
-            enable_depth=False,
-            auto_release_videohub=auto_rel,
-            head_width=args.head_width,
-            head_height=args.head_height,
-        )
-    elif args.hands_only:
-        cams = None
-    else:
-        cams = OnboardCameraHub(
-            net_iface=args.iface,
-            head_rgb_only=False,
-            enable_depth=True,
-            auto_release_videohub=auto_rel,
+            head_rgb_only=head_only,
+            enable_depth=not head_only,
+            auto_release_videohub=False,
             head_width=args.head_width,
             head_height=args.head_height,
         )
@@ -2373,6 +2070,8 @@ def main() -> None:
                         cam_key, quality=quality, after_seq=last_seq, timeout=1.5, resize_wh=resize_wh
                     )
                     if jpg is None:
+                        if cam_key == "head_rgb":
+                            return  # Close stalled streams; PICO reconnects without replaying a frozen frame.
                         continue
                     last_seq = seq
                     header = (
@@ -2511,7 +2210,15 @@ def main() -> None:
     ThreadingHTTPServer.allow_reuse_address = True
     srv = ThreadingHTTPServer((args.host, args.port), Handler)
     print(f"[G1 Onboard RUA Server] Listening on http://{args.host}:{args.port}", flush=True)
-    srv.serve_forever()
+    signal.signal(signal.SIGTERM, signal.default_int_handler)
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        srv.server_close()
+        if cams is not None:
+            cams.close()
 
 
 if __name__ == "__main__":

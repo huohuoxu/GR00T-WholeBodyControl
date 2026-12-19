@@ -151,7 +151,7 @@ cd gear_sonic_deploy
 
 | 阶段 | 文档 | 适用范围 |
 | :---: | :--- | :--- |
-| **机载端独立部署** | [G1_deploy/README.md](../G1_deploy/README.md) | **G1 Orin NX (`192.168.123.164`) 独立机载服务**：50 Hz P1–P6 触觉闭环、硬件校准、三摄 udev 与 `systemd` 开机自启 |
+| **机载端独立部署** | [G1_deploy/README.md](../G1_deploy/README.md) | **G1 Orin NX (`192.168.123.164`) 独立机载服务**：50 Hz P1–P6 触觉闭环、硬件校准、Gemini 335 RGB-D 与双腕图传验收、udev 和 `systemd` 开机自启 |
 | **PC 遥操与图传** | [项目主 README](../README.md) | **PICO 4 Ultra + 三摄 VR 图传 + Revo2 热切换**：`start_pc_teleop_stack.sh` 与 `start_pc_sonic_control.sh` 一键联调 |
 | **实机阶段 A** | [01_实机_PC本机推理网线直连_G1_29自由度_无灵巧手.md](./docs/01_G1_29自由度_无灵巧手_实机.md) | **PC 本机推理 + 网线直连 G1**：仅验证 29 关节全身控制（无灵巧手，风险最小） |
 | **实机阶段 B** | [02_实机_PC本机推理网线直连_G1_29自由度_带强脑Revo2灵巧手.md](./docs/02_G1_29自由度_带强脑Revo2灵巧手_实机.md) | **PC 本机推理 + 网线直连 G1**：在 29 关节跑稳基础上，叠加腕部双 485 强脑 Revo2 触觉灵巧手联调 |

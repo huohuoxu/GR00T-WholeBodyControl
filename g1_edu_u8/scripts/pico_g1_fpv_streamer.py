@@ -7,7 +7,7 @@ H.264 Annex-B 4-byte-BE length-framed stream to PICO :12345) WITHOUT adb or vide
 Ergonomic VR Tri-View Layouts (`--layout auto|pip|dock|head`):
   - `auto` (default):
       * On 16:9 headset eye (`ZEDMINI` 2560x720 -> 1280x720/eye):
-          Full-bleed 1:1 Head D435i FPV (1280x720, 83.3% unobstructed primary focus, 612px wide
+          Full-bleed 1:1 Head FPV (1280x720, 83.3% unobstructed primary focus, 612px wide
           lower-center grasping corridor!) + Bottom-Left L-WRIST (320x240, 4:3, cyan border)
           + Bottom-Right R-WRIST (320x240, 4:3, amber border).
       * On 4:3 headset eye (`PICO4U` 2160x810 -> 1080x810/eye):
@@ -575,20 +575,21 @@ class LatestFrameSource:
         self._running = True
 
         if source == "auto":
-            is_v4l2, tag = False, ""
+            use_orin, tag = False, ""
             for _ in range(8):
                 info = _probe_orin_health(orin_host, orin_port)
                 cams = info.get("cameras", {})
                 tag = str(cams.get("head_stream_tag", ""))
                 ready = bool(cams.get("head_rgb_ready", False))
-                is_v4l2 = ready and tag.startswith("v4l2:")
-                if is_v4l2 or tag:
+                # Gemini warms up/reconnects on Orin; DDS would select the old head camera.
+                use_orin = cams.get("head_source") == "gemini335" or (ready and tag.startswith("v4l2:"))
+                if use_orin or tag:
                     break
                 time.sleep(0.5)
-            if is_v4l2:
+            if use_orin:
                 self.source = "orin"
                 print(
-                    f"[FPV Source] auto 检测：Orin 已启用原生 V4L2 30 FPS 直采 ({tag}) -> 选用 orin 直连！",
+                    f"[FPV Source] auto 检测：Orin 头部相机 ({tag}) -> 选用 orin 直连！",
                     flush=True,
                 )
             else:
@@ -648,7 +649,9 @@ class LatestFrameSource:
             if wait_seq >= 0 and self._seq == wait_seq:
                 self._cond.wait(timeout=timeout)
             now = time.monotonic()
-            head = None if self._frame is None else self._frame.copy()
+            # Let the existing waiting screen replace a stalled Orin image.
+            stalled = self.source == "orin" and now - self._ts > 1.0
+            head = None if self._frame is None or stalled else self._frame.copy()
             lw = (
                 self._left_wrist.copy()
                 if (self._left_wrist is not None and (now - self._left_wrist_ts) <= wrist_stale_s)

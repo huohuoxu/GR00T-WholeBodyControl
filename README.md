@@ -33,7 +33,7 @@
 | **机载计算平台** | Jetson **Orin NX** (`192.168.123.164`) | 独立服务 [`G1_deploy/g1_onboard_server.py`](G1_deploy/g1_onboard_server.py) (`:8765`)，`systemd` 开机自启 |
 | **头显与动捕** | **PICO 4 Ultra**（头显 + 2 脚踝 + 1 腰部追踪器） | XRoboToolkit PICO `1.1.1` + PC Service `:60061`；Wi-Fi 推流 `:13579`（`PICO4U 2160×810`） |
 | **灵巧手** | **BrainCo Revo2 Touch**（FW `1.0.22.U`, `bc_stark_sdk 2.0.9`） | Orin 双 RS-485 `1a86:55ec`（左 `0x7E` / 右 `0x7F`，`460800` baud），50 Hz 位置→电流保压与切向防滑 |
-| **头部 + 双腕三摄** | Intel RealSense **D435i** + 双 **Abham UVC** (`HHW001`/`HHW002`) | `udev` 固化 `/dev/g1_cam_{head_rgb,left_wrist,right_wrist}`；头部 `848×480@30fps` + 双腕 `640×480@30fps` |
+| **头部 + 双腕三摄** | 奥比中光 **Gemini 335** + 双 **Abham UVC**（左 `HHW001` / 右 `HHW002`） | 头部同步 RGB-D `848×480@30fps`（深度对齐到校正后的彩色图，单位 mm）；双腕采集 `640×480` |
 
 ## 分支目录结构（PC 端与真机端解耦）
 
@@ -41,9 +41,10 @@
 GR00T-WholeBodyControl/
 ├── G1_deploy/                              # ★ 真机端（G1 Orin NX 独立部署包，详见 G1_deploy/README.md）
 │   ├── g1_onboard_server.py                # Orin :8765 服务（Revo2 50Hz P1-P6 触觉闭环 + 硬件校准 + 三摄采集）
+│   ├── check_camera_streams.py             # PC 只读验收三路 MJPEG 与头部 RGB-D 快照
 │   ├── deploy_and_start_orin.sh            # PC -> Orin 一键同步、写 udev、装 systemd 自启或重启
 │   ├── install_orin_autostart.sh           # Orin 永久开机自启动安装/卸载脚本
-│   ├── setup_orin_camera_udev.sh           # 三摄厂商+序列号+接口号 udev 持久化规则生成脚本
+│   ├── setup_orin_camera_udev.sh           # Gemini 335 访问权限、双腕固定软链与 USB 电源规则
 │   ├── start_orin_teleop.sh                # Orin 前台调试启动脚本
 │   └── config/                             # udev 与 systemd 参考配置模板
 ├── g1_edu_u8/                              # PC 端 G1 EDU U8 仿真、PICO 4 Ultra 遥操、VR 图传与强脑手桥接
@@ -91,8 +92,8 @@ cd gear_sonic_deploy && just build && cd ..
 python g1_edu_u8/scripts/demo_revo2_primitives.py
 
 # 方式 B：完整 MuJoCo + SONIC + PICO 仿真三终端联调
-# 终端 1：启动银灰 G1 EDU U8 + Revo2 触觉仿真器
-python gear_sonic/scripts/run_sim_loop.py --wbc-version edu_u8_revo2
+# 终端 1：启动仿真器并发布三路仿真图像（不读取真机 Gemini 335）
+python gear_sonic/scripts/run_sim_loop.py --wbc-version edu_u8_revo2 --enable-offscreen --enable-image-publish
 # 终端 2：启动 PC 外设全家桶（仿真模式）
 ./g1_edu_u8/scripts/start_pc_teleop_stack.sh --mode sim
 # 终端 3：启动 SONIC C++ 全身运控（仿真模式）
@@ -101,19 +102,25 @@ python gear_sonic/scripts/run_sim_loop.py --wbc-version edu_u8_revo2
 
 ### 3. 真机部署与一键遥操（G1 EDU U8 + PICO 4 Ultra + Revo2 Touch）
 
-#### 步骤 A：首次部署 G1 Orin 机载服务（一次安装，后续开机自动常驻）
-```bash
-# 同步 G1_deploy/ 至 Orin + 固化三摄 udev + 安装 systemd 开机自启（开机零电机动作）
-./G1_deploy/deploy_and_start_orin.sh --install-autostart
-```
-详见 [`G1_deploy/README.md`](G1_deploy/README.md)。
+#### 步骤 A：部署 Orin 并在 PC 验收 Gemini 335 与双腕图传
 
-#### 步骤 B：本机两终端分离启动（外设与运控隔离，确保紧急时刻 `o` 键零延迟生效）
+先按[机载部署说明](G1_deploy/README.md)确认 Orin 的 `g1-sdk311` 环境能导入 `pyorbbecsdk`。部署会重启机载服务并重新初始化双手通信，请在机器人固定、双手空载、无人遥操作时进行。
+
 ```bash
-# 终端 1（非运控）：启动 RoboticsService + 三摄 VR 图传 + PICO 动捕 + Revo2 50Hz 触觉原语桥接
-./g1_edu_u8/scripts/start_pc_teleop_stack.sh
-# 可选：启动时自动执行一次硬件触觉零漂校准（请确认双手空载张开）
-./g1_edu_u8/scripts/start_pc_teleop_stack.sh --auto-calibrate-touch
+# PC：首次安装自启；已有自启、只需迁移相机规则时改用 --setup-udev
+./G1_deploy/deploy_and_start_orin.sh --install-autostart
+
+# 待三摄就绪后，在启用手桥之前只读验收（PC 需要 OpenCV 和 NumPy）
+python G1_deploy/check_camera_streams.py --seconds 30
+```
+
+确认输出 `"ok":true`。PICO 显示三路彩色图；需要深度时，从 `GET /cameras/snapshot` 取同一对头部图像及其 `head_K`。
+
+#### 步骤 B：本机两终端分离启动（外设与运控隔离）
+```bash
+# 终端 1：固定从 Orin 获取三摄，启动 PICO 动捕和 Revo2 手桥（可驱动双手）
+./g1_edu_u8/scripts/start_pc_teleop_stack.sh --fpv-source orin
+# 如需启动时自动校准触觉，确认双手空载张开后在上条命令末尾追加 --auto-calibrate-touch
 
 # 终端 2（独立运控前台 TTY）：确认头显画面清晰、双手响应正常后再启动！
 ./g1_edu_u8/scripts/start_pc_sonic_control.sh

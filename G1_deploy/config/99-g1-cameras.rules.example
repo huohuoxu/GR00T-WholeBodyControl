@@ -1,17 +1,12 @@
-# Reference udev rules for Unitree G1 EDU U8 Jetson Orin NX (Ubuntu 20.04 / systemd 245+)
-# NOTE: Do NOT copy this file verbatim if your D435i serial differs.
-# Run `bash /home/unitree/g1-bringup/setup_orin_camera_udev.sh` on Orin to auto-detect
-# your exact camera serials and install `/etc/udev/rules.d/99-g1-cameras.rules`.
+# Unitree G1 Orin NX — installed by setup_orin_camera_udev.sh.
+# Gemini 335: pyorbbecsdk selects the USB device, then opens color/depth via V4L2.
+ACTION=="add|change", SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="2bc5", ATTR{idProduct}=="0800", GROUP="video", MODE="0660"
+SUBSYSTEM=="video4linux", KERNEL=="video*", ATTRS{idVendor}=="2bc5", ATTRS{idProduct}=="0800", GROUP="video", MODE="0660"
 
-# 1. Head Intel RealSense D435i RGB (YUYV, USB interface 03, V4L2 index 0)
-SUBSYSTEM=="video4linux", KERNEL=="video*", ATTRS{idVendor}=="8086", ATTRS{idProduct}=="0b3a", ENV{ID_SERIAL}=="Intel_R__RealSense_TM__Depth_Camera_435i_Intel_R__RealSense_TM__Depth_Camera_435i_<D435I_SERIAL>", ENV{ID_USB_INTERFACE_NUM}=="03", ATTR{index}=="0", ENV{ID_V4L_CAPABILITIES}=="*:capture:*", MODE="0666", SYMLINK+="g1_cam_head_rgb"
-
-# 2. Left Wrist Abham UVC Camera (HHW001)
+# Abham wrists: bind only the known capture nodes, regardless of enumeration order.
 SUBSYSTEM=="video4linux", KERNEL=="video*", ATTRS{idVendor}=="1c45", ATTRS{idProduct}=="6200", ENV{ID_SERIAL}=="Abham_Abham_Image_HHW001", ENV{ID_USB_INTERFACE_NUM}=="00", ATTR{index}=="0", ENV{ID_V4L_CAPABILITIES}=="*:capture:*", MODE="0666", SYMLINK+="g1_cam_left_wrist"
-
-# 3. Right Wrist Abham UVC Camera (HHW002)
 SUBSYSTEM=="video4linux", KERNEL=="video*", ATTRS{idVendor}=="1c45", ATTRS{idProduct}=="6200", ENV{ID_SERIAL}=="Abham_Abham_Image_HHW002", ENV{ID_USB_INTERFACE_NUM}=="00", ATTR{index}=="0", ENV{ID_V4L_CAPABILITIES}=="*:capture:*", MODE="0666", SYMLINK+="g1_cam_right_wrist"
 
-# 4. Disable USB autosuspend for all 3 cameras (prevents USB resets on Jetson Orin)
-ACTION=="add|change", SUBSYSTEM=="usb", ATTR{idVendor}=="8086", ATTR{idProduct}=="0b3a", TEST=="power/control", ATTR{power/control}="on", ATTR{power/autosuspend}="-1"
+# Disable USB autosuspend for Gemini 335 and Abham wrists.
+ACTION=="add|change", SUBSYSTEM=="usb", ATTR{idVendor}=="2bc5", ATTR{idProduct}=="0800", TEST=="power/control", ATTR{power/control}="on", ATTR{power/autosuspend}="-1"
 ACTION=="add|change", SUBSYSTEM=="usb", ATTR{idVendor}=="1c45", ATTR{idProduct}=="6200", TEST=="power/control", ATTR{power/control}="on", ATTR{power/autosuspend}="-1"

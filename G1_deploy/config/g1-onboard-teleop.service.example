@@ -2,7 +2,7 @@
 # Target path on G1 Orin NX: /etc/systemd/system/g1-onboard-teleop.service
 
 [Unit]
-Description=Unitree G1 EDU U8 Onboard Teleop Server (Revo2 Hands + Tri-Cameras)
+Description=Unitree G1 EDU U8 Teleop (Revo2 Hands / Gemini 335 RGB-D / Abham Wrists)
 After=network-online.target multi-user.target
 Wants=network-online.target
 

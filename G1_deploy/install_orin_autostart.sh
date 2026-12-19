@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# G1 Orin 机载服务永久开机自启动安装脚本 (systemd + 摄像头 udev 固定映射)
+# G1 Orin 机载服务永久开机自启动安装脚本 (systemd + Gemini 335 权限和双腕 udev 软链)
 # 在 G1 Orin (192.168.123.164) 上运行一次即可永久生效：
 #   bash /home/unitree/g1-bringup/install_orin_autostart.sh
 # 卸载/停用自启动：
@@ -19,15 +19,15 @@ PYTHON_BIN="/home/unitree/miniconda3/envs/g1-sdk311/bin/python"
 SERVER_PY="${ORIN_DIR}/g1_onboard_server.py"
 UDEV_SCRIPT="${ORIN_DIR}/setup_orin_camera_udev.sh"
 PORT="${ORIN_PORT:-8765}"
-EXTRA_ARGS="--port ${PORT} --hands-only --tri-cameras"
+CAMERA_ARG="--tri-cameras"
 ACTION="install"
 
 for arg in "$@"; do
     case "$arg" in
         --uninstall|--disable) ACTION="uninstall" ;;
-        --head-only) EXTRA_ARGS="--port ${PORT} --hands-only --head-camera" ;;
-        --no-camera) EXTRA_ARGS="--port ${PORT} --hands-only" ;;
-        --tri-cameras) EXTRA_ARGS="--port ${PORT} --hands-only --tri-cameras" ;;
+        --head-only) CAMERA_ARG="--head-camera" ;;
+        --no-camera) CAMERA_ARG="" ;;
+        --tri-cameras) CAMERA_ARG="--tri-cameras" ;;
         -h|--help)
             echo "用法: bash $0 [--tri-cameras(默认) | --head-only | --no-camera | --uninstall]"
             exit 0
@@ -45,7 +45,7 @@ if [ "$ACTION" = "uninstall" ]; then
 fi
 
 echo "=================================================================="
-echo "  Unitree G1 Orin 永久开机自启动安装 (udev 固定映射 + systemd 服务)"
+echo "  Unitree G1 Orin 永久开机自启动安装 (Gemini 335 与双腕 udev + systemd 服务)"
 echo "=================================================================="
 
 if [ ! -x "$PYTHON_BIN" ]; then
@@ -57,7 +57,18 @@ if [ ! -f "$SERVER_PY" ]; then
     exit 1
 fi
 
-# 1. 先安装并触发三摄厂商+序列号 udev 持久化规则
+# 只检查 Python 依赖，不在旧服务仍持有设备时打开相机。
+if [[ -n "$CAMERA_ARG" ]] && ! "$PYTHON_BIN" -c 'import cv2, numpy, pyorbbecsdk'; then
+    echo "[ERROR] 请按 G1_deploy/README.md 在 g1-sdk311 中检查 Gemini 335 SDK (pyorbbecsdk2)。" >&2
+    exit 1
+fi
+
+if ! [[ "$PORT" =~ ^[1-9][0-9]{0,4}$ ]] || (( PORT > 65535 )); then
+    echo "[ERROR] ORIN_PORT 应为 1 到 65535 的整数" >&2
+    exit 1
+fi
+
+# 1. 为 Gemini 335 设置 video 组权限，为双腕创建固定软链
 if [ -f "$UDEV_SCRIPT" ]; then
     bash "$UDEV_SCRIPT"
 else
@@ -81,10 +92,11 @@ if [ -n "$OLD_PIDS" ]; then
 fi
 
 # 3. 写入 systemd unit 文件
-TMP_UNIT="/tmp/${SERVICE_NAME}.generated"
+TMP_UNIT="$(mktemp)"
+trap 'rm -f -- "$TMP_UNIT"' EXIT
 cat > "$TMP_UNIT" <<EOF
 [Unit]
-Description=Unitree G1 EDU U8 Onboard Teleop Server (Revo2 Hands + Tri-Cameras)
+Description=Unitree G1 EDU U8 Teleop (Revo2 Hands / Gemini 335 RGB-D / Abham Wrists)
 After=network-online.target multi-user.target
 Wants=network-online.target
 
@@ -95,7 +107,7 @@ Group=unitree
 SupplementaryGroups=dialout video
 WorkingDirectory=${ORIN_DIR}
 Environment=PYTHONUNBUFFERED=1
-ExecStart=${PYTHON_BIN} -u ${SERVER_PY} ${EXTRA_ARGS}
+ExecStart=${PYTHON_BIN} -u ${SERVER_PY} --port ${PORT} --hands-only${CAMERA_ARG:+ $CAMERA_ARG}
 Restart=always
 RestartSec=3
 KillMode=control-group
@@ -107,17 +119,16 @@ StandardError=journal
 WantedBy=multi-user.target
 EOF
 
-sudo cp "$TMP_UNIT" "$UNIT_PATH"
-sudo chmod 644 "$UNIT_PATH"
+sudo install -o root -g root -m 0644 "$TMP_UNIT" "$UNIT_PATH"
 sudo systemctl daemon-reload
 sudo systemctl enable "${SERVICE_NAME}"
 sudo systemctl restart "${SERVICE_NAME}"
 
-# 4. 等待服务启动并验证 /health
+# 4. 仅检查 HTTP 服务。三摄和深度用 PC 上的 check_camera_streams.py 验收。
 echo "[Autostart] 等待 http://127.0.0.1:${PORT}/health 就绪..."
 READY=0
 for _ in 1 2 3 4 5 6 7 8 9 10; do
-    if curl -sS --max-time 1 "http://127.0.0.1:${PORT}/health" >/dev/null 2>&1; then
+    if curl --noproxy '*' -fsS --max-time 1 "http://127.0.0.1:${PORT}/health" >/dev/null 2>&1; then
         READY=1
         break
     fi
@@ -130,11 +141,12 @@ sudo systemctl status "${SERVICE_NAME}" --no-pager -l | head -n 20 || true
 
 echo ""
 if [ "$READY" -eq 1 ]; then
-    echo "[Autostart] ✅ 机载服务已永久加入开机自启动，当前实时 /health:"
-    curl -sS --max-time 2 "http://127.0.0.1:${PORT}/health" | python3 -m json.tool
+    echo "[Autostart] HTTP 服务已响应。默认三摄模式下，待相机就绪后请在 PC 运行 python G1_deploy/check_camera_streams.py --seconds 30"
+    curl --noproxy '*' -fsS --max-time 2 "http://127.0.0.1:${PORT}/health" | python3 -m json.tool
 else
     echo "[WARN] 服务尚未在 10s 内响应 /health，请查看日志: journalctl -u ${SERVICE_NAME} -n 50 --no-pager"
     journalctl -u "${SERVICE_NAME}" -n 25 --no-pager || true
+    exit 1
 fi
 
 echo ""
