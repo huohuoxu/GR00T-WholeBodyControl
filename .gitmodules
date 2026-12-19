@@ -1,0 +1,6 @@
+[submodule "external_dependencies/revo2_description"]
+	path = external_dependencies/revo2_description
+	url = https://github.com/BrainCoTech/revo2_description.git
+[submodule "external_dependencies/unitree-g1-brainco-hand"]
+	path = external_dependencies/unitree-g1-brainco-hand
+	url = https://github.com/BrainCoTech/unitree-g1-brainco-hand.git

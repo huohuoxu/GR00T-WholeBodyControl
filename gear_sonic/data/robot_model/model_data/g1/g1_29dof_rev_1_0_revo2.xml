@@ -1,0 +1,746 @@
+<mujoco model="g1_29dof_rev_1_0_revo2">
+  <compiler angle="radian" meshdir="meshes" balanceinertia="true" boundmass="1e-4" boundinertia="1e-8" />
+  <default>
+    <default class="torso_motor">
+      <joint damping="0.05" armature="0.01" frictionloss="0.2" />
+    </default>
+    <default class="leg_motor">
+      <joint damping="0.05" armature="0.01" frictionloss="0.2" />
+    </default>
+    <default class="ankle_motor">
+      <joint damping="0.05" armature="0.01" frictionloss="0.2" />
+    </default>
+    <default class="arm_motor">
+      <joint damping="0.05" armature="0.01" frictionloss="0.2" />
+    </default>
+    <default class="wrist_motor">
+      <joint damping="0.05" armature="0.01" frictionloss="0.1" />
+    </default>
+    <default class="revo2_active_joint">
+      <joint damping="0.15" armature="0.003" frictionloss="0.01" />
+    </default>
+    <default class="revo2_mimic_joint">
+      <joint damping="0.08" armature="0.0015" frictionloss="0.005" />
+    </default>
+    <default class="revo2_pos_actuator">
+      <position kp="4.0" kv="0.22" />
+    </default>
+  </default>
+  <asset>
+    <material name="g1_silver_metal" rgba="0.45 0.47 0.50 1" specular="0.88" shininess="0.68" reflectance="0.08" />
+    <material name="g1_dark_matte" rgba="0.14 0.14 0.15 1" specular="0.32" shininess="0.35" reflectance="0.02" />
+    <material name="g1_logo_dark" rgba="0.08 0.08 0.09 1" specular="0.25" shininess="0.30" />
+    <material name="revo2_black_body" rgba="0.13 0.13 0.15 1" specular="0.42" shininess="0.45" reflectance="0.03" />
+    <material name="revo2_palm_accent" rgba="0.22 0.23 0.26 1" specular="0.50" shininess="0.50" />
+    <material name="revo2_tactile_pad" rgba="0.27 0.29 0.33 1" specular="0.15" shininess="0.15" />
+    <mesh name="pelvis" file="pelvis.STL" />
+    <mesh name="pelvis_contour_link" file="pelvis_contour_link.STL" />
+    <mesh name="left_hip_pitch_link" file="left_hip_pitch_link.STL" />
+    <mesh name="left_hip_roll_link" file="left_hip_roll_link.STL" />
+    <mesh name="left_hip_yaw_link" file="left_hip_yaw_link.STL" />
+    <mesh name="left_knee_link" file="left_knee_link.STL" />
+    <mesh name="left_ankle_pitch_link" file="left_ankle_pitch_link.STL" />
+    <mesh name="left_ankle_roll_link" file="left_ankle_roll_link.STL" />
+    <mesh name="right_hip_pitch_link" file="right_hip_pitch_link.STL" />
+    <mesh name="right_hip_roll_link" file="right_hip_roll_link.STL" />
+    <mesh name="right_hip_yaw_link" file="right_hip_yaw_link.STL" />
+    <mesh name="right_knee_link" file="right_knee_link.STL" />
+    <mesh name="right_ankle_pitch_link" file="right_ankle_pitch_link.STL" />
+    <mesh name="right_ankle_roll_link" file="right_ankle_roll_link.STL" />
+    <mesh name="waist_yaw_link" file="waist_yaw_link_rev_1_0.STL" />
+    <mesh name="waist_roll_link" file="waist_roll_link_rev_1_0.STL" />
+    <mesh name="torso_link" file="torso_link_rev_1_0.STL" />
+    <mesh name="logo_link" file="logo_link.STL" />
+    <mesh name="head_link" file="head_link.STL" />
+    <mesh name="left_shoulder_pitch_link" file="left_shoulder_pitch_link.STL" />
+    <mesh name="left_shoulder_roll_link" file="left_shoulder_roll_link.STL" />
+    <mesh name="left_shoulder_yaw_link" file="left_shoulder_yaw_link.STL" />
+    <mesh name="left_elbow_link" file="left_elbow_link.STL" />
+    <mesh name="left_wrist_roll_link" file="left_wrist_roll_link.STL" />
+    <mesh name="left_wrist_pitch_link" file="left_wrist_pitch_link.STL" />
+    <mesh name="left_wrist_yaw_link" file="left_wrist_yaw_link.STL" />
+    <mesh name="right_shoulder_pitch_link" file="right_shoulder_pitch_link.STL" />
+    <mesh name="right_shoulder_roll_link" file="right_shoulder_roll_link.STL" />
+    <mesh name="right_shoulder_yaw_link" file="right_shoulder_yaw_link.STL" />
+    <mesh name="right_elbow_link" file="right_elbow_link.STL" />
+    <mesh name="right_wrist_roll_link" file="right_wrist_roll_link.STL" />
+    <mesh name="right_wrist_pitch_link" file="right_wrist_pitch_link.STL" />
+    <mesh name="right_wrist_yaw_link" file="right_wrist_yaw_link.STL" />
+    <mesh name="revo2_left_left_base_link" file="revo2_left_base_link.STL" />
+    <mesh name="revo2_left_left_base_visual_link" file="revo2_left_base_visual_link.STL" />
+    <mesh name="revo2_left_left_thumb_metacarpal_link" file="revo2_left_thumb_metacarpal_link.STL" />
+    <mesh name="revo2_left_left_thumb_proximal_visual_link" file="revo2_left_thumb_proximal_visual_link.STL" />
+    <mesh name="revo2_left_left_thumb_proximal_link" file="revo2_left_thumb_proximal_link.STL" />
+    <mesh name="revo2_left_left_thumb_distal_link" file="revo2_left_thumb_distal_link.STL" />
+    <mesh name="revo2_left_left_thumb_touch_link" file="revo2_left_thumb_touch_link.STL" />
+    <mesh name="revo2_left_left_index_proximal_link" file="revo2_left_index_proximal_link.STL" />
+    <mesh name="revo2_left_left_index_distal_link" file="revo2_left_index_distal_link.STL" />
+    <mesh name="revo2_left_left_index_touch_link" file="revo2_left_index_touch_link.STL" />
+    <mesh name="revo2_left_left_middle_proximal_link" file="revo2_left_middle_proximal_link.STL" />
+    <mesh name="revo2_left_left_middle_distal_link" file="revo2_left_middle_distal_link.STL" />
+    <mesh name="revo2_left_left_middle_touch_link" file="revo2_left_middle_touch_link.STL" />
+    <mesh name="revo2_left_left_ring_proximal_link" file="revo2_left_ring_proximal_link.STL" />
+    <mesh name="revo2_left_left_ring_distal_link" file="revo2_left_ring_distal_link.STL" />
+    <mesh name="revo2_left_left_ring_touch_link" file="revo2_left_ring_touch_link.STL" />
+    <mesh name="revo2_left_left_pinky_proximal_link" file="revo2_left_pinky_proximal_link.STL" />
+    <mesh name="revo2_left_left_pinky_distal_link" file="revo2_left_pinky_distal_link.STL" />
+    <mesh name="revo2_left_left_pinky_touch_link" file="revo2_left_pinky_touch_link.STL" />
+    <mesh name="revo2_right_right_base_link" file="revo2_right_base_link.STL" />
+    <mesh name="revo2_right_right_base_visual_link" file="revo2_right_base_visual_link.STL" />
+    <mesh name="revo2_right_right_thumb_metacarpal_link" file="revo2_right_thumb_metacarpal_link.STL" />
+    <mesh name="revo2_right_right_thumb_proximal_visual_link" file="revo2_right_thumb_proximal_visual_link.STL" />
+    <mesh name="revo2_right_right_thumb_proximal_link" file="revo2_right_thumb_proximal_link.STL" />
+    <mesh name="revo2_right_right_thumb_distal_link" file="revo2_right_thumb_distal_link.STL" />
+    <mesh name="revo2_right_right_thumb_touch_link" file="revo2_right_thumb_touch_link.STL" />
+    <mesh name="revo2_right_right_index_proximal_link" file="revo2_right_index_proximal_link.STL" />
+    <mesh name="revo2_right_right_index_distal_link" file="revo2_right_index_distal_link.STL" />
+    <mesh name="revo2_right_right_index_touch_link" file="revo2_right_index_touch_link.STL" />
+    <mesh name="revo2_right_right_middle_proximal_link" file="revo2_right_middle_proximal_link.STL" />
+    <mesh name="revo2_right_right_middle_distal_link" file="revo2_right_middle_distal_link.STL" />
+    <mesh name="revo2_right_right_middle_touch_link" file="revo2_right_middle_touch_link.STL" />
+    <mesh name="revo2_right_right_ring_proximal_link" file="revo2_right_ring_proximal_link.STL" />
+    <mesh name="revo2_right_right_ring_distal_link" file="revo2_right_ring_distal_link.STL" />
+    <mesh name="revo2_right_right_ring_touch_link" file="revo2_right_ring_touch_link.STL" />
+    <mesh name="revo2_right_right_pinky_proximal_link" file="revo2_right_pinky_proximal_link.STL" />
+    <mesh name="revo2_right_right_pinky_distal_link" file="revo2_right_pinky_distal_link.STL" />
+    <mesh name="revo2_right_right_pinky_touch_link" file="revo2_right_pinky_touch_link.STL" />
+  </asset>
+  <worldbody>
+    <body name="pelvis" pos="0 0 0.793">
+      <inertial pos="0 0 -0.07605" quat="1 0 -0.000399148 0" mass="3.813" diaginertia="0.010549 0.0093089 0.0079184" />
+      <joint name="floating_base_joint" type="free" limited="false" actuatorfrclimited="false" />
+      <geom type="mesh" contype="0" conaffinity="0" group="1" density="0" mesh="pelvis" material="g1_dark_matte" />
+      <geom type="mesh" contype="0" conaffinity="0" group="1" density="0" mesh="pelvis_contour_link" material="g1_silver_metal" />
+      <geom type="mesh" mesh="pelvis_contour_link" group="3" material="g1_silver_metal" />
+      <body name="left_hip_pitch_link" pos="0 0.064452 -0.1027">
+        <inertial pos="0.002741 0.047791 -0.02606" quat="0.954862 0.293964 0.0302556 0.030122" mass="1.35" diaginertia="0.00181517 0.00153422 0.00116212" />
+        <joint name="left_hip_pitch_joint" pos="0 0 0" axis="0 1 0" range="-2.5307 2.8798" actuatorfrcrange="-88 88" class="leg_motor" />
+        <geom type="mesh" contype="0" conaffinity="0" group="1" density="0" mesh="left_hip_pitch_link" material="g1_dark_matte" />
+        <geom type="mesh" mesh="left_hip_pitch_link" group="3" material="g1_dark_matte" />
+        <body name="left_hip_roll_link" pos="0 0.052 -0.030465" quat="0.996179 0 -0.0873386 0">
+          <inertial pos="0.029812 -0.001045 -0.087934" quat="0.977808 -1.97119e-05 0.205576 -0.0403793" mass="1.52" diaginertia="0.00254986 0.00241169 0.00148755" />
+          <joint name="left_hip_roll_joint" pos="0 0 0" axis="1 0 0" range="-0.5236 2.9671" actuatorfrcrange="-88 88" class="leg_motor" />
+          <geom type="mesh" contype="0" conaffinity="0" group="1" density="0" mesh="left_hip_roll_link" material="g1_silver_metal" />
+          <geom type="mesh" mesh="left_hip_roll_link" group="3" material="g1_silver_metal" />
+          <body name="left_hip_yaw_link" pos="0.025001 0 -0.12412">
+            <inertial pos="-0.057709 -0.010981 -0.15078" quat="0.600598 0.15832 0.223482 0.751181" mass="1.702" diaginertia="0.00776166 0.00717575 0.00160139" />
+            <joint name="left_hip_yaw_joint" pos="0 0 0" axis="0 0 1" range="-2.7576 2.7576" actuatorfrcrange="-88 88" class="leg_motor" />
+            <geom type="mesh" contype="0" conaffinity="0" group="1" density="0" mesh="left_hip_yaw_link" material="g1_silver_metal" />
+            <geom type="mesh" mesh="left_hip_yaw_link" group="3" material="g1_silver_metal" />
+            <body name="left_knee_link" pos="-0.078273 0.0021489 -0.17734" quat="0.996179 0 0.0873386 0">
+              <inertial pos="0.005457 0.003964 -0.12074" quat="0.923418 -0.0327699 0.0158246 0.382067" mass="1.932" diaginertia="0.0113804 0.0112778 0.00146458" />
+              <joint name="left_knee_joint" pos="0 0 0" axis="0 1 0" range="-0.087267 2.8798" actuatorfrcrange="-139 139" class="leg_motor" />
+              <geom type="mesh" contype="0" conaffinity="0" group="1" density="0" mesh="left_knee_link" material="g1_silver_metal" />
+              <geom type="mesh" mesh="left_knee_link" group="3" material="g1_silver_metal" />
+              <body name="left_ankle_pitch_link" pos="0 -9.4445e-05 -0.30001">
+                <inertial pos="-0.007269 0 0.011137" quat="0.603053 0.369225 0.369225 0.603053" mass="0.074" diaginertia="1.89e-05 1.40805e-05 6.9195e-06" />
+                <joint name="left_ankle_pitch_joint" pos="0 0 0" axis="0 1 0" range="-0.87267 0.5236" actuatorfrcrange="-50 50" class="ankle_motor" />
+                <geom type="mesh" contype="0" conaffinity="0" group="1" density="0" mesh="left_ankle_pitch_link" material="g1_silver_metal" />
+                <geom type="mesh" mesh="left_ankle_pitch_link" group="3" material="g1_silver_metal" />
+                <body name="left_ankle_roll_link" pos="0 0 -0.017558">
+                  <inertial pos="0.026505 0 -0.016425" quat="-0.000481092 0.728482 -0.000618967 0.685065" mass="0.608" diaginertia="0.00167218 0.0016161 0.000217621" />
+                  <joint name="left_ankle_roll_joint" pos="0 0 0" axis="1 0 0" range="-0.2618 0.2618" actuatorfrcrange="-50 50" class="ankle_motor" />
+                  <geom type="mesh" contype="0" conaffinity="0" group="1" density="0" mesh="left_ankle_roll_link" material="g1_dark_matte" />
+                  <geom type="box" size="0.085 0.03 0.005" pos="0.035 0 -0.03" group="3" material="g1_silver_metal" />
+                </body>
+              </body>
+            </body>
+          </body>
+        </body>
+      </body>
+      <body name="right_hip_pitch_link" pos="0 -0.064452 -0.1027">
+        <inertial pos="0.002741 -0.047791 -0.02606" quat="0.954862 -0.293964 0.0302556 -0.030122" mass="1.35" diaginertia="0.00181517 0.00153422 0.00116212" />
+        <joint name="right_hip_pitch_joint" pos="0 0 0" axis="0 1 0" range="-2.5307 2.8798" actuatorfrcrange="-88 88" class="leg_motor" />
+        <geom type="mesh" contype="0" conaffinity="0" group="1" density="0" mesh="right_hip_pitch_link" material="g1_dark_matte" />
+        <geom type="mesh" mesh="right_hip_pitch_link" group="3" material="g1_dark_matte" />
+        <body name="right_hip_roll_link" pos="0 -0.052 -0.030465" quat="0.996179 0 -0.0873386 0">
+          <inertial pos="0.029812 0.001045 -0.087934" quat="0.977808 1.97119e-05 0.205576 0.0403793" mass="1.52" diaginertia="0.00254986 0.00241169 0.00148755" />
+          <joint name="right_hip_roll_joint" pos="0 0 0" axis="1 0 0" range="-2.9671 0.5236" actuatorfrcrange="-88 88" class="leg_motor" />
+          <geom type="mesh" contype="0" conaffinity="0" group="1" density="0" mesh="right_hip_roll_link" material="g1_silver_metal" />
+          <geom type="mesh" mesh="right_hip_roll_link" group="3" material="g1_silver_metal" />
+          <body name="right_hip_yaw_link" pos="0.025001 0 -0.12412">
+            <inertial pos="-0.057709 0.010981 -0.15078" quat="0.751181 0.223482 0.15832 0.600598" mass="1.702" diaginertia="0.00776166 0.00717575 0.00160139" />
+            <joint name="right_hip_yaw_joint" pos="0 0 0" axis="0 0 1" range="-2.7576 2.7576" actuatorfrcrange="-88 88" class="leg_motor" />
+            <geom type="mesh" contype="0" conaffinity="0" group="1" density="0" mesh="right_hip_yaw_link" material="g1_silver_metal" />
+            <geom type="mesh" mesh="right_hip_yaw_link" group="3" material="g1_silver_metal" />
+            <body name="right_knee_link" pos="-0.078273 -0.0021489 -0.17734" quat="0.996179 0 0.0873386 0">
+              <inertial pos="0.005457 -0.003964 -0.12074" quat="0.923439 0.0345276 0.0116333 -0.382012" mass="1.932" diaginertia="0.011374 0.0112843 0.00146452" />
+              <joint name="right_knee_joint" pos="0 0 0" axis="0 1 0" range="-0.087267 2.8798" actuatorfrcrange="-139 139" class="leg_motor" />
+              <geom type="mesh" contype="0" conaffinity="0" group="1" density="0" mesh="right_knee_link" material="g1_silver_metal" />
+              <geom type="mesh" mesh="right_knee_link" group="3" material="g1_silver_metal" />
+              <body name="right_ankle_pitch_link" pos="0 9.4445e-05 -0.30001">
+                <inertial pos="-0.007269 0 0.011137" quat="0.603053 0.369225 0.369225 0.603053" mass="0.074" diaginertia="1.89e-05 1.40805e-05 6.9195e-06" />
+                <joint name="right_ankle_pitch_joint" pos="0 0 0" axis="0 1 0" range="-0.87267 0.5236" actuatorfrcrange="-50 50" class="ankle_motor" />
+                <geom type="mesh" contype="0" conaffinity="0" group="1" density="0" mesh="right_ankle_pitch_link" material="g1_silver_metal" />
+                <geom type="mesh" mesh="right_ankle_pitch_link" group="3" material="g1_silver_metal" />
+                <body name="right_ankle_roll_link" pos="0 0 -0.017558">
+                  <inertial pos="0.026505 0 -0.016425" quat="0.000481092 0.728482 0.000618967 0.685065" mass="0.608" diaginertia="0.00167218 0.0016161 0.000217621" />
+                  <joint name="right_ankle_roll_joint" pos="0 0 0" axis="1 0 0" range="-0.2618 0.2618" actuatorfrcrange="-50 50" class="ankle_motor" />
+                  <geom type="mesh" contype="0" conaffinity="0" group="1" density="0" mesh="right_ankle_roll_link" material="g1_dark_matte" />
+                  <geom type="box" size="0.085 0.03 0.005" pos="0.035 0 -0.03" group="3" material="g1_silver_metal" />
+                </body>
+              </body>
+            </body>
+          </body>
+        </body>
+      </body>
+      <body name="waist_yaw_link">
+        <inertial pos="0.003494 0.000233 0.018034" quat="0.289697 0.591001 -0.337795 0.672821" mass="0.214" diaginertia="0.000163531 0.000107714 0.000102205" />
+        <joint name="waist_yaw_joint" pos="0 0 0" axis="0 0 1" range="-2.618 2.618" actuatorfrcrange="-88 88" class="torso_motor" />
+        <geom type="mesh" contype="0" conaffinity="0" group="1" density="0" mesh="waist_yaw_link" material="g1_silver_metal" />
+        <body name="waist_roll_link" pos="-0.0039635 0 0.044">
+          <inertial pos="0 2.3e-05 0" quat="0.5 0.5 -0.5 0.5" mass="0.086" diaginertia="8.245e-06 7.079e-06 6.339e-06" />
+          <joint name="waist_roll_joint" pos="0 0 0" axis="1 0 0" range="-0.52 0.52" actuatorfrcrange="-50 50" class="torso_motor" />
+          <geom type="mesh" contype="0" conaffinity="0" group="1" density="0" mesh="waist_roll_link" material="g1_silver_metal" />
+          <body name="torso_link">
+            <camera name="head_camera" pos="0.06 0.0 0.46" euler="0 -0.8 -1.57" />
+            <inertial pos="0.00203158 0.000339683 0.184568" quat="0.999803 -6.03319e-05 0.0198256 0.00131986" mass="7.818" diaginertia="0.121847 0.109825 0.0273735" />
+            <joint name="waist_pitch_joint" pos="0 0 0" axis="0 1 0" range="-0.52 0.52" actuatorfrcrange="-50 50" class="torso_motor" />
+            <geom type="mesh" contype="0" conaffinity="0" group="1" density="0" mesh="torso_link" material="g1_silver_metal" />
+            <geom type="mesh" mesh="torso_link" group="3" material="g1_silver_metal" />
+            <geom pos="0.0039635 0 -0.044" quat="1 0 0 0" type="mesh" contype="0" conaffinity="0" group="1" density="0" mesh="logo_link" material="g1_logo_dark" />
+            <geom pos="0.0039635 0 -0.044" quat="1 0 0 0" type="mesh" mesh="logo_link" group="3" material="g1_silver_metal" />
+            <geom pos="0.0039635 0 -0.044" type="mesh" contype="0" conaffinity="0" group="1" density="0" mesh="head_link" material="g1_dark_matte" />
+            <geom pos="0.0039635 0 -0.044" type="mesh" mesh="head_link" group="3" material="g1_dark_matte" />
+            <site name="imu" size="0.01" pos="-0.03959 -0.00224 0.14792" />
+            <body name="left_shoulder_pitch_link" pos="0.0039563 0.10022 0.24778" quat="0.990264 0.139201 1.38722e-05 -9.86868e-05">
+              <inertial pos="0 0.035892 -0.011628" quat="0.654152 0.0130458 -0.326267 0.68225" mass="0.718" diaginertia="0.000465864 0.000432842 0.000406394" />
+              <joint name="left_shoulder_pitch_joint" pos="0 0 0" axis="0 1 0" range="-3.0892 2.6704" actuatorfrcrange="-25 25" class="arm_motor" />
+              <geom type="mesh" contype="0" conaffinity="0" group="1" density="0" mesh="left_shoulder_pitch_link" material="g1_silver_metal" />
+              <geom size="0.03 0.025" pos="0 0.04 -0.01" quat="0.707107 0 0.707107 0" type="cylinder" group="3" material="g1_silver_metal" />
+              <body name="left_shoulder_roll_link" pos="0 0.038 -0.013831" quat="0.990268 -0.139172 0 0">
+                <inertial pos="-0.000227 0.00727 -0.063243" quat="0.701256 -0.0196223 -0.00710317 0.712604" mass="0.643" diaginertia="0.000691311 0.000618011 0.000388977" />
+                <joint name="left_shoulder_roll_joint" pos="0 0 0" axis="1 0 0" range="-1.5882 2.2515" actuatorfrcrange="-25 25" class="arm_motor" />
+                <geom type="mesh" contype="0" conaffinity="0" group="1" density="0" mesh="left_shoulder_roll_link" material="g1_silver_metal" />
+                <geom size="0.03 0.015" pos="-0.004 0.006 -0.053" type="cylinder" group="3" material="g1_silver_metal" />
+                <body name="left_shoulder_yaw_link" pos="0 0.00624 -0.1032">
+                  <inertial pos="0.010773 -0.002949 -0.072009" quat="0.716879 -0.0964829 -0.0679942 0.687134" mass="0.734" diaginertia="0.00106187 0.00103217 0.000400661" />
+                  <joint name="left_shoulder_yaw_joint" pos="0 0 0" axis="0 0 1" range="-2.618 2.618" actuatorfrcrange="-25 25" class="arm_motor" />
+                  <geom type="mesh" contype="0" conaffinity="0" group="1" density="0" mesh="left_shoulder_yaw_link" material="g1_silver_metal" />
+                  <geom type="mesh" mesh="left_shoulder_yaw_link" group="3" material="g1_silver_metal" />
+                  <body name="left_elbow_link" pos="0.015783 0 -0.080518">
+                    <inertial pos="0.064956 0.004454 -0.010062" quat="0.541765 0.636132 0.388821 0.388129" mass="0.6" diaginertia="0.000443035 0.000421612 0.000259353" />
+                    <joint name="left_elbow_joint" pos="0 0 0" axis="0 1 0" range="-1.0472 2.0944" actuatorfrcrange="-25 25" class="arm_motor" />
+                    <geom type="mesh" contype="0" conaffinity="0" group="1" density="0" mesh="left_elbow_link" material="g1_silver_metal" />
+                    <geom type="mesh" mesh="left_elbow_link" group="3" material="g1_silver_metal" />
+                    <body name="left_wrist_roll_link" pos="0.1 0.00188791 -0.01">
+                      <inertial pos="0.0171394 0.000537591 4.8864e-07" quat="0.575338 0.411667 -0.574906 0.411094" mass="0.085445" diaginertia="5.48211e-05 4.96646e-05 3.57798e-05" />
+                      <joint name="left_wrist_roll_joint" pos="0 0 0" axis="1 0 0" range="-1.97222 1.97222" actuatorfrcrange="-25 25" class="arm_motor" />
+                      <geom type="mesh" contype="0" conaffinity="0" group="1" density="0" mesh="left_wrist_roll_link" material="g1_silver_metal" />
+                      <geom type="mesh" mesh="left_wrist_roll_link" group="3" material="g1_silver_metal" />
+                      <body name="left_wrist_pitch_link" pos="0.038 0 0">
+                        <inertial pos="0.0229999 -0.00111685 -0.00111658" quat="0.249998 0.661363 0.293036 0.643608" mass="0.48405" diaginertia="0.000430353 0.000429873 0.000164648" />
+                        <joint name="left_wrist_pitch_joint" pos="0 0 0" axis="0 1 0" range="-1.61443 1.61443" actuatorfrcrange="-5 5" class="wrist_motor" />
+                        <geom type="mesh" contype="0" conaffinity="0" group="1" density="0" mesh="left_wrist_pitch_link" material="g1_silver_metal" />
+                        <geom type="mesh" mesh="left_wrist_pitch_link" group="3" material="g1_silver_metal" />
+                        <body name="left_wrist_yaw_link" pos="0.046 0 0">
+                          <inertial pos="0.02200382 0.00049485 0.00053861" mass="0.08457647" fullinertia="4.929129e-05 5.973338e-05 3.928084e-05 -4.573549e-07 4.458676e-06 4.321720e-07" />
+                          <joint name="left_wrist_yaw_joint" pos="0 0 0" axis="0 0 1" range="-1.61443 1.61443" actuatorfrcrange="-5 5" class="wrist_motor" />
+                          <geom type="mesh" contype="0" conaffinity="0" group="1" density="0" mesh="left_wrist_yaw_link" material="g1_silver_metal" />
+                          <geom type="mesh" mesh="left_wrist_yaw_link" group="3" material="g1_silver_metal" />
+                          <!-- G1 EDU U8 Left Wrist Camera (Abham UVC HHW001, palm-side mount, ~19.5 mm behind Revo2 flange) -->
+                          <geom name="left_wrist_cam_collar" type="cylinder" fromto="0.008 0 0 0.020 0 0" size="0.0315" contype="0" conaffinity="0" group="1" density="0" material="revo2_black_body" />
+                          <geom name="left_wrist_cam_housing" type="box" pos="0.010 -0.041 0" size="0.009 0.009 0.013" contype="0" conaffinity="0" group="1" density="0" material="revo2_black_body" />
+                          <geom name="left_wrist_cam_lens" type="cylinder" fromto="0.017 -0.044 0 0.020 -0.044 0" size="0.0075" contype="0" conaffinity="0" group="1" density="0" material="revo2_tactile_pad" />
+                          <camera name="left_wrist_camera" pos="0.022 -0.044 0" xyaxes="0 0 1 0.087156 0.996195 0" fovy="72" />
+                          <body name="left_base_link" pos="0.0415 0.003 0" quat="0.5 -0.5 0.5 -0.5">
+                            <inertial pos="-0.00526250771717109 0.00339255905687133 0.0521379173026012" mass="0.238" fullinertia="2.10902217235295E-05 1.44592446991944E-05 7.99782051792634E-06 -3.91382468722039E-08 9.20954665152033E-08 1.10000625250951E-06" />
+                            <geom type="mesh" mesh="revo2_left_left_base_link" material="revo2_black_body" contype="0" conaffinity="0" group="1" density="0" />
+                            <geom type="mesh" mesh="revo2_left_left_base_visual_link" material="revo2_palm_accent" contype="0" conaffinity="0" group="1" density="0" />
+                            <geom type="mesh" mesh="revo2_left_left_base_link" group="3" material="revo2_black_body" />
+                            <body name="left_thumb_metacarpal_link" pos="0.0045 -0.019 0.027825" quat="0.9939435 0 0 0.1098926">
+                              <inertial pos="1.52303696287076E-05 -0.00707240283482268 -0.00420839832903629" mass="0.01" fullinertia="1.59238866130872E-07 1.60911967461756E-07 5.13544258620214E-08 4.69114607598503E-09 4.93233725002151E-10 1.48144948560702E-08" />
+                              <joint name="left_thumb_metacarpal_joint" pos="0 0 0" axis="0 0 1" range="0 1.55334" class="revo2_active_joint" />
+                              <geom type="mesh" mesh="revo2_left_left_thumb_metacarpal_link" material="revo2_black_body" contype="0" conaffinity="0" group="1" density="0" />
+                              <geom type="mesh" mesh="revo2_left_left_thumb_metacarpal_link" group="3" material="revo2_black_body" />
+                              <body name="left_thumb_proximal_link" pos="0 -0.014227 0" quat="0.9775448 -0.1534791 0.1301038 -0.06263734">
+                                <inertial pos="-3.69149416382109E-07 -0.0277015790929176 -0.00202668257181579" mass="0.05" fullinertia="2.40450829263392E-06 5.12299191364743E-07 2.56255682995404E-06 1.70278763843824E-10 1.21632944893438E-11 2.89023502749285E-08" />
+                                <joint name="left_thumb_proximal_joint" pos="0 0 0" axis="-1 0 0" range="0 1.0472" class="revo2_active_joint" />
+                                <geom type="mesh" mesh="revo2_left_left_thumb_proximal_visual_link" material="revo2_black_body" contype="0" conaffinity="0" group="1" density="0" />
+                                <geom type="mesh" mesh="revo2_left_left_thumb_proximal_link" group="3" material="revo2_black_body" />
+                                <body name="left_thumb_distal_link" pos="0 -0.052 0" quat="0.9986295 0.05233608 0 0">
+                                  <inertial pos="1.65618684180163E-07 -0.0117550891981016 1.1366609064185E-05" mass="0.01" fullinertia="1.6780928553031E-07 1.15357239984326E-07 2.1956615213811E-07 1.91856562375217E-11 2.69475202672276E-12 -1.25182560702847E-08" />
+                                  <joint name="left_thumb_distal_joint" pos="0 0 0" axis="-1 0 0" range="0 1.15192" class="revo2_mimic_joint" />
+                                  <geom type="mesh" mesh="revo2_left_left_thumb_distal_link" material="revo2_black_body" contype="0" conaffinity="0" group="1" density="0" />
+                                  <geom type="mesh" mesh="revo2_left_left_thumb_distal_link" group="3" material="revo2_black_body" />
+                                  <site name="left_thumb_tip_link_site" pos="0 -0.026529 -0.0017734" size="0.002" group="4" rgba="0.9 0.3 0.2 0.5" quat="0.9994431 0.0333688 0 0" />
+                                  <body name="left_thumb_touch_link" pos="0 -0.013836 0.0076686" quat="0.9961796 0.08732862 0 0">
+                                    <inertial pos="1.3569875392111E-07 0.000717207158422314 -0.00790252458933401" mass="0.002" fullinertia="1.67809287404785E-07 1.14222234138764E-07 2.20701159969439E-07 1.93619566820214E-11 -6.84472317111877E-13 6.09432087624352E-09" />
+                                    <geom type="mesh" mesh="revo2_left_left_thumb_touch_link" material="revo2_tactile_pad" contype="0" conaffinity="0" group="1" density="0" />
+                                    <geom type="mesh" mesh="revo2_left_left_thumb_touch_link" group="3" material="revo2_black_body" />
+                                    <site name="left_thumb_touch_site" type="box" pos="-3.07336e-08 -0.00247425 -0.00627053" size="0.0121378 0.0141674 0.00876889" group="4" rgba="0.15 0.85 0.45 0.35" />
+                                  </body>
+                                </body>
+                              </body>
+                            </body>
+                            <body name="left_index_proximal_link" pos="-0.0021349 -0.029578 0.080876" quat="0.9921471 0.05228068 0.07836525 0.08227893">
+                              <inertial pos="-0.002235387426012 -3.80544615179342E-06 0.0176439423080373" mass="0.009" fullinertia="2.51863526940901E-07 2.36343210839019E-07 9.30397543724724E-08 -3.10934654014342E-11 -6.36901300651623E-09 -1.71663811116803E-10" />
+                              <joint name="left_index_proximal_joint" pos="0 0 0" axis="0 1 0" range="0 1.41" class="revo2_active_joint" />
+                              <geom type="mesh" mesh="revo2_left_left_index_proximal_link" material="revo2_black_body" contype="0" conaffinity="0" group="1" density="0" />
+                              <geom type="mesh" mesh="revo2_left_left_index_proximal_link" group="3" material="revo2_black_body" />
+                              <body name="left_index_distal_link" pos="0 0 0.032">
+                                <inertial pos="0.00330165933067644 6.31887000952791E-08 0.0142075801783598" mass="0.009" fullinertia="3.39958467120803E-07 3.62235423626446E-07 9.10339055645575E-08 -2.00727556234471E-14 -8.7500943582372E-08 2.21291910181288E-12" />
+                                <joint name="left_index_distal_joint" pos="0 0 0" axis="0 1 0" range="0 1.69297" class="revo2_mimic_joint" />
+                                <geom type="mesh" mesh="revo2_left_left_index_distal_link" material="revo2_black_body" contype="0" conaffinity="0" group="1" density="0" />
+                                <geom type="mesh" mesh="revo2_left_left_index_distal_link" group="3" material="revo2_black_body" />
+                                <site name="left_index_tip_link_site" pos="0.011097 0 0.035739" size="0.002" group="4" rgba="0.9 0.3 0.2 0.5" quat="0.9704723 0 0.2412125 0" />
+                                <body name="left_index_touch_link" pos="0.014497 0 0.023303" quat="0.9718586 0 0.2355651 0">
+                                  <inertial pos="-0.00299918181799204 7.01974568750874E-09 0.00252369841562855" mass="0.002" fullinertia="6.77729843516625E-09 5.41485427527447E-09 3.19157470008512E-09 1.88703692893536E-14 1.51511606529797E-09 7.54610125535653E-13" />
+                                  <geom type="mesh" mesh="revo2_left_left_index_touch_link" material="revo2_tactile_pad" contype="0" conaffinity="0" group="1" density="0" />
+                                  <geom type="mesh" mesh="revo2_left_left_index_touch_link" group="3" material="revo2_black_body" />
+                                  <site name="left_index_touch_site" type="box" pos="-0.00369501 -6.98492e-10 0.00127012" size="0.0062098 0.00824063 0.0108565" group="4" rgba="0.15 0.85 0.45 0.35" />
+                                </body>
+                              </body>
+                            </body>
+                            <body name="left_middle_proximal_link" pos="-0.0045935 -0.010061 0.084993" quat="0.9966815 0.01752349 0.07460688 0.02743694">
+                              <inertial pos="-0.00222419445309931 -3.61990820813788E-06 0.0203049526045434" mass="0.009" fullinertia="3.66885320718611E-07 3.5252138716754E-07 1.12242284171831E-07 -3.6430334370348E-11 -9.77995332041373E-09 -2.58098211906242E-10" />
+                              <joint name="left_middle_proximal_joint" pos="0 0 0" axis="0 1 0" range="0 1.41" class="revo2_active_joint" />
+                              <geom type="mesh" mesh="revo2_left_left_middle_proximal_link" material="revo2_black_body" contype="0" conaffinity="0" group="1" density="0" />
+                              <geom type="mesh" mesh="revo2_left_left_middle_proximal_link" group="3" material="revo2_black_body" />
+                              <body name="left_middle_distal_link" pos="0 0 0.037" quat="0.9979991 0 0.0632278 0">
+                                <inertial pos="0.00189418007863382 -2.26465967662765E-08 0.0168711148865022" mass="0.009" fullinertia="5.40534108976802E-07 5.49812279010797E-07 9.55606707448008E-08 2.94130244214777E-12 -8.35162930404456E-08 7.84699400870312E-13" />
+                                <joint name="left_middle_distal_joint" pos="0 0 0" axis="0 1 0" range="0 1.69297" class="revo2_mimic_joint" />
+                                <geom type="mesh" mesh="revo2_left_left_middle_distal_link" material="revo2_black_body" contype="0" conaffinity="0" group="1" density="0" />
+                                <geom type="mesh" mesh="revo2_left_left_middle_distal_link" group="3" material="revo2_black_body" />
+                                <site name="left_middle_tip_link_site" pos="0.0073534 0 0.041703" size="0.002" group="4" rgba="0.9 0.3 0.2 0.5" quat="0.9848074 0 0.1736502 0" />
+                                <body name="left_middle_touch_link" pos="0.012493 0 0.028393" quat="0.9848074 0 0.1736502 0">
+                                  <inertial pos="-0.00319288866167638 -2.94334979245373E-08 0.00297859877777221" mass="0.002" fullinertia="1.00486919311226E-08 8.23231100847473E-09 4.41272539147384E-09 -5.43894280644511E-14 2.25918051958301E-09 1.97875022250685E-13" />
+                                  <geom type="mesh" mesh="revo2_left_left_middle_touch_link" material="revo2_tactile_pad" contype="0" conaffinity="0" group="1" density="0" />
+                                  <geom type="mesh" mesh="revo2_left_left_middle_touch_link" group="3" material="revo2_black_body" />
+                                  <site name="left_middle_touch_site" type="box" pos="-0.00393516 -2.32831e-10 0.00159849" size="0.00644699 0.0084867 0.0117948" group="4" rgba="0.15 0.85 0.45 0.35" />
+                                </body>
+                              </body>
+                            </body>
+                            <body name="left_ring_proximal_link" pos="-0.0046877 0.010026 0.083982" quat="0.996722 -0.01753864 0.07406326 -0.02742762">
+                              <inertial pos="-0.00234461360118865 -5.32058096490429E-06 0.0191785931520923" mass="0.009" fullinertia="3.14182210853629E-07 2.97623388067888E-07 1.02120946203075E-07 -3.44825864493725E-11 -7.78011903077364E-09 -2.45023710126397E-10" />
+                              <joint name="left_ring_proximal_joint" pos="0 0 0" axis="0 1 0" range="0 1.41" class="revo2_active_joint" />
+                              <geom type="mesh" mesh="revo2_left_left_ring_proximal_link" material="revo2_black_body" contype="0" conaffinity="0" group="1" density="0" />
+                              <geom type="mesh" mesh="revo2_left_left_ring_proximal_link" group="3" material="revo2_black_body" />
+                              <body name="left_ring_distal_link" pos="0 0 0.035" quat="0.9979991 0 0.0632278 0">
+                                <inertial pos="0.00177053636256925 6.44490570182732E-08 0.0163889588075686" mass="0.009" fullinertia="4.97910632685663E-07 5.06076323023651E-07 8.96496585961614E-08 -7.13155362656436E-13 -7.8333106177264E-08 -3.12724415128725E-12" />
+                                <joint name="left_ring_distal_joint" pos="0 0 0" axis="0 1 0" range="0 1.69297" class="revo2_mimic_joint" />
+                                <geom type="mesh" mesh="revo2_left_left_ring_distal_link" material="revo2_black_body" contype="0" conaffinity="0" group="1" density="0" />
+                                <geom type="mesh" mesh="revo2_left_left_ring_distal_link" group="3" material="revo2_black_body" />
+                                <site name="left_ring_tip_link_site" pos="0.0071824 0 0.040734" size="0.002" group="4" rgba="0.9 0.3 0.2 0.5" quat="0.9848074 0 0.1736502 0" />
+                                <body name="left_ring_touch_link" pos="0.012028 0 0.027796" quat="0.9848074 0 0.1736502 0">
+                                  <inertial pos="-0.00302345977584328 -4.05745081005771E-08 0.00304075994548066" mass="0.002" fullinertia="8.20180397723655E-09 6.6365125312521E-09 3.6192579315874E-09 -4.46948642471342E-14 1.83211397314813E-09 5.98352266349244E-14" />
+                                  <geom type="mesh" mesh="revo2_left_left_ring_touch_link" material="revo2_tactile_pad" contype="0" conaffinity="0" group="1" density="0" />
+                                  <geom type="mesh" mesh="revo2_left_left_ring_touch_link" group="3" material="revo2_black_body" />
+                                  <site name="left_ring_touch_site" type="box" pos="-0.00373261 2.32831e-10 0.00168745" size="0.00624579 0.00839366 0.0114526" group="4" rgba="0.15 0.85 0.45 0.35" />
+                                </body>
+                              </body>
+                            </body>
+                            <body name="left_pinky_proximal_link" pos="-0.0023733 0.029356 0.078694" quat="0.9922455 -0.05238695 0.07710653 -0.08221357">
+                              <inertial pos="-0.00213266608574047 -7.02260316783054E-06 0.0160680350593264" mass="0.009" fullinertia="1.97554078210582E-07 1.82022483454667E-07 8.21758160050774E-08 -1.34133676966674E-11 -4.58601823842206E-09 -1.01838144940486E-10" />
+                              <joint name="left_pinky_proximal_joint" pos="0 0 0" axis="0 1 0" range="0 1.41" class="revo2_active_joint" />
+                              <geom type="mesh" mesh="revo2_left_left_pinky_proximal_link" material="revo2_black_body" contype="0" conaffinity="0" group="1" density="0" />
+                              <geom type="mesh" mesh="revo2_left_left_pinky_proximal_link" group="3" material="revo2_black_body" />
+                              <body name="left_pinky_distal_link" pos="0 0 0.029">
+                                <inertial pos="0.00307951040509596 -1.22880919793678E-07 0.0130238921688021" mass="0.009" fullinertia="2.70011721564217E-07 2.85232998853131E-07 7.90738051832137E-08 -3.87297641763705E-13 -6.70652466728246E-08 2.31120225284722E-12" />
+                                <joint name="left_pinky_distal_joint" pos="0 0 0" axis="0 1 0" range="0 1.69297" class="revo2_mimic_joint" />
+                                <geom type="mesh" mesh="revo2_left_left_pinky_distal_link" material="revo2_black_body" contype="0" conaffinity="0" group="1" density="0" />
+                                <geom type="mesh" mesh="revo2_left_left_pinky_distal_link" group="3" material="revo2_black_body" />
+                                <site name="left_pinky_tip_link_site" pos="0.010221 0 0.032918" size="0.002" group="4" rgba="0.9 0.3 0.2 0.5" quat="0.9718586 0 0.2355651 0" />
+                                <body name="left_pinky_touch_link" pos="0.01401 0 0.021124" quat="0.9718586 0 0.2355651 0">
+                                  <inertial pos="-0.00289141700902749 -2.11561558237372E-07 0.00165388079364141" mass="0.002" fullinertia="6.9191441933911E-09 5.34360711670272E-09 3.28292125954561E-09 1.05433982553728E-13 1.42746467369115E-09 -7.73258724722553E-14" />
+                                  <geom type="mesh" mesh="revo2_left_left_pinky_touch_link" material="revo2_tactile_pad" contype="0" conaffinity="0" group="1" density="0" />
+                                  <geom type="mesh" mesh="revo2_left_left_pinky_touch_link" group="3" material="revo2_black_body" />
+                                  <site name="left_pinky_touch_site" type="box" pos="-0.00355388 0 0.00039071" size="0.00609029 0.00839683 0.010976" group="4" rgba="0.15 0.85 0.45 0.35" />
+                                </body>
+                              </body>
+                            </body>
+                          </body>
+                        </body>
+                      </body>
+                    </body>
+                  </body>
+                </body>
+              </body>
+            </body>
+            <body name="right_shoulder_pitch_link" pos="0.0039563 -0.10021 0.24778" quat="0.990264 -0.139201 1.38722e-05 9.86868e-05">
+              <inertial pos="0 -0.035892 -0.011628" quat="0.68225 -0.326267 0.0130458 0.654152" mass="0.718" diaginertia="0.000465864 0.000432842 0.000406394" />
+              <joint name="right_shoulder_pitch_joint" pos="0 0 0" axis="0 1 0" range="-3.0892 2.6704" actuatorfrcrange="-25 25" class="arm_motor" />
+              <geom type="mesh" contype="0" conaffinity="0" group="1" density="0" mesh="right_shoulder_pitch_link" material="g1_silver_metal" />
+              <geom size="0.03 0.025" pos="0 -0.04 -0.01" quat="0.707107 0 0.707107 0" type="cylinder" group="3" material="g1_silver_metal" />
+              <body name="right_shoulder_roll_link" pos="0 -0.038 -0.013831" quat="0.990268 0.139172 0 0">
+                <inertial pos="-0.000227 -0.00727 -0.063243" quat="0.712604 -0.00710317 -0.0196223 0.701256" mass="0.643" diaginertia="0.000691311 0.000618011 0.000388977" />
+                <joint name="right_shoulder_roll_joint" pos="0 0 0" axis="1 0 0" range="-2.2515 1.5882" actuatorfrcrange="-25 25" class="arm_motor" />
+                <geom type="mesh" contype="0" conaffinity="0" group="1" density="0" mesh="right_shoulder_roll_link" material="g1_silver_metal" />
+                <geom size="0.03 0.015" pos="-0.004 -0.006 -0.053" type="cylinder" group="3" material="g1_silver_metal" />
+                <body name="right_shoulder_yaw_link" pos="0 -0.00624 -0.1032">
+                  <inertial pos="0.010773 0.002949 -0.072009" quat="0.687134 -0.0679942 -0.0964829 0.716879" mass="0.734" diaginertia="0.00106187 0.00103217 0.000400661" />
+                  <joint name="right_shoulder_yaw_joint" pos="0 0 0" axis="0 0 1" range="-2.618 2.618" actuatorfrcrange="-25 25" class="arm_motor" />
+                  <geom type="mesh" contype="0" conaffinity="0" group="1" density="0" mesh="right_shoulder_yaw_link" material="g1_silver_metal" />
+                  <geom type="mesh" mesh="right_shoulder_yaw_link" group="3" material="g1_silver_metal" />
+                  <body name="right_elbow_link" pos="0.015783 0 -0.080518">
+                    <inertial pos="0.064956 -0.004454 -0.010062" quat="0.388129 0.388821 0.636132 0.541765" mass="0.6" diaginertia="0.000443035 0.000421612 0.000259353" />
+                    <joint name="right_elbow_joint" pos="0 0 0" axis="0 1 0" range="-1.0472 2.0944" actuatorfrcrange="-25 25" class="arm_motor" />
+                    <geom type="mesh" contype="0" conaffinity="0" group="1" density="0" mesh="right_elbow_link" material="g1_silver_metal" />
+                    <geom type="mesh" mesh="right_elbow_link" group="3" material="g1_silver_metal" />
+                    <body name="right_wrist_roll_link" pos="0.1 -0.00188791 -0.01">
+                      <inertial pos="0.0171394 -0.000537591 4.8864e-07" quat="0.411667 0.575338 -0.411094 0.574906" mass="0.085445" diaginertia="5.48211e-05 4.96646e-05 3.57798e-05" />
+                      <joint name="right_wrist_roll_joint" pos="0 0 0" axis="1 0 0" range="-1.97222 1.97222" actuatorfrcrange="-25 25" class="arm_motor" />
+                      <geom type="mesh" contype="0" conaffinity="0" group="1" density="0" mesh="right_wrist_roll_link" material="g1_silver_metal" />
+                      <geom type="mesh" mesh="right_wrist_roll_link" group="3" material="g1_silver_metal" />
+                      <body name="right_wrist_pitch_link" pos="0.038 0 0">
+                        <inertial pos="0.0229999 0.00111685 -0.00111658" quat="0.643608 0.293036 0.661363 0.249998" mass="0.48405" diaginertia="0.000430353 0.000429873 0.000164648" />
+                        <joint name="right_wrist_pitch_joint" pos="0 0 0" axis="0 1 0" range="-1.61443 1.61443" actuatorfrcrange="-5 5" class="wrist_motor" />
+                        <geom type="mesh" contype="0" conaffinity="0" group="1" density="0" mesh="right_wrist_pitch_link" material="g1_silver_metal" />
+                        <geom type="mesh" mesh="right_wrist_pitch_link" group="3" material="g1_silver_metal" />
+                        <body name="right_wrist_yaw_link" pos="0.046 0 0">
+                          <inertial pos="0.02200382 -0.00049485 0.00053861" mass="0.08457647" fullinertia="4.929129e-05 5.973338e-05 3.928084e-05 4.573549e-07 4.458676e-06 -4.321720e-07" />
+                          <joint name="right_wrist_yaw_joint" pos="0 0 0" axis="0 0 1" range="-1.61443 1.61443" actuatorfrcrange="-5 5" class="wrist_motor" />
+                          <geom type="mesh" contype="0" conaffinity="0" group="1" density="0" mesh="right_wrist_yaw_link" material="g1_silver_metal" />
+                          <geom type="mesh" mesh="right_wrist_yaw_link" group="3" material="g1_silver_metal" />
+                          <!-- G1 EDU U8 Right Wrist Camera (Abham UVC HHW002, palm-side mount, ~19.5 mm behind Revo2 flange) -->
+                          <geom name="right_wrist_cam_collar" type="cylinder" fromto="0.008 0 0 0.020 0 0" size="0.0315" contype="0" conaffinity="0" group="1" density="0" material="revo2_black_body" />
+                          <geom name="right_wrist_cam_housing" type="box" pos="0.010 0.041 0" size="0.009 0.009 0.013" contype="0" conaffinity="0" group="1" density="0" material="revo2_black_body" />
+                          <geom name="right_wrist_cam_lens" type="cylinder" fromto="0.017 0.044 0 0.020 0.044 0" size="0.0075" contype="0" conaffinity="0" group="1" density="0" material="revo2_tactile_pad" />
+                          <camera name="right_wrist_camera" pos="0.022 0.044 0" xyaxes="0 0 -1 0.087156 -0.996195 0" fovy="72" />
+                          <body name="right_base_link" pos="0.0415 -0.003 0" quat="0.5 0.5 0.5 0.5">
+                            <inertial pos="-0.0052437813922142 -0.00340380255263376 0.0521266765719498" mass="0.238" fullinertia="2.10911666669912E-05 1.44621914759073E-05 7.99811499549963E-06 3.86322047662032E-08 9.36399145709391E-08 -1.09576502000447E-06" />
+                            <geom type="mesh" mesh="revo2_right_right_base_link" material="revo2_black_body" contype="0" conaffinity="0" group="1" density="0" />
+                            <geom type="mesh" mesh="revo2_right_right_base_visual_link" material="revo2_palm_accent" contype="0" conaffinity="0" group="1" density="0" />
+                            <geom type="mesh" mesh="revo2_right_right_base_link" group="3" material="revo2_black_body" />
+                            <body name="right_thumb_metacarpal_link" pos="0.005619 0.019867 0.027825" quat="0.9939435 0 0 -0.1098926">
+                              <inertial pos="1.51105893291953E-05 0.00707242532016975 -0.00420847293427094" mass="0.01" fullinertia="1.59239837111329E-07 1.60913456568321E-07 5.13550255314669E-08 -4.69100836631313E-09 4.92933775261579E-10 -1.48146725871811E-08" />
+                              <joint name="right_thumb_metacarpal_joint" pos="0 0 0" axis="0 0 -1" range="0 1.55334" class="revo2_active_joint" />
+                              <geom type="mesh" mesh="revo2_right_right_thumb_metacarpal_link" material="revo2_black_body" contype="0" conaffinity="0" group="1" density="0" />
+                              <geom type="mesh" mesh="revo2_right_right_thumb_metacarpal_link" group="3" material="revo2_black_body" />
+                              <body name="right_thumb_proximal_link" pos="0 0.014227 0" quat="0.9775448 0.1534791 0.1301038 0.06263734">
+                                <inertial pos="-4.69719500198473E-07 0.0277015013193164 -0.00202656319478134" mass="0.05" fullinertia="2.40451952538979E-06 5.12323837647516E-07 2.56254219597565E-06 -1.31092767621418E-10 8.32477243895752E-12 -2.89154745634785E-08" />
+                                <joint name="right_thumb_proximal_joint" pos="0 0 0" axis="1 0 0" range="0 1.0472" class="revo2_active_joint" />
+                                <geom type="mesh" mesh="revo2_right_right_thumb_proximal_visual_link" material="revo2_black_body" contype="0" conaffinity="0" group="1" density="0" />
+                                <geom type="mesh" mesh="revo2_right_right_thumb_proximal_link" group="3" material="revo2_black_body" />
+                                <body name="right_thumb_distal_link" pos="0 0.052 0" quat="0.9986295 -0.05233608 0 0">
+                                  <inertial pos="-5.88258312894663E-09 0.0117544716247141 1.13324397438934E-05" mass="0.01" fullinertia="1.67793545309794E-07 1.15362128819332E-07 2.19553178338424E-07 7.1592784782531E-12 -6.80095370887263E-12 1.2517499089377E-08" />
+                                  <joint name="right_thumb_distal_joint" pos="0 0 0" axis="1 0 0" range="0 1.15192" class="revo2_mimic_joint" />
+                                  <geom type="mesh" mesh="revo2_right_right_thumb_distal_link" material="revo2_black_body" contype="0" conaffinity="0" group="1" density="0" />
+                                  <geom type="mesh" mesh="revo2_right_right_thumb_distal_link" group="3" material="revo2_black_body" />
+                                  <site name="right_thumb_tip_link_site" pos="0 0.0265287811635831 -0.00177344281307929" size="0.002" group="4" rgba="0.9 0.3 0.2 0.5" quat="0.9994431 -0.03336903 0 0" />
+                                  <body name="right_thumb_touch_link" pos="0 0.0137927522748974 0.00767659940411662" quat="0.9994431 -0.03336903 0 0">
+                                    <inertial pos="-1.1806027010175E-08 -0.00152252748962305 -0.00778417824955365" mass="0.002" fullinertia="1.67793545299225E-07 1.14159537766499E-07 2.20755769355424E-07 7.5594784738105E-12 -6.38541374289843E-12 5.47195888787862E-09" />
+                                    <geom type="mesh" mesh="revo2_right_right_thumb_touch_link" material="revo2_tactile_pad" contype="0" conaffinity="0" group="1" density="0" />
+                                    <geom type="mesh" mesh="revo2_right_right_thumb_touch_link" group="3" material="revo2_black_body" />
+                                    <site name="right_thumb_touch_site" type="box" pos="-9.31323e-09 0.00199193 -0.00598788" size="0.0121378 0.013846 0.00865337" group="4" rgba="0.15 0.85 0.45 0.35" />
+                                  </body>
+                                </body>
+                              </body>
+                            </body>
+                            <body name="right_index_proximal_link" pos="-0.0021181 0.029568 0.080876" quat="0.9921471 -0.05228068 0.07836525 -0.08227893">
+                              <inertial pos="-0.00223495193199565 3.15874577787312E-06 0.0176402020341366" mass="0.009" fullinertia="2.51945688372283E-07 2.36435336139899E-07 9.30351046594029E-08 1.19772964297278E-11 -6.37275644668917E-09 1.65019165740599E-10" />
+                              <joint name="right_index_proximal_joint" pos="0 0 0" axis="0 1 0" range="0 1.41" class="revo2_active_joint" />
+                              <geom type="mesh" mesh="revo2_right_right_index_proximal_link" material="revo2_black_body" contype="0" conaffinity="0" group="1" density="0" />
+                              <geom type="mesh" mesh="revo2_right_right_index_proximal_link" group="3" material="revo2_black_body" />
+                              <body name="right_index_distal_link" pos="0 0 0.032">
+                                <inertial pos="0.00330169965345207 1.80502678033545E-07 0.0142076903844267" mass="0.009" fullinertia="3.39968050760851E-07 3.62244794159632E-07 9.1034511229316E-08 -2.72439842925177E-12 -8.75041192697868E-08 -3.69168934117452E-12" />
+                                <joint name="right_index_distal_joint" pos="0 0 0" axis="0 1 0" range="0 1.69297" class="revo2_mimic_joint" />
+                                <geom type="mesh" mesh="revo2_right_right_index_distal_link" material="revo2_black_body" contype="0" conaffinity="0" group="1" density="0" />
+                                <geom type="mesh" mesh="revo2_right_right_index_distal_link" group="3" material="revo2_black_body" />
+                                <site name="right_index_tip_link_site" pos="0.011097 0 0.035739" size="0.002" group="4" rgba="0.9 0.3 0.2 0.5" quat="0.9718586 0 0.2355651 0" />
+                                <body name="right_index_touch_link" pos="0.014497 0 0.023303" quat="0.6361 0.7347693 0.1541819 -0.1780979">
+                                  <inertial pos="-0.00299911641156304 0.00249742609184543 -0.000361457745670764" mass="0.002" fullinertia="6.77691690725075E-09 3.23801290825914E-09 5.36791538949697E-09 1.49925053858217E-09 -2.16894115716066E-10 3.14646833837905E-10" />
+                                  <geom type="mesh" mesh="revo2_right_right_index_touch_link" material="revo2_tactile_pad" contype="0" conaffinity="0" group="1" density="0" />
+                                  <geom type="mesh" mesh="revo2_right_right_index_touch_link" group="3" material="revo2_black_body" />
+                                  <site name="right_index_touch_site" type="box" pos="-0.00369501 0.0012611 -0.000278334" size="0.0062098 0.010815 0.00830623" group="4" rgba="0.15 0.85 0.45 0.35" />
+                                </body>
+                              </body>
+                            </body>
+                            <body name="right_middle_proximal_link" pos="-0.0045767 0.010051 0.084993" quat="0.9966815 -0.01752349 0.07460688 -0.02743694">
+                              <inertial pos="-0.00222511101223747 5.25632286623237E-06 0.0203007776295123" mass="0.009" fullinertia="3.6699623719538E-07 3.52645347928613E-07 1.12233932527467E-07 2.68340899395639E-11 -9.79836587937102E-09 2.5786558273981E-10" />
+                              <joint name="right_middle_proximal_joint" pos="0 0 0" axis="0 1 0" range="0 1.41" class="revo2_active_joint" />
+                              <geom type="mesh" mesh="revo2_right_right_middle_proximal_link" material="revo2_black_body" contype="0" conaffinity="0" group="1" density="0" />
+                              <geom type="mesh" mesh="revo2_right_right_middle_proximal_link" group="3" material="revo2_black_body" />
+                              <body name="right_middle_distal_link" pos="0 0 0.037">
+                                <inertial pos="0.00400815246049972 -2.93852058033672E-08 0.0164973984498919" mass="0.009" fullinertia="5.12550471641205E-07 5.4982769389762E-07 1.23560211132881E-07 2.4957446124327E-12 -1.36569370373267E-07 1.1510593712868E-12" />
+                                <joint name="right_middle_distal_joint" pos="0 0 0" axis="0 1 0" range="0 1.69297" class="revo2_mimic_joint" />
+                                <geom type="mesh" mesh="revo2_right_right_middle_distal_link" material="revo2_black_body" contype="0" conaffinity="0" group="1" density="0" />
+                                <geom type="mesh" mesh="revo2_right_right_middle_distal_link" group="3" material="revo2_black_body" />
+                                <site name="right_middle_tip_link_site" pos="0.012558 0 0.040442" size="0.002" group="4" rgba="0.9 0.3 0.2 0.5" quat="0.9718586 0 0.2355651 0" />
+                                <body name="right_middle_touch_link" pos="0.015975871997898 0 0.0265894268903603" quat="0.9718583 0 0.2355662 0">
+                                  <inertial pos="-0.00319289171453651 -1.92251098651841E-08 0.00297860354010647" mass="0.002" fullinertia="1.00486658585813E-08 8.23228109049258E-09 4.41272192206512E-09 -7.87051809312931E-14 2.25917784171234E-09 1.50825328552765E-13" />
+                                  <geom type="mesh" mesh="revo2_right_right_middle_touch_link" material="revo2_tactile_pad" contype="0" conaffinity="0" group="1" density="0" />
+                                  <geom type="mesh" mesh="revo2_right_right_middle_touch_link" group="3" material="revo2_black_body" />
+                                  <site name="right_middle_touch_site" type="box" pos="-0.00393516 -2.32831e-10 0.00159849" size="0.00644699 0.0084867 0.0117948" group="4" rgba="0.15 0.85 0.45 0.35" />
+                                </body>
+                              </body>
+                            </body>
+                            <body name="right_ring_proximal_link" pos="-0.0046709 -0.010037 0.083982" quat="0.996722 0.01753864 0.07406326 0.02742762">
+                              <inertial pos="-0.00234494526421452 5.87954755621161E-06 0.019177402549597" mass="0.009" fullinertia="3.14177684848335E-07 2.97613170150896E-07 1.0211543233675E-07 3.34382331089976E-11 -7.78981780892183E-09 2.41251871804457E-10" />
+                              <joint name="right_ring_proximal_joint" pos="0 0 0" axis="0 1 0" range="0 1.41" class="revo2_active_joint" />
+                              <geom type="mesh" mesh="revo2_right_right_ring_proximal_link" material="revo2_black_body" contype="0" conaffinity="0" group="1" density="0" />
+                              <geom type="mesh" mesh="revo2_right_right_ring_proximal_link" group="3" material="revo2_black_body" />
+                              <body name="right_ring_distal_link" pos="0 0 0.035">
+                                <inertial pos="0.00382459959210406 7.8017874437751E-08 0.0160343764410312" mass="0.009" fullinertia="4.71792497420504E-07 5.06071998616974E-07 1.15762768100302E-07 -6.95225674723301E-13 -1.26948440940938E-07 -2.19413968646526E-12" />
+                                <joint name="right_ring_distal_joint" pos="0 0 0" axis="0 1 0" range="0 1.69297" class="revo2_mimic_joint" />
+                                <geom type="mesh" mesh="revo2_right_right_ring_distal_link" material="revo2_black_body" contype="0" conaffinity="0" group="1" density="0" />
+                                <geom type="mesh" mesh="revo2_right_right_ring_distal_link" group="3" material="revo2_black_body" />
+                                <site name="right_ring_tip_link_site" pos="0.012266 0 0.039501" size="0.002" group="4" rgba="0.9 0.3 0.2 0.5" quat="0.9718586 0 0.2355651 0" />
+                                <body name="right_ring_touch_link" pos="0.0154392324697935 0 0.0260561041381566" quat="0.9718583 0 0.2355662 0">
+                                  <inertial pos="-0.00302345770059939 -4.42584829375703E-08 0.0030407600788087" mass="0.002" fullinertia="8.20180993934663E-09 6.63652036961065E-09 3.61925974724395E-09 -2.63295949836146E-14 1.83211342144402E-09 1.12534283673606E-13" />
+                                  <geom type="mesh" mesh="revo2_right_right_ring_touch_link" material="revo2_tactile_pad" contype="0" conaffinity="0" group="1" density="0" />
+                                  <geom type="mesh" mesh="revo2_right_right_ring_touch_link" group="3" material="revo2_black_body" />
+                                  <site name="right_ring_touch_site" type="box" pos="-0.00373261 2.32831e-10 0.00168745" size="0.00624579 0.00839366 0.0114526" group="4" rgba="0.15 0.85 0.45 0.35" />
+                                </body>
+                              </body>
+                            </body>
+                            <body name="right_pinky_proximal_link" pos="-0.0023566 -0.029366 0.078694" quat="0.9922455 0.05238695 0.07710653 0.08221357">
+                              <inertial pos="-0.00213212021184178 7.75039446098032E-06 0.0160671583560383" mass="0.009" fullinertia="1.97563213550085E-07 1.82023043083307E-07 8.21624712033168E-08 2.23402433057963E-11 -4.58425663692079E-09 1.08028441152494E-10" />
+                              <joint name="right_pinky_proximal_joint" pos="0 0 0" axis="0 1 0" range="0 1.41" class="revo2_active_joint" />
+                              <geom type="mesh" mesh="revo2_right_right_pinky_proximal_link" material="revo2_black_body" contype="0" conaffinity="0" group="1" density="0" />
+                              <geom type="mesh" mesh="revo2_right_right_pinky_proximal_link" group="3" material="revo2_black_body" />
+                              <body name="right_pinky_distal_link" pos="0 0 0.029">
+                                <inertial pos="0.00307974197235919 -1.54572112227858E-07 0.0130246967256256" mass="0.009" fullinertia="2.70050429038431E-07 2.85275081521347E-07 7.90798706854226E-08 1.68029751000565E-12 -6.70780254430148E-08 5.10635117768255E-12" />
+                                <joint name="right_pinky_distal_joint" pos="0 0 0" axis="0 1 0" range="0 1.69297" class="revo2_mimic_joint" />
+                                <geom type="mesh" mesh="revo2_right_right_pinky_distal_link" material="revo2_black_body" contype="0" conaffinity="0" group="1" density="0" />
+                                <geom type="mesh" mesh="revo2_right_right_pinky_distal_link" group="3" material="revo2_black_body" />
+                                <site name="right_pinky_tip_link_site" pos="0.010221 0 0.032918" size="0.002" group="4" rgba="0.9 0.3 0.2 0.5" quat="0.9718586 0 0.2355651 0" />
+                                <body name="right_pinky_touch_link" pos="0.01401 0 0.021124" quat="0.9718586 0 0.2355651 0">
+                                  <inertial pos="-0.00289142401155668 -2.00563398826403E-07 0.00165387959177493" mass="0.002" fullinertia="6.91911795672566E-09 5.34364749688619E-09 3.28289727389894E-09 1.21758056374209E-13 1.42748611971717E-09 7.16346527443829E-14" />
+                                  <geom type="mesh" mesh="revo2_right_right_pinky_touch_link" material="revo2_tactile_pad" contype="0" conaffinity="0" group="1" density="0" />
+                                  <geom type="mesh" mesh="revo2_right_right_pinky_touch_link" group="3" material="revo2_black_body" />
+                                  <site name="right_pinky_touch_site" type="box" pos="-0.00355388 -2.32831e-10 0.00039071" size="0.00609029 0.00839683 0.010976" group="4" rgba="0.15 0.85 0.45 0.35" />
+                                </body>
+                              </body>
+                            </body>
+                          </body>
+                        </body>
+                      </body>
+                    </body>
+                  </body>
+                </body>
+              </body>
+            </body>
+          </body>
+        </body>
+      </body>
+    </body>
+  </worldbody>
+  <contact>
+    <exclude body1="left_wrist_yaw_link" body2="left_base_link" />
+    <exclude body1="left_wrist_yaw_link" body2="left_thumb_metacarpal_link" />
+    <exclude body1="left_wrist_yaw_link" body2="left_thumb_proximal_link" />
+    <exclude body1="left_base_link" body2="left_thumb_metacarpal_link" />
+    <exclude body1="left_base_link" body2="left_thumb_proximal_link" />
+    <exclude body1="left_base_link" body2="left_thumb_distal_link" />
+    <exclude body1="left_thumb_metacarpal_link" body2="left_thumb_distal_link" />
+    <exclude body1="left_base_link" body2="left_index_proximal_link" />
+    <exclude body1="left_base_link" body2="left_index_distal_link" />
+    <exclude body1="left_index_proximal_link" body2="left_middle_proximal_link" />
+    <exclude body1="left_index_distal_link" body2="left_middle_distal_link" />
+    <exclude body1="left_base_link" body2="left_middle_proximal_link" />
+    <exclude body1="left_base_link" body2="left_middle_distal_link" />
+    <exclude body1="left_middle_proximal_link" body2="left_ring_proximal_link" />
+    <exclude body1="left_middle_distal_link" body2="left_ring_distal_link" />
+    <exclude body1="left_base_link" body2="left_ring_proximal_link" />
+    <exclude body1="left_base_link" body2="left_ring_distal_link" />
+    <exclude body1="left_ring_proximal_link" body2="left_pinky_proximal_link" />
+    <exclude body1="left_ring_distal_link" body2="left_pinky_distal_link" />
+    <exclude body1="left_base_link" body2="left_pinky_proximal_link" />
+    <exclude body1="left_base_link" body2="left_pinky_distal_link" />
+    <exclude body1="right_wrist_yaw_link" body2="right_base_link" />
+    <exclude body1="right_wrist_yaw_link" body2="right_thumb_metacarpal_link" />
+    <exclude body1="right_wrist_yaw_link" body2="right_thumb_proximal_link" />
+    <exclude body1="right_base_link" body2="right_thumb_metacarpal_link" />
+    <exclude body1="right_base_link" body2="right_thumb_proximal_link" />
+    <exclude body1="right_base_link" body2="right_thumb_distal_link" />
+    <exclude body1="right_thumb_metacarpal_link" body2="right_thumb_distal_link" />
+    <exclude body1="right_base_link" body2="right_index_proximal_link" />
+    <exclude body1="right_base_link" body2="right_index_distal_link" />
+    <exclude body1="right_index_proximal_link" body2="right_middle_proximal_link" />
+    <exclude body1="right_index_distal_link" body2="right_middle_distal_link" />
+    <exclude body1="right_base_link" body2="right_middle_proximal_link" />
+    <exclude body1="right_base_link" body2="right_middle_distal_link" />
+    <exclude body1="right_middle_proximal_link" body2="right_ring_proximal_link" />
+    <exclude body1="right_middle_distal_link" body2="right_ring_distal_link" />
+    <exclude body1="right_base_link" body2="right_ring_proximal_link" />
+    <exclude body1="right_base_link" body2="right_ring_distal_link" />
+    <exclude body1="right_ring_proximal_link" body2="right_pinky_proximal_link" />
+    <exclude body1="right_ring_distal_link" body2="right_pinky_distal_link" />
+    <exclude body1="right_base_link" body2="right_pinky_proximal_link" />
+    <exclude body1="right_base_link" body2="right_pinky_distal_link" />
+  </contact>
+  <equality>
+    <joint name="mimic_left_thumb_distal_joint" joint1="left_thumb_distal_joint" joint2="left_thumb_proximal_joint" polycoef="0 1.0945 0 0 0" solimp="0.95 0.99 0.001" solref="0.004 1" />
+    <joint name="mimic_left_index_distal_joint" joint1="left_index_distal_joint" joint2="left_index_proximal_joint" polycoef="0 1.131 0 0 0" solimp="0.95 0.99 0.001" solref="0.004 1" />
+    <joint name="mimic_left_middle_distal_joint" joint1="left_middle_distal_joint" joint2="left_middle_proximal_joint" polycoef="0 1.267 0 0 0" solimp="0.95 0.99 0.001" solref="0.004 1" />
+    <joint name="mimic_left_ring_distal_joint" joint1="left_ring_distal_joint" joint2="left_ring_proximal_joint" polycoef="0 1.252 0 0 0" solimp="0.95 0.99 0.001" solref="0.004 1" />
+    <joint name="mimic_left_pinky_distal_joint" joint1="left_pinky_distal_joint" joint2="left_pinky_proximal_joint" polycoef="0 1.271 0 0 0" solimp="0.95 0.99 0.001" solref="0.004 1" />
+    <joint name="mimic_right_thumb_distal_joint" joint1="right_thumb_distal_joint" joint2="right_thumb_proximal_joint" polycoef="0 1.0945 0 0 0" solimp="0.95 0.99 0.001" solref="0.004 1" />
+    <joint name="mimic_right_index_distal_joint" joint1="right_index_distal_joint" joint2="right_index_proximal_joint" polycoef="0 1.131 0 0 0" solimp="0.95 0.99 0.001" solref="0.004 1" />
+    <joint name="mimic_right_middle_distal_joint" joint1="right_middle_distal_joint" joint2="right_middle_proximal_joint" polycoef="0 1.267 0 0 0" solimp="0.95 0.99 0.001" solref="0.004 1" />
+    <joint name="mimic_right_ring_distal_joint" joint1="right_ring_distal_joint" joint2="right_ring_proximal_joint" polycoef="0 1.252 0 0 0" solimp="0.95 0.99 0.001" solref="0.004 1" />
+    <joint name="mimic_right_pinky_distal_joint" joint1="right_pinky_distal_joint" joint2="right_pinky_proximal_joint" polycoef="0 1.271 0 0 0" solimp="0.95 0.99 0.001" solref="0.004 1" />
+  </equality>
+  <actuator>
+    <motor name="left_hip_pitch" joint="left_hip_pitch_joint" ctrlrange="-88 88" />
+    <motor name="left_hip_roll" joint="left_hip_roll_joint" ctrlrange="-88 88" />
+    <motor name="left_hip_yaw" joint="left_hip_yaw_joint" ctrlrange="-88 88" />
+    <motor name="left_knee" joint="left_knee_joint" ctrlrange="-139 139" />
+    <motor name="left_ankle_pitch" joint="left_ankle_pitch_joint" ctrlrange="-50 50" />
+    <motor name="left_ankle_roll" joint="left_ankle_roll_joint" ctrlrange="-50 50" />
+    <motor name="right_hip_pitch" joint="right_hip_pitch_joint" ctrlrange="-88 88" />
+    <motor name="right_hip_roll" joint="right_hip_roll_joint" ctrlrange="-88 88" />
+    <motor name="right_hip_yaw" joint="right_hip_yaw_joint" ctrlrange="-88 88" />
+    <motor name="right_knee" joint="right_knee_joint" ctrlrange="-139 139" />
+    <motor name="right_ankle_pitch" joint="right_ankle_pitch_joint" ctrlrange="-50 50" />
+    <motor name="right_ankle_roll" joint="right_ankle_roll_joint" ctrlrange="-50 50" />
+    <motor name="waist_yaw" joint="waist_yaw_joint" ctrlrange="-88 88" />
+    <motor name="waist_roll" joint="waist_roll_joint" ctrlrange="-50 50" />
+    <motor name="waist_pitch" joint="waist_pitch_joint" ctrlrange="-50 50" />
+    <motor name="left_shoulder_pitch" joint="left_shoulder_pitch_joint" ctrlrange="-25 25" />
+    <motor name="left_shoulder_roll" joint="left_shoulder_roll_joint" ctrlrange="-25 25" />
+    <motor name="left_shoulder_yaw" joint="left_shoulder_yaw_joint" ctrlrange="-25 25" />
+    <motor name="left_elbow" joint="left_elbow_joint" ctrlrange="-25 25" />
+    <motor name="left_wrist_roll" joint="left_wrist_roll_joint" ctrlrange="-25 25" />
+    <motor name="left_wrist_pitch" joint="left_wrist_pitch_joint" ctrlrange="-5 5" />
+    <motor name="left_wrist_yaw" joint="left_wrist_yaw_joint" ctrlrange="-5 5" />
+    <motor name="right_shoulder_pitch" joint="right_shoulder_pitch_joint" ctrlrange="-25 25" />
+    <motor name="right_shoulder_roll" joint="right_shoulder_roll_joint" ctrlrange="-25 25" />
+    <motor name="right_shoulder_yaw" joint="right_shoulder_yaw_joint" ctrlrange="-25 25" />
+    <motor name="right_elbow" joint="right_elbow_joint" ctrlrange="-25 25" />
+    <motor name="right_wrist_roll" joint="right_wrist_roll_joint" ctrlrange="-25 25" />
+    <motor name="right_wrist_pitch" joint="right_wrist_pitch_joint" ctrlrange="-5 5" />
+    <motor name="right_wrist_yaw" joint="right_wrist_yaw_joint" ctrlrange="-5 5" />
+    <position name="left_thumb_proximal" joint="left_thumb_proximal_joint" class="revo2_pos_actuator" ctrlrange="0 1.0472" forcerange="-1.1 1.1" />
+    <position name="left_thumb_metacarpal" joint="left_thumb_metacarpal_joint" class="revo2_pos_actuator" ctrlrange="0 1.55334" forcerange="-0.8 0.8" />
+    <position name="left_index_proximal" joint="left_index_proximal_joint" class="revo2_pos_actuator" ctrlrange="0 1.41" forcerange="-2 2" />
+    <position name="left_middle_proximal" joint="left_middle_proximal_joint" class="revo2_pos_actuator" ctrlrange="0 1.41" forcerange="-2 2" />
+    <position name="left_ring_proximal" joint="left_ring_proximal_joint" class="revo2_pos_actuator" ctrlrange="0 1.41" forcerange="-2 2" />
+    <position name="left_pinky_proximal" joint="left_pinky_proximal_joint" class="revo2_pos_actuator" ctrlrange="0 1.41" forcerange="-2 2" />
+    <position name="right_thumb_proximal" joint="right_thumb_proximal_joint" class="revo2_pos_actuator" ctrlrange="0 1.0472" forcerange="-1.1 1.1" />
+    <position name="right_thumb_metacarpal" joint="right_thumb_metacarpal_joint" class="revo2_pos_actuator" ctrlrange="0 1.55334" forcerange="-0.8 0.8" />
+    <position name="right_index_proximal" joint="right_index_proximal_joint" class="revo2_pos_actuator" ctrlrange="0 1.41" forcerange="-2 2" />
+    <position name="right_middle_proximal" joint="right_middle_proximal_joint" class="revo2_pos_actuator" ctrlrange="0 1.41" forcerange="-2 2" />
+    <position name="right_ring_proximal" joint="right_ring_proximal_joint" class="revo2_pos_actuator" ctrlrange="0 1.41" forcerange="-2 2" />
+    <position name="right_pinky_proximal" joint="right_pinky_proximal_joint" class="revo2_pos_actuator" ctrlrange="0 1.41" forcerange="-2 2" />
+  </actuator>
+  <sensor>
+    <jointpos name="left_hip_pitch_pos" joint="left_hip_pitch_joint" />
+    <jointpos name="left_hip_roll_pos" joint="left_hip_roll_joint" />
+    <jointpos name="left_hip_yaw_pos" joint="left_hip_yaw_joint" />
+    <jointpos name="left_knee_pos" joint="left_knee_joint" />
+    <jointpos name="left_ankle_pitch_pos" joint="left_ankle_pitch_joint" />
+    <jointpos name="left_ankle_roll_pos" joint="left_ankle_roll_joint" />
+    <jointpos name="right_hip_pitch_pos" joint="right_hip_pitch_joint" />
+    <jointpos name="right_hip_roll_pos" joint="right_hip_roll_joint" />
+    <jointpos name="right_hip_yaw_pos" joint="right_hip_yaw_joint" />
+    <jointpos name="right_knee_pos" joint="right_knee_joint" />
+    <jointpos name="right_ankle_pitch_pos" joint="right_ankle_pitch_joint" />
+    <jointpos name="right_ankle_roll_pos" joint="right_ankle_roll_joint" />
+    <jointpos name="waist_yaw_pos" joint="waist_yaw_joint" />
+    <jointpos name="waist_roll_pos" joint="waist_roll_joint" />
+    <jointpos name="waist_pitch_pos" joint="waist_pitch_joint" />
+    <jointpos name="left_shoulder_pitch_pos" joint="left_shoulder_pitch_joint" />
+    <jointpos name="left_shoulder_roll_pos" joint="left_shoulder_roll_joint" />
+    <jointpos name="left_shoulder_yaw_pos" joint="left_shoulder_yaw_joint" />
+    <jointpos name="left_elbow_pos" joint="left_elbow_joint" />
+    <jointpos name="left_wrist_roll_pos" joint="left_wrist_roll_joint" />
+    <jointpos name="left_wrist_pitch_pos" joint="left_wrist_pitch_joint" />
+    <jointpos name="left_wrist_yaw_pos" joint="left_wrist_yaw_joint" />
+    <jointpos name="right_shoulder_pitch_pos" joint="right_shoulder_pitch_joint" />
+    <jointpos name="right_shoulder_roll_pos" joint="right_shoulder_roll_joint" />
+    <jointpos name="right_shoulder_yaw_pos" joint="right_shoulder_yaw_joint" />
+    <jointpos name="right_elbow_pos" joint="right_elbow_joint" />
+    <jointpos name="right_wrist_roll_pos" joint="right_wrist_roll_joint" />
+    <jointpos name="right_wrist_pitch_pos" joint="right_wrist_pitch_joint" />
+    <jointpos name="right_wrist_yaw_pos" joint="right_wrist_yaw_joint" />
+    <jointvel name="left_hip_pitch_vel" joint="left_hip_pitch_joint" />
+    <jointvel name="left_hip_roll_vel" joint="left_hip_roll_joint" />
+    <jointvel name="left_hip_yaw_vel" joint="left_hip_yaw_joint" />
+    <jointvel name="left_knee_vel" joint="left_knee_joint" />
+    <jointvel name="left_ankle_pitch_vel" joint="left_ankle_pitch_joint" />
+    <jointvel name="left_ankle_roll_vel" joint="left_ankle_roll_joint" />
+    <jointvel name="right_hip_pitch_vel" joint="right_hip_pitch_joint" />
+    <jointvel name="right_hip_roll_vel" joint="right_hip_roll_joint" />
+    <jointvel name="right_hip_yaw_vel" joint="right_hip_yaw_joint" />
+    <jointvel name="right_knee_vel" joint="right_knee_joint" />
+    <jointvel name="right_ankle_pitch_vel" joint="right_ankle_pitch_joint" />
+    <jointvel name="right_ankle_roll_vel" joint="right_ankle_roll_joint" />
+    <jointvel name="waist_yaw_vel" joint="waist_yaw_joint" />
+    <jointvel name="waist_roll_vel" joint="waist_roll_joint" />
+    <jointvel name="waist_pitch_vel" joint="waist_pitch_joint" />
+    <jointvel name="left_shoulder_pitch_vel" joint="left_shoulder_pitch_joint" />
+    <jointvel name="left_shoulder_roll_vel" joint="left_shoulder_roll_joint" />
+    <jointvel name="left_shoulder_yaw_vel" joint="left_shoulder_yaw_joint" />
+    <jointvel name="left_elbow_vel" joint="left_elbow_joint" />
+    <jointvel name="left_wrist_roll_vel" joint="left_wrist_roll_joint" />
+    <jointvel name="left_wrist_pitch_vel" joint="left_wrist_pitch_joint" />
+    <jointvel name="left_wrist_yaw_vel" joint="left_wrist_yaw_joint" />
+    <jointvel name="right_shoulder_pitch_vel" joint="right_shoulder_pitch_joint" />
+    <jointvel name="right_shoulder_roll_vel" joint="right_shoulder_roll_joint" />
+    <jointvel name="right_shoulder_yaw_vel" joint="right_shoulder_yaw_joint" />
+    <jointvel name="right_elbow_vel" joint="right_elbow_joint" />
+    <jointvel name="right_wrist_roll_vel" joint="right_wrist_roll_joint" />
+    <jointvel name="right_wrist_pitch_vel" joint="right_wrist_pitch_joint" />
+    <jointvel name="right_wrist_yaw_vel" joint="right_wrist_yaw_joint" />
+    <jointactuatorfrc name="left_hip_pitch_torque" joint="left_hip_pitch_joint" />
+    <jointactuatorfrc name="left_hip_roll_torque" joint="left_hip_roll_joint" />
+    <jointactuatorfrc name="left_hip_yaw_torque" joint="left_hip_yaw_joint" />
+    <jointactuatorfrc name="left_knee_torque" joint="left_knee_joint" />
+    <jointactuatorfrc name="left_ankle_pitch_torque" joint="left_ankle_pitch_joint" />
+    <jointactuatorfrc name="left_ankle_roll_torque" joint="left_ankle_roll_joint" />
+    <jointactuatorfrc name="right_hip_pitch_torque" joint="right_hip_pitch_joint" />
+    <jointactuatorfrc name="right_hip_roll_torque" joint="right_hip_roll_joint" />
+    <jointactuatorfrc name="right_hip_yaw_torque" joint="right_hip_yaw_joint" />
+    <jointactuatorfrc name="right_knee_torque" joint="right_knee_joint" />
+    <jointactuatorfrc name="right_ankle_pitch_torque" joint="right_ankle_pitch_joint" />
+    <jointactuatorfrc name="right_ankle_roll_torque" joint="right_ankle_roll_joint" />
+    <jointactuatorfrc name="waist_yaw_torque" joint="waist_yaw_joint" />
+    <jointactuatorfrc name="waist_roll_torque" joint="waist_roll_joint" />
+    <jointactuatorfrc name="waist_pitch_torque" joint="waist_pitch_joint" />
+    <jointactuatorfrc name="left_shoulder_pitch_torque" joint="left_shoulder_pitch_joint" />
+    <jointactuatorfrc name="left_shoulder_roll_torque" joint="left_shoulder_roll_joint" />
+    <jointactuatorfrc name="left_shoulder_yaw_torque" joint="left_shoulder_yaw_joint" />
+    <jointactuatorfrc name="left_elbow_torque" joint="left_elbow_joint" />
+    <jointactuatorfrc name="left_wrist_roll_torque" joint="left_wrist_roll_joint" />
+    <jointactuatorfrc name="left_wrist_pitch_torque" joint="left_wrist_pitch_joint" />
+    <jointactuatorfrc name="left_wrist_yaw_torque" joint="left_wrist_yaw_joint" />
+    <jointactuatorfrc name="right_shoulder_pitch_torque" joint="right_shoulder_pitch_joint" />
+    <jointactuatorfrc name="right_shoulder_roll_torque" joint="right_shoulder_roll_joint" />
+    <jointactuatorfrc name="right_shoulder_yaw_torque" joint="right_shoulder_yaw_joint" />
+    <jointactuatorfrc name="right_elbow_torque" joint="right_elbow_joint" />
+    <jointactuatorfrc name="right_wrist_roll_torque" joint="right_wrist_roll_joint" />
+    <jointactuatorfrc name="right_wrist_pitch_torque" joint="right_wrist_pitch_joint" />
+    <jointactuatorfrc name="right_wrist_yaw_torque" joint="right_wrist_yaw_joint" />
+    <framequat name="imu_quat" objtype="site" objname="imu" />
+    <gyro name="imu_gyro" site="imu" />
+    <accelerometer name="imu_acc" site="imu" />
+    <framepos name="frame_pos" objtype="site" objname="imu" />
+    <framelinvel name="frame_vel" objtype="site" objname="imu" />
+    <jointpos name="left_thumb_proximal_pos" joint="left_thumb_proximal_joint" />
+    <jointvel name="left_thumb_proximal_vel" joint="left_thumb_proximal_joint" />
+    <jointpos name="left_thumb_metacarpal_pos" joint="left_thumb_metacarpal_joint" />
+    <jointvel name="left_thumb_metacarpal_vel" joint="left_thumb_metacarpal_joint" />
+    <jointpos name="left_index_proximal_pos" joint="left_index_proximal_joint" />
+    <jointvel name="left_index_proximal_vel" joint="left_index_proximal_joint" />
+    <jointpos name="left_middle_proximal_pos" joint="left_middle_proximal_joint" />
+    <jointvel name="left_middle_proximal_vel" joint="left_middle_proximal_joint" />
+    <jointpos name="left_ring_proximal_pos" joint="left_ring_proximal_joint" />
+    <jointvel name="left_ring_proximal_vel" joint="left_ring_proximal_joint" />
+    <jointpos name="left_pinky_proximal_pos" joint="left_pinky_proximal_joint" />
+    <jointvel name="left_pinky_proximal_vel" joint="left_pinky_proximal_joint" />
+    <jointpos name="right_thumb_proximal_pos" joint="right_thumb_proximal_joint" />
+    <jointvel name="right_thumb_proximal_vel" joint="right_thumb_proximal_joint" />
+    <jointpos name="right_thumb_metacarpal_pos" joint="right_thumb_metacarpal_joint" />
+    <jointvel name="right_thumb_metacarpal_vel" joint="right_thumb_metacarpal_joint" />
+    <jointpos name="right_index_proximal_pos" joint="right_index_proximal_joint" />
+    <jointvel name="right_index_proximal_vel" joint="right_index_proximal_joint" />
+    <jointpos name="right_middle_proximal_pos" joint="right_middle_proximal_joint" />
+    <jointvel name="right_middle_proximal_vel" joint="right_middle_proximal_joint" />
+    <jointpos name="right_ring_proximal_pos" joint="right_ring_proximal_joint" />
+    <jointvel name="right_ring_proximal_vel" joint="right_ring_proximal_joint" />
+    <jointpos name="right_pinky_proximal_pos" joint="right_pinky_proximal_joint" />
+    <jointvel name="right_pinky_proximal_vel" joint="right_pinky_proximal_joint" />
+    <touch name="left_thumb_touch" site="left_thumb_touch_site" />
+    <touch name="left_index_touch" site="left_index_touch_site" />
+    <touch name="left_middle_touch" site="left_middle_touch_site" />
+    <touch name="left_ring_touch" site="left_ring_touch_site" />
+    <touch name="left_pinky_touch" site="left_pinky_touch_site" />
+    <touch name="right_thumb_touch" site="right_thumb_touch_site" />
+    <touch name="right_index_touch" site="right_index_touch_site" />
+    <touch name="right_middle_touch" site="right_middle_touch_site" />
+    <touch name="right_ring_touch" site="right_ring_touch_site" />
+    <touch name="right_pinky_touch" site="right_pinky_touch_site" />
+  </sensor>
+</mujoco>
