@@ -24,7 +24,9 @@
 
 from collections import defaultdict, deque
 from enum import Enum, IntEnum
+import json
 import os
+import socket as _py_socket
 import subprocess
 import threading
 import time
@@ -633,6 +635,65 @@ def get_controller_inputs(reader=None):
     right_grip = xrt.get_right_grip()
     left_menu_button = xrt.get_left_menu_button()
     return left_menu_button, left_trigger, right_trigger, left_grip, right_grip
+
+
+class _HandUdpRelay:
+    """Non-blocking localhost UDP relay of raw PICO trigger/grip/ABXY inputs.
+
+    XRoboToolkit RoboticsServiceProcess only allows one active gRPC client PID at a time
+    (a second `xrt.init()` kills the first client's feedback stream). Broadcasting controller
+    inputs over non-blocking UDP lets external hand bridges (e.g. Revo2) run independently
+    without touching xrt or blocking the 50 Hz whole-body loop.
+    """
+
+    def __init__(self, host: str = "127.0.0.1", port: int = 5561, max_hz: float = 60.0):
+        self._addr = (host, int(port))
+        self._min_dt = 1.0 / max(max_hz, 1.0)
+        self._last_ts = 0.0
+        self._sock = _py_socket.socket(_py_socket.AF_INET, _py_socket.SOCK_DGRAM)
+        self._sock.setblocking(False)
+
+    def send(
+        self,
+        lt: float,
+        lg: float,
+        rt: float,
+        rg: float,
+        a: bool,
+        b: bool,
+        x: bool,
+        y: bool,
+        mode: str = "",
+    ) -> None:
+        now = time.monotonic()
+        if now - self._last_ts < self._min_dt:
+            return
+        self._last_ts = now
+        try:
+            payload = json.dumps(
+                {
+                    "lt": float(lt),
+                    "lg": float(lg),
+                    "rt": float(rt),
+                    "rg": float(rg),
+                    "a": bool(a),
+                    "b": bool(b),
+                    "x": bool(x),
+                    "y": bool(y),
+                    "mode": mode,
+                    "ts": time.time(),
+                }
+            ).encode("utf-8")
+            self._sock.sendto(payload, self._addr)
+        except Exception:
+            pass
+
+
+_HAND_UDP_RELAY = _HandUdpRelay(
+    host="127.0.0.1",
+    port=int(os.environ.get("SONIC_HAND_UDP_PORT", "5561")),
+    max_hz=60.0,
+)
 
 
 def get_controller_axes(reader=None):
@@ -1353,6 +1414,17 @@ class PoseStreamer:
         )
         # Get A and B button states for data collection control
         a_pressed, b_pressed, x_pressed, y_pressed = get_abxy_buttons(self.reader)
+        _HAND_UDP_RELAY.send(
+            left_trigger,
+            left_grip,
+            right_trigger,
+            right_grip,
+            a_pressed,
+            b_pressed,
+            x_pressed,
+            y_pressed,
+            mode="POSE",
+        )
 
         # Data collection toggle logic (edge-triggered)
         # Left grip + A = toggle_data_collection
@@ -1994,7 +2066,24 @@ def run_pico_manager(
             # Poll Pico controller for buttons/axes
             a_pressed, b_pressed, x_pressed, y_pressed = get_abxy_buttons(reader)
 
-            left_menu_button, _, _, left_grip_mgr, _ = get_controller_inputs(reader)
+            (
+                left_menu_button,
+                left_trigger_mgr,
+                right_trigger_mgr,
+                left_grip_mgr,
+                right_grip_mgr,
+            ) = get_controller_inputs(reader)
+            _HAND_UDP_RELAY.send(
+                left_trigger_mgr,
+                left_grip_mgr,
+                right_trigger_mgr,
+                right_grip_mgr,
+                a_pressed,
+                b_pressed,
+                x_pressed,
+                y_pressed,
+                mode=current_mode.name,
+            )
 
             left_axis_click, _ = get_axis_clicks(reader)
 
@@ -2016,6 +2105,28 @@ def run_pico_manager(
                     sample = reader.get_latest()
                     if sample is not None:
                         three_point.calibrate_now(sample["body_poses_np"])
+                        try:
+                            _diag = compute_from_body_poses(
+                                pose_streamer.parent_indices,
+                                pose_streamer.device,
+                                sample["body_poses_np"],
+                            )
+                            _q = _diag["global_orient_quat"].detach().cpu().numpy()[0]  # [w,x,y,z]
+                            _rpy = sRot.from_quat(_q, scalar_first=True).as_euler("xyz", degrees=True)
+                            print(
+                                f"[Manager][CalibDiag] SMPL Pelvis RPY = "
+                                f"roll={_rpy[0]:+.1f} deg, pitch={_rpy[1]:+.1f} deg, yaw={_rpy[2]:+.1f} deg",
+                                flush=True,
+                            )
+                            if abs(_rpy[1]) > 7.0:
+                                _dir = "后仰(backward)" if _rpy[1] < 0 else "前倾(forward)"
+                                print(
+                                    f"[Manager][WARN] 检测到初始 SMPL 骨盆俯仰偏角 {_rpy[1]:+.1f}° ({_dir})！"
+                                    "请检查腰部追踪器倾角，或重新挺直平视校准 PICO 体感追踪器。",
+                                    flush=True,
+                                )
+                        except Exception as _exc:
+                            print(f"[Manager][CalibDiag] skipped: {_exc}", flush=True)
                     else:
                         print("[Manager] WARNING: No SMPL data available for calibration")
 

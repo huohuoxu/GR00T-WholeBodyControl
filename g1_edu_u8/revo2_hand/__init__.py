@@ -11,6 +11,7 @@ from g1_edu_u8.revo2_hand.constants import (
     stark1000_to_rad,
 )
 from g1_edu_u8.revo2_hand.controller import Revo2HandController
+from g1_edu_u8.revo2_hand.unified_client import UnifiedHandClient
 
 __all__ = [
     "FINGER_NAMES",
@@ -22,4 +23,5 @@ __all__ = [
     "rad_to_stark1000",
     "stark1000_to_rad",
     "Revo2HandController",
+    "UnifiedHandClient",
 ]
