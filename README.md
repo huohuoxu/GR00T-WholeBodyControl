@@ -10,16 +10,176 @@
 <div align="center">
 
 [![License](https://img.shields.io/badge/License-Apache%202.0-76B900.svg)](LICENSE)
-[![IsaacLab](https://img.shields.io/badge/IsaacLab-2.3.2-orange.svg)](https://github.com/isaac-sim/IsaacLab/releases/tag/v2.3.2)
+[![Robot](https://img.shields.io/badge/Robot-Unitree%20G1%20EDU%20U8%20(29--DOF)-1f6feb.svg)](G1_deploy/README.md)
+[![VR](https://img.shields.io/badge/VR-PICO%204%20Ultra%20%2B%20XRoboToolkit-00b894.svg)](#pico-4-ultra-手柄按键与热切换速查)
+[![Hand](https://img.shields.io/badge/Dexterous%20Hand-BrainCo%20Revo2%20Touch%20(50Hz)-e17055.svg)](#p1p6-分阶段触觉原子抓取原语)
 [![Documentation](https://img.shields.io/badge/docs-GitHub%20Pages-76B900.svg)](https://nvlabs.github.io/GR00T-WholeBodyControl/)
-[![Demo](https://img.shields.io/badge/Live%20Demo-GEAR--SONIC-blue.svg)](https://nvlabs.github.io/GEAR-SONIC/demo.html)
 
 </div>
 
 ---
 
+# Unitree G1 EDU U8 + PICO 4 Ultra + 强脑 Revo2 Touch 全身遥操与触觉抓取
 
+> 当前分支：**`feat/g1-edu-u8-pico4-ultra-revo2-touch`**（基于协作仓 `main` 分支独立构建，保持上游 NVIDIA GEAR-SONIC 主线完整兼容）。
 
+本分支面向 **宇树 G1 EDU U8（29 自由度银灰机身 `rev_1_0`）+ PICO 4 Ultra（头显 + 2 脚踝 + 1 腰部动捕）+ 强脑 BrainCo Revo2 Touch（触觉五指灵巧手）**，提供从 **MuJoCo 仿真** 到 **真机网线直连全身遥操 + 三摄低延迟 VR 第一视角 + Orin 机载 50 Hz 触觉闭环抓取** 的开箱即用工程方案。
+
+## 硬件与软件版本矩阵
+
+| 子系统 | 型号 / 版本 | 通信链路与关键参数 |
+| :--- | :--- | :--- |
+| **人形机器人本体** | Unitree **G1 EDU U8**（29-DOF `rev_1_0`） | PC 有线直连 `enp46s0` (`192.168.123.222`) ↔ PC1 `192.168.123.161`（CycloneDDS 50 Hz） |
+| **机载计算平台** | Jetson **Orin NX** (`192.168.123.164`) | 独立服务 [`G1_deploy/g1_onboard_server.py`](G1_deploy/g1_onboard_server.py) (`:8765`)，`systemd` 开机自启 |
+| **头显与动捕** | **PICO 4 Ultra**（头显 + 2 脚踝 + 1 腰部追踪器） | XRoboToolkit PICO `1.1.1` + PC Service `:60061`；Wi-Fi 推流 `:13579`（`PICO4U 2160×810`） |
+| **灵巧手** | **BrainCo Revo2 Touch**（FW `1.0.22.U`, `bc_stark_sdk 2.0.9`） | Orin 双 RS-485 `1a86:55ec`（左 `0x7E` / 右 `0x7F`，`460800` baud），50 Hz 位置→电流保压与切向防滑 |
+| **头部 + 双腕三摄** | Intel RealSense **D435i** + 双 **Abham UVC** (`HHW001`/`HHW002`) | `udev` 固化 `/dev/g1_cam_{head_rgb,left_wrist,right_wrist}`；头部 `848×480@30fps` + 双腕 `640×480@30fps` |
+
+## 分支目录结构（PC 端与真机端解耦）
+
+```text
+GR00T-WholeBodyControl/
+├── G1_deploy/                              # ★ 真机端（G1 Orin NX 独立部署包，详见 G1_deploy/README.md）
+│   ├── g1_onboard_server.py                # Orin :8765 服务（Revo2 50Hz P1-P6 触觉闭环 + 硬件校准 + 三摄采集）
+│   ├── deploy_and_start_orin.sh            # PC -> Orin 一键同步、写 udev、装 systemd 自启或重启
+│   ├── install_orin_autostart.sh           # Orin 永久开机自启动安装/卸载脚本
+│   ├── setup_orin_camera_udev.sh           # 三摄厂商+序列号+接口号 udev 持久化规则生成脚本
+│   ├── start_orin_teleop.sh                # Orin 前台调试启动脚本
+│   └── config/                             # udev 与 systemd 参考配置模板
+├── g1_edu_u8/                              # PC 端 G1 EDU U8 仿真、PICO 4 Ultra 遥操、VR 图传与强脑手桥接
+│   ├── revo2_hand/                         # Sim(ZMQ :5560) & Real(Orin HTTP :8765) 统一手控 SDK (UnifiedHandClient)
+│   ├── scripts/
+│   │   ├── start_pc_teleop_stack.sh        # 本机一键启动 1（非运控）：RoboticsService + 三摄 FPV + PICO 动捕 + Revo2 手桥
+│   │   ├── start_pc_sonic_control.sh       # 本机一键启动 2（独立运控前台 TTY）：SONIC C++ 29-DOF + 'o' 软阻尼急停
+│   │   ├── pico_g1_fpv_streamer.py         # 三摄 VR 融合推流（上 74% 头部 + 下 26% 双腕，12px 防重影，NVENC ~10ms）
+│   │   ├── pico_revo2_hand_bridge.py       # PICO -> Revo2 桥接（默认 Grip=P1 / Trigger=P2 + HTTP :5562 热切换 + 纯位置兜底）
+│   │   ├── demo_revo2_primitives.py        # P1-P6 六大触觉抓取原语 3D MuJoCo / 真机双手交互演示
+│   │   └── control_hands.py                # 命令行/交互式单手测试工具
+│   └── docs/                               # G1 29-DOF 与 Revo2 实机分阶段联调指南
+└── gear_sonic/
+    ├── scripts/pico_manager_thread_server.py   # 增量：非阻塞 UDP :5561 手柄中继（零 XRT 冲突）+ Pelvis 校准诊断
+    ├── data/robot_model/model_data/g1/         # G1 EDU U8 银灰机身 + Revo2 触觉手 + 三摄 MuJoCo 模型
+    └── utils/mujoco_sim/                       # Revo2 ZMQ 仿真桥与 edu_u8_revo2 配置
+```
+
+---
+
+## 快速开始
+
+### 1. 克隆分支与准备基础环境
+
+```bash
+git clone --recurse-submodules -b feat/g1-edu-u8-pico4-ultra-revo2-touch \
+  https://github.com/huohuoxu/GR00T-WholeBodyControl.git
+cd GR00T-WholeBodyControl
+git lfs pull
+
+# 同步强脑手子模块并校验 48 个 Revo2 网格软链接
+bash g1_edu_u8/setup_revo2.sh
+
+# 下载官方 SONIC 部署 ONNX 权重（不含训练 .pt）并编译 C++ 推理程序
+python download_from_hf.py
+cd gear_sonic_deploy && just build && cd ..
+```
+
+> 详细仿真安装、TensorRT FP16 防爆内存编译说明见 [`g1_edu_u8/README.md`](g1_edu_u8/README.md)。
+
+### 2. 本地 MuJoCo 仿真测试（验证 29-DOF 全身 + Revo2 五指手 + P1–P6 原语）
+
+```bash
+# 方式 A：独立预览 P1-P6 六大触觉原语（支持按键 1..6 切换与真机双手演示）
+python g1_edu_u8/scripts/demo_revo2_primitives.py
+
+# 方式 B：完整 MuJoCo + SONIC + PICO 仿真三终端联调
+# 终端 1：启动银灰 G1 EDU U8 + Revo2 触觉仿真器
+python gear_sonic/scripts/run_sim_loop.py --wbc-version edu_u8_revo2
+# 终端 2：启动 PC 外设全家桶（仿真模式）
+./g1_edu_u8/scripts/start_pc_teleop_stack.sh --mode sim
+# 终端 3：启动 SONIC C++ 全身运控（仿真模式）
+./g1_edu_u8/scripts/start_pc_sonic_control.sh --mode sim
+```
+
+### 3. 真机部署与一键遥操（G1 EDU U8 + PICO 4 Ultra + Revo2 Touch）
+
+#### 步骤 A：首次部署 G1 Orin 机载服务（一次安装，后续开机自动常驻）
+```bash
+# 同步 G1_deploy/ 至 Orin + 固化三摄 udev + 安装 systemd 开机自启（开机零电机动作）
+./G1_deploy/deploy_and_start_orin.sh --install-autostart
+```
+详见 [`G1_deploy/README.md`](G1_deploy/README.md)。
+
+#### 步骤 B：本机两终端分离启动（外设与运控隔离，确保紧急时刻 `o` 键零延迟生效）
+```bash
+# 终端 1（非运控）：启动 RoboticsService + 三摄 VR 图传 + PICO 动捕 + Revo2 50Hz 触觉原语桥接
+./g1_edu_u8/scripts/start_pc_teleop_stack.sh
+# 可选：启动时自动执行一次硬件触觉零漂校准（请确认双手空载张开）
+./g1_edu_u8/scripts/start_pc_teleop_stack.sh --auto-calibrate-touch
+
+# 终端 2（独立运控前台 TTY）：确认头显画面清晰、双手响应正常后再启动！
+./g1_edu_u8/scripts/start_pc_sonic_control.sh
+```
+
+> **环境变量适配**：协作开发无需改脚本，可通过 `SONIC_CONDA_ENV=sonic G1_NET_IFACE=enp46s0 ORIN_HOST=192.168.123.164` 覆盖本机环境与网卡名。
+
+---
+
+## PICO 4 Ultra 手柄按键与热切换速查
+
+### VR 图传与全身运控操作
+- **头显拉流**：在 PICO XRoboToolkit 下拉分辨率选择 **`PICO4U`** → 点击 **Listen** → 输入本机 Wi-Fi IP（显示上 74% 头部主视角 + 下 26% 左/右双腕指尖朝上，零中心重影）。
+  - *注意*：请勿误按右手 **`B`** 键（XRoboToolkit 内部快捷键会切换 `stereo-3D / side-by-side` 导致画面变多格；若误触再按一次 `B` 即可恢复）。
+- **运控切态**：`A + B + X + Y` 启动站稳（同时自动校准）→ **`A + X`** 切入 **POSE 全身追踪** → 左手 **Menu** 随时暂停/恢复 → 停机务必在终端 2 按字母 **`o`** 软阻尼退出（**严禁直接 `Ctrl+C`**）。
+- **手部默认映射**：左手柄控左手、右手柄控右手，松手自动逆序张开（先退拇指 `0.12s` 再展四指）：
+  - **侧握把 Grip** → **`P1` `cylinder_power`**（圆柱防推飞包络抓：先四指卷入 `0.25s`，再拇指对掌扣紧 + 电流保压）
+  - **食指扳机 Trigger** → **`P2` `spherical_apple`**（球形抓苹果：轻扣开大 C 虎口，深扣四指包络 + 接近减速 + 高敏切向防滑）
+
+### P1–P6 分阶段触觉原子抓取原语
+
+| 编号 | 原语名 / 常用别名 | 核心机理与适用场景 |
+| :---: | :--- | :--- |
+| **`P1`** | `cylinder_power` (`p1`, `bottle`) | **圆柱防推飞包络抓**：平掌出发先四指卷入 `0.25s` 后拇指对掌并扣紧，`ThumbAux` 锁位 + 五指 `340 mA` 保压 + 切向防滑 |
+| **`P2`** | `spherical_apple` (`p2`, `apple`) | **球形三点对掌抓苹果**：轻扣张大 C 虎口(`880`)，深扣四指接近减速包络 + 拇指滞后 `0.16s` 锁球 + 高敏防滑(`+75 mA`) |
+| **`P3`** | `precision_tripod` (`p3`, `pinch`) | **精密三指指尖捏取**：无名/小指锁位避让，仅拇/食/中三指慢速对称捏合，轻触即锁 + 柔和 `170–180 mA` 保压 |
+| **`P4`** | `lateral_key` (`p4`, `card`, `key`) | **侧捏薄片/卡片/钥匙**：先四指弯成支撑平台 `0.24s` 刚性锁位，再仅大拇指压向食指侧面单通道 `300 mA` 保压 |
+| **`P5`** | `hook_carry` (`p5`, `bag`, `hook`) | **四指钩提重物/袋子**：大拇指全让开锁死 `[0,0]`，仅四指钩状高电流 `420 mA` 承重保压（上限 `620 mA`） |
+| **`P6`** | `soft_adaptive` (`p6`, `cup`, `egg`) | **易碎/纸杯自适应轻柔抓**：超低速包络 + 触碰后 10 帧 `Δforce/Δpos` 在线分类 `soft(95 mA)` / `medium(270 mA)` / `hard(420 mA)` |
+
+### 遥操中免重启实时热切换（本地 HTTP `http://127.0.0.1:5562`）
+
+```bash
+# 查看实时原语映射、Orin 状态机阶段、触觉净力、电流、刚度分类与滑移次数
+curl --noproxy '*' -s http://127.0.0.1:5562/status | python3 -m json.tool
+
+# 实时把 Trigger 热切换为 P6（抓纸杯/易碎物）或 P3（捏小件）/ P4（捏卡片）
+curl --noproxy '*' -X POST http://127.0.0.1:5562/config \
+  -H 'Content-Type: application/json' -d '{"trigger":"p6"}'
+
+# 实时把 Grip 热切换为 P5（钩提袋子）或 P1（抓水瓶）
+curl --noproxy '*' -X POST http://127.0.0.1:5562/config \
+  -H 'Content-Type: application/json' -d '{"grip":"p5"}'
+
+# 运行中一键触发硬件触觉零漂校准（先松手保证空载）
+curl --noproxy '*' -X POST http://127.0.0.1:5562/calibrate_touch \
+  -H 'Content-Type: application/json' -d '{"side":"both","open_first":true}'
+
+# 兜底开关：随时热切回纯位置模式（不走电流保压）或切回原语模式
+curl --noproxy '*' -X POST http://127.0.0.1:5562/config \
+  -H 'Content-Type: application/json' -d '{"control_mode":"position"}'
+```
+
+---
+
+## 真机安全规范（必读）
+
+1. **吊绳与急停**：真机上电遥操必须挂好吊绳兜底、周围清空 `>= 2 m`，宇树物理遥控器放在手边（异常随时按 **`L2 + B`** 硬件强切阻尼）。
+2. **严禁对运控按 `Ctrl+C`**：停止 `g1_deploy_onnx_ref` 务必在运控终端按字母 **`o`** 软阻尼退出；外设全家桶（终端 1）可按 `Ctrl+C` 安全归位双手并退出。
+3. **力控安全联锁**：Orin 50 Hz 引擎内置空抓联锁（无触觉接触或中段堵转绝不进电流环）、掉物触底限流回退、`thumb_flex <= 500` 及单指电流硬上限 `<= 620 mA`；任何异常均可一键切至 `--hand-mode position` 纯位置兜底。
+
+---
+
+> 以下保留上游 **NVIDIA GR00T-WholeBodyControl / GEAR-SONIC** 原版文档，方便查阅官方模型卡、训练与 VLA 流程。
+
+---
 
 # GR00T-WholeBodyControl
 
