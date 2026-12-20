@@ -14,7 +14,11 @@ from rua_test.core.kinematics_ik import DEFAULT_MJCF_PATH, G1KinematicsIK
 from rua_test.core.sonic_zmq_bridge import DEFAULT_UPPER17_MUJOCO
 from rua_test.rua_cli import call_daemon
 from rua_test.rua_daemon import RuaControllerDaemon, make_http_handler
+from rua_test.skills.manipulation import compute_pregrasp_pose
+from rua_test.skills.visual_servo import _unexpected_contact_detected
 from rua_test.tests.perception_scene import config
+from rua_test.tests.sim_physics_fixture import PELVIS_Z, _references
+from rua_test.tests.test_stage2_geometry_and_preshape import CASES, QUAT, TABLE
 
 HOME = np.r_[np.zeros(12), DEFAULT_UPPER17_MUJOCO]
 SCENE = DEFAULT_MJCF_PATH.with_name("scene_g1_edu_u8_rua_bench.xml")
@@ -47,6 +51,67 @@ class TestFeedback(unittest.TestCase):
 
         d._schedule_upper_body = execute
 
+    def test_wrist_planned_object_centers(self):
+        d, k, m = self.d, self.kin, self.kin.model
+        # A supplied plan must supersede even a more restrictive fallback clearance.
+        d.cfg["wrist_servo"]["clearance_m"] = .15
+        colors = dict(target_bottle="blue", target_cup="green", target_apple="red", target_block="yellow")
+        d.nudge_hand = Mock(return_value=dict(ok=True))
+        with mj.Renderer(m, height=480, width=640) as renderer:
+            for name, side, code, extent in CASES:
+                with self.subTest(name=name, code=code):
+                    center = np.array([.38, .16 if side == "left" else -.16, m.body(name).pos[2] - PELVIS_Z])
+                    obj = dict(center_xyz_m=center, extent_xyz_m=extent, table_z_m=TABLE)
+                    plan = compute_pregrasp_pose(side, obj, code, d.cfg)
+                    _, goal, _ = _references(k, side, np.array(plan["grasp_xyz"]), plan["pre_offset_m"],
+                                             plan["palm_mode"], .14, plan["target_rot"])
+                    self.q[12:] = goal
+                    hand, geom = plan["preshape_pos_1000"], plan["obj_geom"]
+                    gap = k.hand_geom_clearance(side, self.q, QUAT, hand, TABLE, geom)
+                    self.assertGreaterEqual(gap["min_table_clearance_m"], 0)
+                    # Render the planned pre-shape including all distal mimic joints.
+                    data = mj.MjData(m)
+                    data.qpos[:3] = m.body(name).pos - center
+                    data.qpos[7:] = k.data.qpos[7:]
+                    mj.mj_forward(m, data)
+                    camera = m.camera(side + "_wrist_camera").id
+                    renderer.update_scene(data, camera=camera)
+                    image = renderer.render()[:, :, ::-1].copy()
+                    frames = {side + "_wrist_bgr": image}
+                    d.cameras.get_latest.return_value = frames
+                    args = dict(target_xyz_pelvis=center, table_z=TABLE, min_z_pelvis=plan["min_z_pelvis"],
+                                desired_obj_in_palm_m=plan["desired_obj_in_palm_m"], obj_geom=geom,
+                                hand_q6_1000=hand, max_steps=0, tol_px=1.)
+                    report = d.wrist_align(side, colors[name], **args)
+                    self.assertTrue(report["aligned"], report)
+                    obs = report["observations"][0]
+                    # Project the scene body independently using the renderer's camera.
+                    rotation = data.cam_xmat[camera].reshape(3, 3) * [1, -1, -1]
+                    focal = 240 / np.tan(np.deg2rad(m.cam_fovy[camera] / 2))
+                    xyz = rotation.T @ (data.body(name).xpos - data.cam_xpos[camera])
+                    projected = [319.5, 239.5] + focal * xyz[:2] / xyz[2]
+                    error = projected - obs["reference_px"]
+                    nudge = rotation[:, :2] @ error * xyz[2] / focal
+                    raw = np.linalg.norm(projected - obs["centroid_px"])
+                    self.assertLess(np.linalg.norm(error), 1.)
+                    self.assertLess(np.linalg.norm(nudge), .0005)
+                    self.assertGreater(raw, 5.)
+                    self.assertLess(report["initial_err_px"], 1.)
+                    self.assertEqual(report["steps_taken"], 0)
+                    # Force a correction to check the actual vector before the tolerance gate.
+                    correction = d.wrist_align(side, colors[name], **dict(args, max_steps=1, tol_px=0.))
+                    delta, = correction["applied_nudges_m"]
+                    self.assertLess(np.linalg.norm(delta), .0005)
+                    print(name, code, "projected px", np.linalg.norm(error), "mm", 1000*np.linalg.norm(nudge),
+                          "raw centroid px", raw, "rendered px", report["initial_err_px"],
+                          "mm", 1000*np.linalg.norm(delta))
+                    if name == "target_cup":
+                        # A displaced silhouette must not inherit alignment from the 3D seed.
+                        frames[side + "_wrist_bgr"] = np.roll(image, 45, axis=0)
+                        shifted = d.wrist_align(side, colors[name], **args)
+                        self.assertFalse(shifted["ok"])
+                        self.assertGreater(shifted["final_err_px"], 28.)
+
     def test_wrist_rendered_perturbations(self):
         m = self.kin.model
         data = mj.MjData(m)
@@ -66,7 +131,7 @@ class TestFeedback(unittest.TestCase):
 
                 self.d.cameras.get_latest.side_effect = render
                 for axis in ([1] if sign == 1 else [0, 1]):
-                    for distance in (-.03, .03):
+                    for distance in (-.03, -.01, .01, .03):
                         with self.subTest(side=side, axis=axis, distance=distance):
                             self.q[12:] = ik["upper_body_mj17"]
                             data.qpos[self.kin.body_qpos_adrs] = self.q
@@ -76,21 +141,24 @@ class TestFeedback(unittest.TestCase):
                             target = palm + rotation[:, axis] * distance
                             data.joint(joint).qpos[:3] = data.qpos[:3] + target
                             report = self.d.wrist_align(side, color, target_xyz_pelvis=target,
-                                                        tol_px=24., max_steps=10, max_step_m=.08)
-                            print(side, body, axis, distance, report["initial_err_px"],
-                                  report["final_err_px"], report["steps_taken"], flush=True)
-                            self.assertTrue(report["aligned"], report)
-                            self.assertLess(report["final_err_px"], 25.)
-                            self.assertGreater(report["initial_err_px"], 40.)
+                                                        tol_px=14., max_steps=10, max_step_m=.08)
+                            self.assertGreater(report["initial_err_px"], 28.)
                             self.assertLessEqual(report["steps_taken"], 3)
                             nudges = np.array(report["applied_nudges_m"])
-                            self.assertLessEqual(np.abs(nudges).max(), .030001)
+                            self.assertTrue(np.all(np.linalg.norm(nudges, axis=1) <= .005 + 1e-9))
                             observation = report["observations"][0]
                             f = 240 / np.tan(np.deg2rad(m.cam_fovy[camera] / 2))
-                            depth = (target + data.qpos[:3] - data.cam_xpos[camera]) @ rotation[:, 2]
-                            expected = rotation[:, :2] @ observation["error_px"] * depth / f
-                            np.testing.assert_allclose(nudges[0], np.clip(expected, -.03, .03), atol=.0001)
+                            expected = rotation[:, :2] @ observation["error_px"] * observation["depth_m"] / f
+                            expected *= min(1., .005 / np.linalg.norm(expected))
+                            np.testing.assert_allclose(nudges[0], expected, atol=1e-9)
                             self.assertGreater(nudges[0] @ (target-palm), 0)
+                            if abs(distance) == .01:
+                                self.assertTrue(report["aligned"], report)
+                                self.assertLessEqual(report["final_err_px"], 14.)
+                            else:
+                                self.assertFalse(report["aligned"] or report["ok"], report)
+                                self.assertEqual(report["steps_taken"], 3)
+                                self.assertEqual(report["error"], "Wrist alignment did not converge")
 
     def test_rendered_pick_then_slip(self):
         d, m = self.d, self.kin.model
@@ -231,7 +299,7 @@ class TestFeedback(unittest.TestCase):
         report = d.wrist_align("left", target_prompt="blue bottle", max_steps=20, max_step_m=1.)
         self.assertFalse(report["aligned"])
         self.assertEqual(report["steps_taken"], 3)
-        self.assertLessEqual(np.max(np.abs(report["applied_nudges_m"])), .030001)
+        np.testing.assert_allclose(np.linalg.norm(report["applied_nudges_m"], axis=1), .005, atol=1e-9)
         blocked = d.wrist_align("left", "blue", table_z=.2)
         self.assertFalse(blocked["ok"])
         self.assertEqual(blocked["steps_taken"], 0)
@@ -248,44 +316,136 @@ class TestFeedback(unittest.TestCase):
             ],
         )
 
-    def test_wrist_single_border_clip_and_tactile_short_circuit(self):
+    def test_wrist_single_border_clip(self):
         d = self.d
         self.q[12:] = self.kin.solve_arm_ik("left", [.38, .18, .1], HOME,
                                           allow_waist=True)["upper_body_mj17"]
-        # Bottle clipped on right border (u=639) while vertically centered on pocket (v~123)
         clipped = np.zeros((480, 640, 3), np.uint8)
         clipped[105:142, 260:640, 0] = 255
         d.cameras.get_latest.return_value = dict(left_wrist_bgr=clipped)
         d.nudge_hand = Mock(return_value=dict(ok=True))
-        d._hand_lock = threading.Lock()
-        d._cached_hand_state = dict(touch_unit="N", left_touch=[0.0]*5, left_touch_net=[0.0]*5)
-        rep_clip = d.wrist_align("left", target_color="blue", max_steps=3)
-        self.assertTrue(rep_clip["ok"] and rep_clip["aligned"], rep_clip)
-        self.assertEqual(rep_clip["steps_taken"], 0)
-        self.assertIn(0, rep_clip["observations"][0]["clipped_axes"])
+        rep = d.wrist_align("left", "blue")
+        self.assertFalse(rep["ok"] or rep["aligned"])
+        self.assertEqual(rep["error"], "Wrist target border-clipped without 3D prior")
+        self.assertEqual(rep["observations"][0]["clipped_axes"], [0])
+        d.nudge_hand.assert_not_called()
 
-        # Tactile short-circuit when fingertips already feel the object
-        offcenter = np.zeros((480, 640, 3), np.uint8)
-        offcenter[300:360, 480:560, 0] = 255
-        d.cameras.get_latest.return_value = dict(left_wrist_bgr=offcenter)
-        d._cached_hand_state = dict(
-            touch_unit="N",
-            left_touch=[0.18, 0.0, 0.0, 0.0, 0.25],
-            left_touch_net=[8.0, 0, 0, 0, 12.0],
-            primitive_status=dict(left=dict(stage="IDLE", primitive="open")),
-        )
-        rep_touch = d.wrist_align("left", target_color="blue", max_steps=3)
-        self.assertTrue(rep_touch["ok"] and rep_touch["aligned"], rep_touch)
-        self.assertTrue(rep_touch.get("tactile_contact_short_circuit"))
-        self.assertEqual(rep_touch["steps_taken"], 0)
+        palm, origin, rotation, focal = self.kin.wrist_projection("left", self.q, QUAT)
+        depth = (palm - origin) @ rotation[:, 2]
+        prior = palm + rotation[:, 0] * 5 * depth / focal
+        rep = d.wrist_align("left", "blue", target_xyz_pelvis=prior)
+        self.assertTrue(rep["ok"] and rep["aligned"], rep)
+        obs = rep["observations"][0]
+        self.assertEqual(obs["clipped_axes"], [0])
+        self.assertAlmostEqual(obs["error_px"][0], 5.)
+        self.assertEqual(obs["uv"][1], 123.)
+        d.nudge_hand.assert_not_called()
 
-        # Out-of-frame 3D prior with color hint falls back to visible color mask (never raises Prompt outside wrist image)
-        d._cached_hand_state = dict(touch_unit="N", left_touch=[0.0]*5, left_touch_net=[0.0]*5)
-        centered = np.zeros((480, 640, 3), np.uint8)
+        centered = np.zeros_like(clipped)
         centered[105:142, 320:360, 0] = 255
         d.cameras.get_latest.return_value = dict(left_wrist_bgr=centered)
-        rep_oof = d.wrist_align("left", target_color="blue", target_xyz_pelvis=[.95, -.25, -.15], max_steps=3)
-        self.assertTrue(rep_oof["ok"] and rep_oof["aligned"], rep_oof)
+        rep = d.wrist_align("left", "blue", target_xyz_pelvis=palm + rotation[:, 0] * .2)
+        self.assertTrue(rep["ok"] and rep["aligned"], rep)
+
+    def test_wrist_contact_is_a_stop_only_for_fresh_external_touch(self):
+        d = self.d
+        d._hand_lock = threading.Lock()
+        d.nudge_hand = Mock()
+        for stage in (None, "IDLE", "DISARMED", "PRE_SHAPE"):
+            with self.subTest(stage=stage):
+                d._cached_hand_state = hand([0, 6., 0, 0, 0], stage)
+                rep = d.wrist_align("left", "blue")
+                self.assertFalse(rep["ok"] or rep["aligned"])
+                self.assertEqual(rep["error"], "CONTACT_UNVERIFIED")
+                self.assertTrue(rep["contact_stop"])
+                self.assertEqual(rep["steps_taken"], 0)
+        d.nudge_hand.assert_not_called()
+        d.cameras.get_latest.assert_not_called()
+
+        def detected(**cfg):
+            return _unexpected_contact_detected(d, "left", cfg)
+
+        d._cached_hand_state = dict(touch_unit="N", left_touch=[20]*5, left_touch_net=[0]*5)
+        self.assertFalse(detected())
+        d._cached_hand_state = hand([20]*5, "FORCE_HOLD")
+        self.assertFalse(detected())
+        d._cached_hand_state = hand([float("inf"), float("nan"), None, "8", 5.9], "IDLE")
+        self.assertFalse(detected())
+        self.assertTrue(detected(tactile_short_circuit_net=5.9))
+        d._cached_hand_state = hand([8]*5, "PRE_SHAPE")
+        for threshold in (0, -1, float("nan"), float("inf")):
+            self.assertFalse(detected(unexpected_contact_net=threshold, tactile_short_circuit_net=1))
+        with patch.object(d, "get_cached_hand_age_s", return_value=.4):
+            self.assertTrue(detected())
+            self.assertFalse(detected(max_contact_age_s=.39))
+        with patch.object(d, "get_cached_hand_age_s", return_value=.401):
+            self.assertFalse(detected())
+        for stale in (dict(age_s=.401), dict(received_monotonic=time.monotonic()-1),
+                      dict(timestamp=time.time()-1)):
+            d._cached_hand_state = dict(hand([8]*5, "IDLE"), **stale)
+            self.assertFalse(detected())
+
+    def test_hand_cache_age_tracks_write_without_changing_payload(self):
+        d = self.d
+        d._hand_lock = threading.Lock()
+        d._wait = Mock()
+        d._hand_call = Mock(side_effect=[dict(ok=True), hand([8]*5, "PRE_SHAPE")])
+        self.assertIsNone(d.get_cached_hand_age_s())
+        with patch("rua_test.rua_daemon.time.monotonic", return_value=100.) as clock:
+            self.assertTrue(d.hand_command("left", preset="open")["ok"])
+            self.assertEqual(d.get_cached_hand_state(), hand([8]*5, "PRE_SHAPE"))
+            self.assertTrue(_unexpected_contact_detected(d, "left", {}))
+            clock.return_value += .5
+            self.assertEqual(d.get_cached_hand_age_s(), .5)
+            self.assertFalse(_unexpected_contact_detected(d, "left", {}))
+
+    def test_wrist_floor_mesh_clearance_and_limits(self):
+        d = self.d
+        self.q[12:] = self.kin.solve_arm_ik("left", [.38, .18, .1], HOME,
+                                          allow_waist=True)["upper_body_mj17"]
+        palm, _, rotation, _ = self.kin.wrist_projection("left", self.q, QUAT)
+        image = np.zeros((480, 640, 3), np.uint8)
+        image[280:320, 300:340, 0] = 255
+        d.cameras.get_latest.return_value = dict(left_wrist_bgr=image)
+        d.nudge_hand = Mock(return_value=dict(ok=True))
+        table = palm[2] - .04
+        floor = table + .03
+        self.assertFalse(d.wrist_align("left", "blue", table_z=table)["ok"])
+        cfg = d.cfg["wrist_servo"]
+        for configured, requested, expected in ((.1, .1, .005), (.003, .1, .003), (.005, .002, .002)):
+            cfg["max_step_m"] = configured
+            report = d.wrist_align("left", "blue", table_z=table, min_z_pelvis=floor,
+                                   max_steps=1, max_step_m=requested)
+            delta, = report["applied_nudges_m"]
+            self.assertAlmostEqual(np.linalg.norm(delta), expected)
+            self.assertEqual(d.nudge_hand.call_args.kwargs["min_z_pelvis"], floor)
+
+        d.nudge_hand.reset_mock()
+        # Put the mask in the image direction that commands downward motion.
+        u = 150 if rotation[2, 0] > 0 else 530
+        image.fill(0)
+        image[110:136, u-10:u+10, 0] = 255
+        hand_q = [0]*6
+        clearance = self.kin.hand_geom_clearance("left", self.q, QUAT, hand_q, table)
+        lowest = table + clearance["min_table_clearance_m"]
+        for z, message in ((lowest + .001, "Hand below table clearance"),
+                           (lowest - .001, "Wrist correction blocked by workspace or table")):
+            report = d.wrist_align("left", "blue", table_z=z, min_z_pelvis=floor, hand_q6_1000=hand_q)
+            self.assertEqual(report["error"], message, report)
+            self.assertFalse(report["ok"])
+        d.nudge_hand.assert_not_called()
+        # Direct servo calls also guard every IK waypoint, including the endpoint.
+        del d.nudge_hand
+        with patch.object(self.kin, "sweep_hand_clearance", wraps=self.kin.sweep_hand_clearance) as sweep:
+            rep = d.wrist_align("left", "blue", max_steps=1, hand_q6_1000=hand_q, table_z=lowest-.02)
+            self.assertEqual(rep["steps_taken"], 1, rep)
+            self.assertGreaterEqual(sweep.call_count, 2)
+        cfg["anchor_px"]["left"] = [u, 123]
+        report = d.wrist_align("left", "blue", desired_obj_in_palm_m=[.01, .02, .03])
+        self.assertTrue(report["aligned"], report)
+        for offset in ([1, 2], [[1, 2, 3]], [1, 2, np.nan]):
+            with self.assertRaises(ValueError):
+                d.wrist_align("left", "blue", desired_obj_in_palm_m=offset)
 
     def test_walk_to_reach_reserves_forward_margin(self):
         d = self.d

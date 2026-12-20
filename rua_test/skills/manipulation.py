@@ -194,7 +194,7 @@ class ManipulationSkills(VisualServo, TactileVerify):
         goal = clamp_palm(side, start + delta, self.safety, min_z_pelvis)
         if np.max(np.abs(goal - start)) > .0800001:
             raise ValueError("Palm too far outside workspace for one nudge")
-        if relative_to_command and np.any(abs(goal - start) > abs(delta) + 1e-7):
+        if relative_to_command and np.any(abs(goal - start) > abs(delta) + 1e-10):
             raise ValueError("Command outside correction bounds")
         result = self.move_arm(side, xyz=goal, palm_mode="custom_rot", target_rot=rot,
                                duration_s=duration_s, linear=True, allow_waist=True,
@@ -379,39 +379,26 @@ class ManipulationSkills(VisualServo, TactileVerify):
                 self._set_arm_state(side, grasp_phase="CLOSED_ON_SUPPORT", support_confirmed=True)
             return result
 
-        def guarded(action):
-            def run():
-                guard = nullcontext()
-                if tabletop and (table_z is not None or plan["obj_geom"] is not None):
-                    guard = self.kin.guard_hand_approach(side, plan["preshape_pos_1000"], table_z,
-                                                         plan["obj_geom"])
-                with guard:
-                    return action()
-            return run
-
-        @guarded
         def approach():
-            result = self.move_arm(side, xyz=grasp, linear=plan["obj_geom"] is None,
-                                   min_z_pelvis=floor, **opts)
-            if result["ok"] and enable_fk_trim:
-                trim = self._fk_trim(side, grasp, floor)
-                result["fk_trim"] = trim
-                if not trim["ok"]:
-                    return dict(result, ok=False, error=trim.get("error", "FK trim failed"))
-            return result
+            guard = nullcontext()
+            if tabletop and (table_z is not None or plan["obj_geom"] is not None):
+                guard = self.kin.guard_hand_approach(side, plan["preshape_pos_1000"], table_z,
+                                                     plan["obj_geom"])
+            with guard:
+                result = self.move_arm(side, xyz=grasp, linear=plan["obj_geom"] is None,
+                                       min_z_pelvis=floor, **opts)
+                if result["ok"] and enable_fk_trim:
+                    trim = self._fk_trim(side, grasp, floor)
+                    result["fk_trim"] = trim
+                    if not trim["ok"]:
+                        return dict(result, ok=False, error=trim.get("error", "FK trim failed"))
+                return result
 
-        @guarded
         def align():
-            result = self.wrist_align(side, target_color, target_prompt, center, backend=backend,
-                                      table_z=table_z, min_z_pelvis=floor)
-            # A later frame or safety failure can retain a previous small residual.
-            # Only exhaustion of the servo budget may defer to tactile verification.
-            residual = result.get("final_err_px")
-            max_best_effort = float(cfg.get("best_effort_max_err_px", 120.0))
-            if (result.get("error") == "Wrist alignment did not converge"
-                    and residual is not None and 0 <= residual <= max_best_effort):
-                return dict(result, ok=True, best_effort=True, error=None, warning=result["error"])
-            return result
+            return self.wrist_align(side, target_color, target_prompt, center, backend=backend,
+                                    table_z=table_z, min_z_pelvis=floor,
+                                    desired_obj_in_palm_m=plan["desired_obj_in_palm_m"],
+                                    obj_geom=plan["obj_geom"], hand_q6_1000=plan["preshape_pos_1000"])
 
         def hold():
             baseline.update(self._tactile(side, name, 3.))

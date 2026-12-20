@@ -1,5 +1,9 @@
 """Wrist RGB visual feedback in the gravity-leveled pelvis frame."""
 import math
+import time
+from contextlib import nullcontext
+from itertools import product
+from numbers import Real
 
 import cv2
 import numpy as np
@@ -16,6 +20,45 @@ def _project(point, origin, rotation, focal):
     if optical[2] <= 0:
         raise ValueError("Target behind wrist camera")
     return _CENTER + focal * optical[:2] / optical[2], float(optical[2])
+
+
+def _visible_edge_center(geom, target, origin, rotation, focal, projected, bounds):
+    """Estimate the center when the hand hides one side of a known solid.
+
+    Require three measured silhouette edges within two pixels of the model
+    and the fourth inside it. Otherwise keep the ordinary mask centroid.
+    """
+    shape, size = geom["type"], geom["size"]
+    if shape == "sphere":
+        radius, = size
+        x, y, z = rotation.T @ (target - origin)
+        if z <= radius:
+            return None
+        # Tangent rays to the sphere in each optical coordinate plane.
+        xy = np.array([x, y])
+        tangent = radius * np.sqrt(xy**2 + z**2 - radius**2)
+        edges = np.array([xy*z - tangent, xy*z + tangent]) / (z**2 - radius**2)
+    else:
+        if shape == "box":
+            vertices = np.array(list(product((-1, 1), repeat=3))) * size
+        elif shape == "cylinder":
+            radius, half_height = size
+            theta = np.linspace(0, 2*np.pi, 128, endpoint=False)
+            rim = radius * np.column_stack((np.cos(theta), np.sin(theta)))
+            vertices = np.vstack([np.column_stack((rim, np.full(len(rim), h)))
+                                  for h in (-half_height, half_height)])
+        else:
+            return None
+        optical = (target + vertices - origin) @ rotation
+        if np.any(optical[:, 2] <= 0):
+            return None
+        rays = optical[:, :2] / optical[:, 2:]
+        edges = np.array([rays.min(axis=0), rays.max(axis=0)])
+    residual = bounds - (_CENTER + focal * edges)
+    visible = np.abs(residual) <= 2.
+    if visible.sum() < 3 or np.any(residual[0] < -2.) or np.any(residual[1] > 2.):
+        return None
+    return projected + np.sum(residual * visible, axis=0) / visible.sum(axis=0)
 
 
 def _color_mask(image, color, seed):
@@ -70,59 +113,78 @@ def _pixel(uv):
     return u, v
 
 
-def _tactile_contact_detected(daemon, side, cfg):
-    """Return True if the open hand already feels external contact against the target."""
-    getter = getattr(daemon, "get_cached_hand_state", None)
-    if getter is None:
-        return False
+def _unexpected_contact_detected(daemon, side, cfg):
+    """Only fresh external contact before closure can stop visual alignment."""
     try:
-        hstate = getter()
+        hstate = daemon.get_cached_hand_state()
     except Exception:
         return False
     if not isinstance(hstate, dict) or not hstate:
         return False
-    pstatus = (hstate.get("primitive_status") or {}).get(side)
-    if isinstance(pstatus, dict) and pstatus.get("stage") not in (None, "IDLE", "DISARMED"):
+    get_age = getattr(daemon, "get_cached_hand_age_s", None)
+    try:
+        age = get_age() if callable(get_age) else None
+    except (AttributeError, TypeError, ValueError):
+        age = None
+    if not isinstance(age, Real) or not math.isfinite(age):
+        age = hstate.get("age_s")
+        if age is None and isinstance(hstate.get("received_monotonic"), Real):
+            age = time.monotonic() - hstate["received_monotonic"]
+        if age is None and isinstance(hstate.get("timestamp"), Real):
+            stamp = hstate["timestamp"]
+            age = (time.time() if stamp >= 1e9 else time.monotonic()) - stamp
+    max_age = float(cfg.get("max_contact_age_s", .4))
+    if age is not None and (not isinstance(age, Real) or not 0 <= age <= max_age):
         return False
-    thresh_n = float(cfg.get("tactile_short_circuit_N", 0.12))
-    thresh_net = float(cfg.get("tactile_short_circuit_net", 6.0))
-    if thresh_n <= 0 and thresh_net <= 0:
+    status = (hstate.get("primitive_status") or {}).get(side)
+    stage = status.get("stage") if isinstance(status, dict) else status
+    if stage not in (None, "IDLE", "DISARMED", "PRE_SHAPE"):
         return False
-    touch_unit = hstate.get("touch_unit")
-    if touch_unit == "N":
-        vals = hstate.get(side + "_touch")
-        if isinstance(vals, (list, tuple)) and any(isinstance(v, (int, float)) and v >= thresh_n for v in vals):
-            return True
-    vals_net = hstate.get(side + "_touch_net")
-    if isinstance(vals_net, (list, tuple)) and any(isinstance(v, (int, float)) and v >= thresh_net for v in vals_net):
-        return True
-    return False
+    threshold = float(cfg.get("unexpected_contact_net", cfg.get("tactile_short_circuit_net", 6.0)))
+    if not math.isfinite(threshold) or threshold <= 0:
+        return False
+    values = hstate.get(side + "_touch_net")
+    return isinstance(values, (list, tuple, np.ndarray)) and any(
+        isinstance(v, Real) and math.isfinite(v) and v >= threshold for v in values)
 
 
 class VisualServo:
     def wrist_align(self, side, target_color=None, target_prompt=None, target_xyz_pelvis=None,
-                    max_steps=3, max_step_m=.03, tol_px=28., backend="auto", *,
-                    table_z=None, min_z_pelvis=None):
+                    max_steps=3, max_step_m=.005, tol_px=28., backend="auto", *,
+                    table_z=None, min_z_pelvis=None, desired_obj_in_palm_m=None,
+                    obj_geom=None, hand_q6_1000=None):
         if (type(max_steps) is not int or max_steps < 0 or not math.isfinite(max_step_m)
                 or max_step_m <= 0 or not math.isfinite(tol_px) or tol_px < 0):
             raise ValueError("Invalid wrist servo limits")
         if backend not in ("auto", "fallback", "color", "sam2_tiny"):
             raise ValueError("Unknown wrist backend")
         cfg = self.cfg["wrist_servo"]
-        floor = (cfg["table_z"] if table_z is None else table_z) + cfg["clearance_m"]
-        if min_z_pelvis is not None:
-            floor = max(floor, min_z_pelvis)
+        floor = (float(min_z_pelvis) if min_z_pelvis is not None else
+                 (cfg["table_z"] if table_z is None else table_z) + cfg["clearance_m"])
+        check_hand = hand_q6_1000 is not None and (table_z is not None or obj_geom is not None)
+        offset = None
+        if desired_obj_in_palm_m is not None:
+            offset = np.asarray(desired_obj_in_palm_m, float)
+            if offset.shape != (3,) or not np.isfinite(offset).all():
+                raise ValueError("Expected three finite object coordinates in the palm frame")
+            sign = 1 if side == "left" else -1
+            mount = np.array([[0, 0, 1], [-sign, 0, 0], [0, -sign, 0]])
         palm_bounds(side, self.safety, floor)
         color, point = _prompt(target_color, target_prompt)
         target = None if target_xyz_pelvis is None else np.asarray(target_xyz_pelvis, float).reshape(3)
         if target is not None and not np.isfinite(target).all():
             raise ValueError("Non-finite wrist target")
-        limit, steps = min(.03, max_step_m), min(3, max_steps)
+        limit = float(cfg.get("max_step_m", .005))
+        if not math.isfinite(limit) or limit <= 0:
+            raise ValueError("Invalid configured wrist step limit")
+        limit, steps = min(.005, limit, max_step_m), min(3, max_steps)
         report = dict(ok=False, aligned=False, steps_taken=0, initial_err_px=None,
                       final_err_px=None, applied_nudges_m=[], used_fallback=False, observations=[])
         last_stamp = None
         for i in range(steps + 1):
             state = self._state()
+            if _unexpected_contact_detected(self, side, cfg):
+                return dict(report, error="CONTACT_UNVERIFIED", contact_stop=True)
             frames = self.cameras.get_latest()
             image = frames.get(side + "_wrist_bgr")
             stamp = frames.get("timestamp")
@@ -135,10 +197,23 @@ class VisualServo:
                 side, state["body_q"], state["base_quat"])
             if not np.array_equal(palm, clamp_palm(side, palm, self.safety, floor)):
                 return dict(report, error="Palm outside workspace or below table clearance")
-            if _tactile_contact_detected(self, side, cfg):
-                return dict(report, ok=True, aligned=True, tactile_contact_short_circuit=True)
-            anchor, depth = _project(palm, origin, rotation, focal)
+            table_gap = None
+            if check_hand:
+                clearance = self.kin.hand_geom_clearance(side, state["body_q"], state["base_quat"],
+                                                         hand_q6_1000, table_z, obj_geom)
+                table_gap = clearance["min_table_clearance_m"]
+                if table_gap is not None and table_gap < 0:
+                    return dict(report, error="Hand below table clearance")
             override = cfg["anchor_px"].get(side)
+            expected = palm
+            if offset is not None and override is None:
+                fk = self.kin.get_fk_summary(state["body_q"], state["base_quat"])
+                base_rot = np.asarray(fk[side + "_wrist_rot"], float) @ mount
+                expected = palm + base_rot @ offset
+            try:
+                anchor, depth = _project(expected, origin, rotation, focal)
+            except ValueError as exc:
+                return dict(report, error=str(exc))
             if override is not None:
                 _pixel(override)
                 anchor = np.array(override, float)
@@ -180,37 +255,39 @@ class VisualServo:
                     raise ValueError("Insufficient wrist segmentation")
             except ValueError as exc:
                 return dict(report, error=str(exc))
-            uv = np.array([xs.mean(), ys.mean()])
+            centroid = np.array([xs.mean(), ys.mean()])
+            uv = centroid.copy()
+            if obj_geom is not None and offset is not None and projected is not None and seed is not None:
+                bounds = np.array([[xs.min() - .5, ys.min() - .5], [xs.max() + .5, ys.max() + .5]])
+                center = _visible_edge_center(obj_geom, target, origin, rotation, focal, projected, bounds)
+                if center is not None:
+                    uv = center
             # If the object extends past either image border along an axis
             # (e.g., a tall bottle close to the wide-angle wrist camera), its
             # 2D mask centroid is truncated on that axis. Preserve the 3D prior.
-            unobservable, full_span = [], 0
+            clipped_axes, full_span = [], 0
             for axis, pixels in enumerate((xs, ys)):
                 span_max = image.shape[1-axis] - 1
-                touches_lo, touches_hi = (pixels.min() == 0), (pixels.max() == span_max)
-                if touches_lo and touches_hi:
-                    full_span += 1
-                    unobservable.append(axis)
-                    uv[axis] = projected[axis] if projected is not None else anchor[axis]
-                elif touches_lo or touches_hi:
-                    # Single-border clipping (e.g., tall bottle extending past one edge):
-                    # if the 3D prior lies inside the frame, trust it; if no prior exists,
-                    # hold the anchor on that axis; if the 3D prior is itself past the
-                    # border, keep the mask centroid so the hand still moves toward it.
-                    if projected is None:
-                        unobservable.append(axis)
-                        uv[axis] = anchor[axis]
-                    elif 0 <= projected[axis] <= span_max:
-                        unobservable.append(axis)
+                touches_lo, touches_hi = pixels.min() == 0, pixels.max() == span_max
+                if touches_lo or touches_hi:
+                    clipped_axes.append(axis)
+                    spans_axis = touches_lo and touches_hi
+                    if spans_axis:
+                        full_span += 1
+                    if projected is not None and (spans_axis or 0 <= projected[axis] <= span_max):
                         uv[axis] = projected[axis]
-            if full_span == 2 or (len(unobservable) == 2 and projected is None):
-                return dict(report, error="Wrist target spans both image axes")
             err = uv - anchor
             norm = float(np.linalg.norm(err))
             depth = float(np.clip(depth, .06, .25))
             report["observations"].append(dict(uv=uv.tolist(), reference_px=anchor.tolist(),
-                                                clipped_axes=unobservable,
+                                                clipped_axes=clipped_axes, centroid_px=centroid.tolist(),
                                                 error_px=err.tolist(), depth_m=depth, backend=used))
+            if clipped_axes and projected is None:
+                return dict(report, error="Wrist target border-clipped without 3D prior")
+            if full_span == 2:
+                return dict(report, error="Wrist target spans both image axes")
+            if _unexpected_contact_detected(self, side, cfg):
+                return dict(report, error="CONTACT_UNVERIFIED", contact_stop=True)
             if not i:
                 report["initial_err_px"] = norm
             report["final_err_px"] = norm
@@ -221,11 +298,20 @@ class VisualServo:
             # For fixed orientation and optical depth Z, translating the
             # camera by t changes uv by -(f/Z) R[:, :2]^T t.
             delta = rotation[:, :2] @ err * (depth / focal)
-            delta = clamp_palm(side, palm + np.clip(delta, -limit, limit), self.safety, floor) - palm
-            if np.max(np.abs(delta)) > limit + 1e-9 or np.linalg.norm(delta) < 1e-6:
+            dnorm = float(np.linalg.norm(delta))
+            if dnorm > limit:
+                delta *= limit / dnorm
+            delta = clamp_palm(side, palm + delta, self.safety, floor) - palm
+            # A fixed-orientation translation shifts every hand vertex by dz.
+            # The approach guard additionally checks the actual swept IK path.
+            if (not 1e-6 <= np.linalg.norm(delta) <= limit + 1e-9
+                    or (table_gap is not None and table_gap + delta[2] < 0)):
                 return dict(report, error="Wrist correction blocked by workspace or table")
             self._state()
-            move = self.nudge_hand(side, *delta, min_z_pelvis=floor, relative_to_command=True)
+            guard = (self.kin.guard_hand_approach(side, hand_q6_1000, table_z, obj_geom)
+                     if check_hand else nullcontext())
+            with guard:
+                move = self.nudge_hand(side, *delta, min_z_pelvis=floor, relative_to_command=True)
             if not move.get("ok"):
                 return dict(report, error=move.get("error", "Wrist nudge failed"))
             report["applied_nudges_m"].append(move.get("command_delta_m", delta.tolist()))

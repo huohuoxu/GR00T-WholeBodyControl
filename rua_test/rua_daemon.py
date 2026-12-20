@@ -137,6 +137,7 @@ class RuaControllerDaemon(ManipulationSkills):
         }
         self._hand_lock = threading.Lock()
         self._hand_cache_epoch = 0
+        self._hand_cache_ts = 0.0
 
         self._running = True
         self._ctrl_thread = threading.Thread(target=self._control_loop_50hz, daemon=True)
@@ -169,6 +170,7 @@ class RuaControllerDaemon(ManipulationSkills):
                     # Discard a poll that was in flight when the cache was cleared.
                     if epoch == self._hand_cache_epoch:
                         self._cached_hand_state = st
+                        self._hand_cache_ts = time.monotonic()
             except Exception:
                 pass
             time.sleep(0.15)
@@ -176,6 +178,11 @@ class RuaControllerDaemon(ManipulationSkills):
     def get_cached_hand_state(self) -> Dict[str, Any]:
         with self._hand_lock:
             return dict(self._cached_hand_state)
+
+    def get_cached_hand_age_s(self) -> float | None:
+        with self._hand_lock:
+            stamp = getattr(self, "_hand_cache_ts", 0.0)
+            return time.monotonic() - stamp if stamp > 0 else None
 
     def _control_loop_50hz(self) -> None:
         dt = 0.02
@@ -481,6 +488,7 @@ class RuaControllerDaemon(ManipulationSkills):
             hstate = self.hands.get_state()
             with self._hand_lock:
                 self._cached_hand_state = hstate
+                self._hand_cache_ts = time.monotonic()
         except Exception:
             hstate = self.get_cached_hand_state()
 
@@ -750,6 +758,7 @@ class RuaControllerDaemon(ManipulationSkills):
             with self._hand_lock:
                 self._hand_cache_epoch = getattr(self, "_hand_cache_epoch", 0) + 1
                 self._cached_hand_state = {}
+                self._hand_cache_ts = time.monotonic()
         self._record_hand_change("both", released=True)
         with self._observe_lock:
             self._last_observe = None
@@ -790,6 +799,7 @@ class RuaControllerDaemon(ManipulationSkills):
         st = self._hand_call(self.hands.get_state)
         with self._hand_lock:
             self._cached_hand_state = st
+            self._hand_cache_ts = time.monotonic()
         return {"ok": True, "hands": st}
 
     def hand_primitive(self, body: dict) -> dict:
@@ -835,6 +845,7 @@ class RuaControllerDaemon(ManipulationSkills):
             state = self._hand_call(self.hands.get_state)
             with self._hand_lock:
                 self._cached_hand_state = state
+                self._hand_cache_ts = time.monotonic()
             result.update(primitive_snapshot(state))
         return result
 

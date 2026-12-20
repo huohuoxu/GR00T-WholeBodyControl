@@ -1,6 +1,7 @@
 """Phase 6 loopback tests with a simulated daemon and rendered RGB-D."""
 import base64
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from http.server import ThreadingHTTPServer
 import json
 from pathlib import Path
@@ -21,6 +22,7 @@ from rua_test.agent_api import (G1RuaRobot, TOOL_SCHEMAS, dispatch_tool_call,
 from rua_test.agent_api.demo_rua_episode import run
 from rua_test.core.camera_client import UnifiedCameraClient
 from rua_test.rua_daemon import RuaControllerDaemon, make_http_handler
+from rua_test.skills.manipulation import compute_pregrasp_pose
 from rua_test.skills.perception_3d import TabletopPerception
 from rua_test.tests.perception_scene import config, render_scene
 from rua_test.web_console.server import make_server
@@ -424,8 +426,8 @@ class TestActionOwnership(unittest.TestCase):
         self.assertEqual(d._get_arm_state("left")["grasp_phase"], "IDLE")
 
 
-class TestBestEffort(unittest.TestCase):
-    def test_pick_defers_only_small_nonconvergence_to_touch(self):
+class TestStrictWristAlign(unittest.TestCase):
+    def test_pick_stops_before_close_on_any_alignment_failure(self):
         d = RuaControllerDaemon.__new__(RuaControllerDaemon)
         d.cfg = config()
         d.safety = d.cfg["safety"]
@@ -434,29 +436,36 @@ class TestBestEffort(unittest.TestCase):
         d._palm = d._commanded_palm = Mock(return_value=(np.array(XYZ), None))
         d.move_arm = d._open_hand = d._tactile = Mock(return_value=dict(ok=True))
         d.hands, d._hand_call = Mock(), Mock(return_value=dict(ok=True))
-        d.verify_grasp = Mock(return_value=dict(ok=False, error="SLIPPED"))
+        d._wait = Mock()
+        target = dict(center_xyz_m=XYZ, extent_xyz_m=[.056, .056, .190], table_z_m=-.065)
+        plan = compute_pregrasp_pose("left", target, "p1", d.cfg)
+        d.kin = Mock()
+        d.kin.guard_hand_approach.return_value = nullcontext()
         exhausted = "Wrist alignment did not converge"
-        for residual, error, close in ((42., exhausted, True), (120., exhausted, True),
-                (120.01, exhausted, False), (None, exhausted, False),
-                (38., "Missing, stale or invalid wrist frame", False),
-                (32., "Wrist correction blocked by workspace or table", False)):
+        for residual, error in ((42., exhausted), (120., exhausted), (120.01, exhausted),
+                                (None, exhausted), (0., "CONTACT_UNVERIFIED"),
+                                (38., "Missing, stale or invalid wrist frame"),
+                                (32., "Wrist correction blocked by workspace or table"),
+                                (None, "Wrist target border-clipped without 3D prior")):
             with self.subTest(residual=residual, error=error):
-                # Each alignment case starts independently of the previous simulated slip.
-                d._record_hand_change("left", released=True)
                 d._hand_call.reset_mock()
                 strict = dict(ok=False, aligned=False, final_err_px=residual, error=error)
                 d.wrist_align = Mock(return_value=strict)
-                result = d.pick_object("left", XYZ, "p1", enable_wrist_align=True, enable_fk_trim=False)
-                self.assertFalse(strict["ok"])
+                result = d.pick_object("left", target, "p1", enable_wrist_align=True, enable_fk_trim=False)
+                options = d.wrist_align.call_args.kwargs
+                for key in ("min_z_pelvis", "desired_obj_in_palm_m", "obj_geom"):
+                    self.assertEqual(options[key], plan[key])
+                self.assertEqual(options["hand_q6_1000"], plan["preshape_pos_1000"])
+                self.assertFalse(result["ok"])
+                self.assertEqual(result["failed_stage"], "wrist_align")
+                self.assertEqual(result["error"], error)
                 stages = {s["stage"]: s["result"] for s in result["stages"]}
                 self.assertIn("pre_shape", stages)
-                self.assertEqual("close" in stages, close)
-                self.assertEqual(result["failed_stage"], "verify_trial" if close else "wrist_align")
-                stage = stages["wrist_align"]
-                self.assertFalse(stage["aligned"])
-                self.assertEqual(stage.get("best_effort", False), close)
-                if close:
-                    self.assertEqual(result["error"], "SLIPPED")
+                self.assertNotIn("close", stages)
+                self.assertEqual(stages["wrist_align"], strict)
+                self.assertNotIn("best_effort", stages["wrist_align"])
+                d._hand_call.assert_called_once()
+                self.assertEqual(d._hand_call.call_args.kwargs["progress"], .22)
 
 
 class TestSimResetAndRecovery(unittest.TestCase):

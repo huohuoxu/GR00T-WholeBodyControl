@@ -92,14 +92,14 @@ perception:
   mask_erode_px: 2
 
 wrist_servo:
-  # Null projects the Revo2 FK pocket at runtime. Optional [u,v] overrides at 640x480.
+  # Null projects the planned object center, or the palm for standalone use. Optional [u,v] overrides at 640x480.
   anchor_px: {left: null, right: null}  # MJCF left [340.31,122.85], right [298.69,122.85]
   table_z: -0.073  # bench in pelvis_level, override after a new head observation
   clearance_m: 0.05
   max_frame_age_s: 0.5
-  best_effort_max_err_px: 120.0
-  tactile_short_circuit_N: 0.12
-  tactile_short_circuit_net: 6.0
+  max_step_m: 0.005  # 3D displacement per correction
+  max_contact_age_s: 0.4
+  unexpected_contact_net: 6.0
   enable_fk_trim: true
   enable_wrist_align: false
 
