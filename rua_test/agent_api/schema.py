@@ -18,16 +18,18 @@ def _vector(size):
 _XYZ = _vector(3)
 _POINT = _vector(2)
 _PRIMITIVES = [f"p{i}" for i in range(1, 7)]
+_OBJ3D = dict(type="object", required=["center_xyz_m"],
+               properties=dict(center_xyz_m=_XYZ, extent_xyz_m=_XYZ, frame=_choice("pelvis_level"),
+                               table_z_m=dict(anyOf=[dict(type="number"), dict(type="null")]),
+                               recommended_primitive=dict(type="string")))
 _FIELDS = {
     "side": _choice("left", "right"),
     "preferred_arm": _choice("auto", "left", "right"),
     "palm_mode": _choice("side_envelope", "front_hook", "top_angled"),
     "target_color": _choice("blue", "red", "yellow", "orange", "green", "purple"),
     "target_prompt": dict(anyOf=[dict(type="string"), _POINT]),
-    "target_xyz_or_obj3d": dict(anyOf=[_XYZ, dict(type="object", required=["center_xyz_m"],
-        properties=dict(center_xyz_m=_XYZ, frame=_choice("pelvis_level"),
-                        table_z_m=dict(anyOf=[dict(type="number"), dict(type="null")]),
-                        recommended_primitive=dict(type="string")))]),
+    "target_xyz_or_obj3d": dict(anyOf=[_XYZ, _OBJ3D]),
+    "obj_3d": _OBJ3D,
     "point_uv": _POINT, "bbox_xyxy": _vector(4),
     "negative_points": dict(type="array", items=_POINT),
     "xyz": _XYZ, "target_xyz_pelvis": _XYZ, "target_xyz": _XYZ, "axis_xyz": _XYZ,
@@ -58,7 +60,7 @@ def _schema(name):
             continue
         default = arg.default
         if key == "primitive":
-            spec = _choice(*(["auto"] if name == "pick_object" else []), *_PRIMITIVES)
+            spec = _choice(*(["auto"] if name in ("pick_object", "walk_to_reach") else []), *_PRIMITIVES)
             spec["description"] = "P1 bottle, P2 apple, P3 block, P4 card, P5 hook, P6 cup."
         elif key == "backend":
             spec = _choice("auto", "fallback", "sam2_tiny", "depth_flood" if name == "locate_3d" else "color")

@@ -277,3 +277,21 @@ class Stage3Gates(unittest.TestCase):
                 self.assertFalse(skill._check_release_allowed("left")[0])
                 np.testing.assert_allclose(motions, [.03] if failure else
                                            ([.03, .11] if height > .045 else [.045]))
+
+    def test_thumb_proximal_reenters_after_distal_zero_gap(self):
+        from g1_edu_u8.revo2_hand.constants import stark1000_to_rad
+        ctrl = SimHandPrimitiveController("left", **CONFIG["sim_tactile_primitives"])
+        ctrl.sm.set_command("p1", progress=1., idle_pose="pregrasp")
+        q_hold = stark1000_to_rad([240, 860, 260, 260, 260, 260])
+        ctrl.sm.stage = "FORCE_HOLD"
+        ctrl.sm.use_force_hold = True
+        ctrl.sm.last_cmd_currents = [340, 0, 340, 340, 340, 340]
+        ctrl._last_pos = [240, 860, 260, 260, 260, 260]
+        ctrl._lost_since[0] = 0.0
+        # After a >= 0.12 s distal-zero non-stall gap, _hold_target must still keep
+        # search preload strictly above the 25-unit proximal blockage threshold.
+        search_target = ctrl._hold_target(0, 240, 110, False, 0.20)
+        self.assertGreater(search_target - 240, 25)
+        ctrl.step(0.22, q_hold, [0.0, 1.0, 1.0, 1.0, 0.0], dq_active=[0.0] * 6,
+                  applied_target_1000=[search_target, 860, 325, 325, 325, 325])
+        self.assertEqual(ctrl.states[0], "Stall")

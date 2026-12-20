@@ -40,6 +40,10 @@ from rua_test.skills import COMMANDS, ManipulationSkills
 from rua_test.core.sonic_zmq_bridge import DEFAULT_UPPER17_MUJOCO, SonicZmqBridge, wrap_angle
 
 
+def _sync_info(state):
+    return {key: state[key] for key in ("sync_ok", "pose_image_skew_ms") if key in state}
+
+
 def _observe_snapshot(frames, rstate):
     """Keep only the head RGB-D, calibration and pose used for localization."""
     def readonly(value):
@@ -51,11 +55,13 @@ def _observe_snapshot(frames, rstate):
 
     intrinsics = frames.get("head_intrinsics")
     head = MappingProxyType({
+        "timestamp": frames.get("timestamp"),
         "ego_view_bgr": readonly(frames["ego_view_bgr"]),
         "ego_depth_mm": readonly(frames["ego_depth_mm"]),
         "head_intrinsics": MappingProxyType(dict(intrinsics)) if intrinsics is not None else None,
     })
-    pose = MappingProxyType({key: readonly(rstate[key]) for key in ("body_q", "base_quat")})
+    pose = MappingProxyType(dict(_sync_info(rstate), body_q=readonly(rstate["body_q"]),
+                                 base_quat=readonly(rstate["base_quat"])))
     return head, pose
 
 
@@ -476,10 +482,25 @@ class RuaControllerDaemon(ManipulationSkills):
                 detections.append(item)
         return detections
 
+    def _pose_for_frame(self, frames):
+        try:
+            ts = float(frames.get("timestamp"))
+        except (TypeError, ValueError, OverflowError):
+            ts = 0.
+        match = getattr(self.sonic, "get_state_at", None)
+        if math.isfinite(ts) and ts > 0 and callable(match):
+            state = match(ts)
+            if isinstance(state, dict) and "sync_ok" in state:
+                return state
+        return self.sonic.get_robot_state()
+
     def observe(self, save_path: Optional[str] = None) -> Dict[str, Any]:
         with self._observe_lock:
             frames = self.cameras.get_latest()
-            rstate = self.sonic.get_robot_state()
+            rstate = RuaControllerDaemon._pose_for_frame(self, frames)
+            if rstate.get("sync_ok") is False:
+                self._last_observe = None
+                return dict(ok=False, error="Head frame and SONIC pose out of sync", **_sync_info(rstate))
             self._last_observe = _observe_snapshot(frames, rstate)
             self._observe_id += 1
             observe_id = self._observe_id
@@ -514,6 +535,7 @@ class RuaControllerDaemon(ManipulationSkills):
 
         return {
             "ok": True,
+            **_sync_info(rstate),
             "observe_id": observe_id,
             "composite_image_path": str(out_file),
             "mode": self.mode,
@@ -535,8 +557,10 @@ class RuaControllerDaemon(ManipulationSkills):
                 frames, rstate = self._last_observe
         else:
             frames = self.cameras.get_latest()
-            rstate = self.sonic.get_robot_state()
-        return self.perception.locate(frames, rstate, request)
+            rstate = RuaControllerDaemon._pose_for_frame(self, frames)
+        if rstate.get("sync_ok") is False:
+            return dict(ok=False, error="Head frame and SONIC pose out of sync", **_sync_info(rstate))
+        return dict(self.perception.locate(frames, rstate, request), **_sync_info(rstate))
 
     def pixel_to_3d(self, u: float, v: float) -> Dict[str, Any]:
         frames = self.cameras.get_latest()

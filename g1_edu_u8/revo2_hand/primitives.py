@@ -945,8 +945,9 @@ class SimHandPrimitiveController:
             self._lost_since.pop(ch, None)
         elif now_s - self._lost_since.setdefault(ch, now_s) >= 0.12:
             self._contact.pop(ch, None)
-            # Reduce preload during contact search, even before the drop timeout.
-            return position + (min(20, drive) if tracking else drive)
+            # Keep search preload above the 25-unit proximal blockage threshold
+            # so thumb stall can re-enter after a transient distal-zero gap.
+            return position + (min(35, drive) if tracking else drive)
 
         if not tracking:
             if touched:

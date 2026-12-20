@@ -56,7 +56,7 @@ sim_tactile_primitives:
   loop_hz: 50
   sim_force_to_norm: 20.0       # 0.6 N -> 12 onboard normal units
   overdrive_per_100mA: 65.0     # Current-to-offset gain before the tracking cap
-  tracking_caps_1000: [60, 35]  # Thumb and opposing finger offsets, 5 ms / 1g ablation
+  tracking_caps_1000: [110, 65] # Thumb and opposing finger offsets (5 ms / 1g + live SONIC margin)
   max_close_1000: 960           # Allows unloaded fingers to reach the 930 watchdog threshold
   close_rate_1000_s: 850        # Four-finger slew at enclose_speed 420
   hold_rate_1000_s: 500         # Force-channel slew while holding

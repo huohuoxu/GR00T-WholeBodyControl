@@ -10,6 +10,7 @@ Handles:
 
 from __future__ import annotations
 
+from collections import deque
 import json
 import math
 import struct
@@ -100,6 +101,7 @@ class SonicZmqBridge:
         self.sub.connect(self.debug_endpoint)
 
         self._lock = threading.Lock()
+        self._debug_history = deque(maxlen=256)
         self._latest_debug: Dict[str, Any] = {}
         self._last_debug_ts: float = 0.0
         self._running = True
@@ -181,32 +183,51 @@ class SonicZmqBridge:
                 socks = dict(poller.poll(100))
                 if self.sub not in socks:
                     continue
-                raw = None
-                while True:
-                    try:
-                        raw = self.sub.recv(flags=zmq.NOBLOCK)
-                    except zmq.Again:
-                        break
-                if raw is None or len(raw) <= prefix_len:
+                raw = self.sub.recv(flags=zmq.NOBLOCK)
+                ts = time.time()
+                if len(raw) <= prefix_len:
                     continue
                 payload = msgpack.unpackb(raw[prefix_len:], raw=False)
-                if isinstance(payload, dict):
+                if isinstance(payload, dict) and "body_q" in payload:
                     with self._lock:
                         self._latest_debug = payload
-                        self._last_debug_ts = time.time()
+                        self._last_debug_ts = ts
+                        self._debug_history.append((ts, payload.copy()))
             except Exception:
                 time.sleep(0.05)
 
     def get_robot_state(self) -> Dict[str, Any]:
         with self._lock:
-            dbg = dict(self._latest_debug)
+            dbg = self._latest_debug
             ts = self._last_debug_ts
+        age_s = time.time() - ts if ts > 0 else 999.0
+        return self._format_robot_state(dbg if age_s < 1.0 else {}, ts, age_s)
 
-        age_s = (time.time() - ts) if ts > 0 else 999.0
-        connected = age_s < 1.0 and "body_q" in dbg
-        if not connected:
+    def get_state_at(self, frame_ts: float, max_skew_s: float = 0.15) -> Dict[str, Any]:
+        """Match wall-clock receipt times. Historical matches may be older than live telemetry."""
+        try:
+            frame_ts = float(frame_ts)
+        except (TypeError, ValueError, OverflowError):
+            frame_ts = 0.
+        ts, dbg = 0., {}
+        if math.isfinite(frame_ts) and frame_ts > 0:
+            with self._lock:
+                ts, dbg = min(self._debug_history, key=lambda item: abs(item[0] - frame_ts),
+                              default=(0., {}))
+        skew = ts - frame_ts if dbg else None
+        # Account for rounding when adding a fractional second to a wall-clock timestamp.
+        synced = skew is not None and abs(skew) <= max_skew_s + math.ulp(ts)
+        state = self._format_robot_state(dbg if synced else {}, ts, time.time() - ts if ts else 999.)
+        return dict(state, sync_ok=synced, pose_image_skew_ms=round(skew * 1000., 2)
+                    if skew is not None else None)
+
+    @staticmethod
+    def _format_robot_state(dbg, ts, age_s):
+        if "body_q" not in dbg:
             return {
                 "connected": False,
+                "debug_ts": ts,
+                "index": 0,
                 "age_s": round(age_s, 3),
                 "body_q": np.zeros(29, dtype=np.float64),
                 "body_dq": np.zeros(29, dtype=np.float64),
@@ -226,6 +247,7 @@ class SonicZmqBridge:
         yaw_rel = wrap_angle(yaw_world - yaw_init)
         return {
             "connected": True,
+            "debug_ts": ts,
             "age_s": round(age_s, 3),
             "index": int(dbg.get("index", 0)),
             "body_q": body_q,

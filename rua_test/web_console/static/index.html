@@ -243,6 +243,9 @@ async function send(path,payload={},done,onFail){
     $('logStatus').className=reply.ok?'mono good':'mono warn';
     $('log').textContent=JSON.stringify(reply,(k,v)=>k==='jpeg_b64'?undefined:v,2);
     $('log').scrollTop=0;
+    if(payload.tool==='walk_to_reach' && reply.result?.needs_relocalize){
+      $('target').textContent='Observe again and click the target in the head image before picking.';
+    }
     if(reply.ok && done)done(reply.result);
     else if(!reply.ok && onFail)failedReply=reply;
   }catch(e){
@@ -269,7 +272,7 @@ function action(b){
   if(d.walk){tool='walk_to';const [dx_m,dy_m]=d.walk.split(',').map(Number);args={dx_m,dy_m}}
   if(d.height)args.height_m=+d.height;
   if(d.axis){tool='nudge_hand';args={side,['d'+d.axis]:+d.delta}}
-  if(tool==='walk_to_reach')args={target_xyz_pelvis:xyz,preferred_arm:$('arm').value};
+  if(tool==='walk_to_reach')args={target_xyz_pelvis:xyz,preferred_arm:$('arm').value,obj_3d:obj,primitive};
   if(tool==='pick_object'){
     args={side,target_xyz_or_obj3d:obj,primitive,enable_wrist_align:$('useWrist').checked};
   }
@@ -290,7 +293,9 @@ function action(b){
       if(args.target_xyz_or_obj3d.table_z_m!=null){
         const [x,y,z]=result.stages.find(s=>s.stage==='lift').result.clamped_xyz;
         const dz=result.plan.lift_xyz[2]-result.plan.grasp_xyz[2];
-        offsets[side]=[x-xyz[0],y-xyz[1],z-dz-args.target_xyz_or_obj3d.table_z_m+.015];
+        const center=result.relocalize?.updated_center_xyz ?? xyz;
+        const table=result.relocalize?.updated_table_z_m ?? args.target_xyz_or_obj3d.table_z_m;
+        offsets[side]=[x-center[0],y-center[1],z-dz-table+.015];
       }
     }
     if(['place_on','release','safe_recover','reset_sim_objects'].includes(tool)){
