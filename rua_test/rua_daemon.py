@@ -17,6 +17,7 @@ from pathlib import Path
 import sys
 import threading
 import time
+from types import MappingProxyType
 from typing import Any, Dict, List, Optional
 
 import cv2
@@ -32,11 +33,31 @@ if str(REPO_ROOT) not in sys.path:
 from rua_test.skills.perception_worker import PerceptionWorker
 from rua_test.core.camera_client import UnifiedCameraClient
 from rua_test.core.hand_client import UnifiedHandClient, primitive_snapshot
-from rua_test.core.kinematics_ik import G1KinematicsIK
+from rua_test.core.kinematics_ik import G1KinematicsIK, clamp_palm, trajectory_duration
+from rua_test.skills import COMMANDS, ManipulationSkills
 from rua_test.core.sonic_zmq_bridge import DEFAULT_UPPER17_MUJOCO, SonicZmqBridge, wrap_angle
 
 
-class RuaControllerDaemon:
+def _observe_snapshot(frames, rstate):
+    """Keep only the head RGB-D, calibration and pose used for localization."""
+    def readonly(value):
+        if value is None:
+            return None
+        array = np.array(value, copy=True)
+        array.flags.writeable = False
+        return array
+
+    intrinsics = frames.get("head_intrinsics")
+    head = MappingProxyType({
+        "ego_view_bgr": readonly(frames["ego_view_bgr"]),
+        "ego_depth_mm": readonly(frames["ego_depth_mm"]),
+        "head_intrinsics": MappingProxyType(dict(intrinsics)) if intrinsics is not None else None,
+    })
+    pose = MappingProxyType({key: readonly(rstate[key]) for key in ("body_q", "base_quat")})
+    return head, pose
+
+
+class RuaControllerDaemon(ManipulationSkills):
     """Thread-safe 50 Hz whole-body trajectory & perception coordinator."""
 
     def __init__(self, cfg: Dict[str, Any], mode: str, enable_hud: bool = True):
@@ -50,7 +71,10 @@ class RuaControllerDaemon:
         self.safety = cfg["safety"]
 
         self.perception = PerceptionWorker(cfg, mode, self.runtime_dir)
-        self.kin = G1KinematicsIK(head_camera=cfg["head_camera"])
+        self._observe_lock = threading.Lock()
+        self._observe_id = 0
+        self._last_observe = None
+        self.kin = G1KinematicsIK(head_camera=cfg["head_camera"], safety=self.safety)
         self.sonic = SonicZmqBridge(
             cmd_bind_host=net["sonic_cmd_bind_host"],
             cmd_port=int(net["sonic_cmd_port"]),
@@ -74,6 +98,8 @@ class RuaControllerDaemon:
         )
 
         self._lock = threading.Lock()
+        self._cancel = threading.Event()
+        self._segments = []
         self.engaged = False
         self._was_sonic_connected = False
         self.action_banner = "READY (waiting for engage)"
@@ -142,6 +168,7 @@ class RuaControllerDaemon:
                     self._was_sonic_connected = True
                 elif self._was_sonic_connected:
                     # SONIC exited (e.g. operator pressed 'o' E-Stop); auto-reset to clean unengaged state!
+                    self._cancel.set()
                     self._was_sonic_connected = False
                     self.engaged = False
                     self.upper_active = False
@@ -165,6 +192,10 @@ class RuaControllerDaemon:
                 ub_pos = None
                 ub_vel = None
                 if self.upper_active:
+                    while self._segments and t_now >= self.ub_t0 + self.ub_dur:
+                        self.ub_t0 += self.ub_dur
+                        self.ub_q_start = self.ub_q_goal
+                        self.ub_q_goal, self.ub_dur = self._segments.pop(0)
                     if self.ub_dur > 1e-3 and t_now < self.ub_t0 + self.ub_dur:
                         s = np.clip((t_now - self.ub_t0) / self.ub_dur, 0.0, 1.0)
                         alpha = 0.5 * (1.0 - math.cos(math.pi * s))
@@ -273,6 +304,8 @@ class RuaControllerDaemon:
             "mode": self.mode,
             "engaged": engaged,
             "sonic_connected": rstate["connected"],
+            "sonic_age_s": rstate["age_s"],
+            "base_quat_wxyz": np.asarray(rstate["base_quat"]).tolist(),
             "camera_age_s": frames["age_s"],
             "has_depth": frames["ego_depth_mm"] is not None,
             "action_banner": banner,
@@ -312,12 +345,13 @@ class RuaControllerDaemon:
             self.ub_q_start = cur_ub.copy()
             self.ub_q_goal = DEFAULT_UPPER17_MUJOCO.copy()
             self.ub_t0 = time.time()
-            self.ub_dur = 1.2
+            self._segments.clear()
+            self.ub_dur = trajectory_duration(cur_ub, self.ub_q_goal, 1.2, self.safety)
             self.upper_active = True
             self.target_heading_rad = rstate["yaw_rel_init_rad"] if rstate["connected"] else 0.0
             self.action_banner = "ENGAGED (SONIC 50Hz Planner IDLE)"
 
-        time.sleep(1.3)  # Let upright DEFAULT_UPPER17 posture settle
+        time.sleep(self.ub_dur + .1)  # Let upright DEFAULT_UPPER17 posture settle
         if self.mode == "sim":
             try:
                 self.hands.set_sim_elastic_band(False)
@@ -327,12 +361,14 @@ class RuaControllerDaemon:
         return self.get_full_status()
 
     def soft_stop(self) -> Dict[str, Any]:
+        self._cancel.set()
         rstate = self.sonic.get_robot_state()
         with self._lock:
             self.loco_mode = 0
             self.move_body_xy[:] = 0.0
             self.loco_speed = -1.0
             self.loco_EndTime = 0.0
+            self._segments.clear()
             if rstate["connected"] and self.upper_active:
                 self.ub_q_goal = rstate["body_q"][12:29].copy()
                 self.ub_q_start = self.ub_q_goal.copy()
@@ -353,7 +389,8 @@ class RuaControllerDaemon:
         color_ranges = {
             "cardboard": [((12, 70, 60), (27, 235, 245))],
             "red": [((0, 110, 70), (11, 255, 255)), ((168, 110, 70), (180, 255, 255))],
-            "blue": [((100, 110, 60), (132, 255, 255))],
+            "blue": [((100, 165, 60), (132, 255, 255))],
+            "purple": [((133, 70, 60), (160, 255, 255))],
             "green": [((40, 90, 60), (85, 255, 255))],
         }
         detections: List[Dict[str, Any]] = []
@@ -394,8 +431,12 @@ class RuaControllerDaemon:
         return detections
 
     def observe(self, save_path: Optional[str] = None) -> Dict[str, Any]:
-        frames = self.cameras.get_latest()
-        rstate = self.sonic.get_robot_state()
+        with self._observe_lock:
+            frames = self.cameras.get_latest()
+            rstate = self.sonic.get_robot_state()
+            self._last_observe = _observe_snapshot(frames, rstate)
+            self._observe_id += 1
+            observe_id = self._observe_id
         # Refresh hand state synchronously on observe so tactile values are fresh
         try:
             hstate = self.hands.get_state()
@@ -426,6 +467,7 @@ class RuaControllerDaemon:
 
         return {
             "ok": True,
+            "observe_id": observe_id,
             "composite_image_path": str(out_file),
             "mode": self.mode,
             "sonic_connected": rstate["connected"],
@@ -435,8 +477,19 @@ class RuaControllerDaemon:
             "visual_color_Candidates_3d": detections,
         }
 
-    def locate_3d(self, **request) -> Dict[str, Any]:
-        return self.perception.locate(self.cameras, self.sonic, request)
+    def locate_3d(self, use_last_observe: bool = False, observe_id: Optional[int] = None,
+                  **request) -> Dict[str, Any]:
+        if use_last_observe:
+            with self._observe_lock:
+                if self._last_observe is None:
+                    return {"ok": False, "error": "No cached observation. Call /observe first."}
+                if observe_id is not None and observe_id != self._observe_id:
+                    return {"ok": False, "error": "Stale observe_id. Call /observe again."}
+                frames, rstate = self._last_observe
+        else:
+            frames = self.cameras.get_latest()
+            rstate = self.sonic.get_robot_state()
+        return self.perception.locate(frames, rstate, request)
 
     def pixel_to_3d(self, u: float, v: float) -> Dict[str, Any]:
         frames = self.cameras.get_latest()
@@ -499,6 +552,8 @@ class RuaControllerDaemon:
 
         for i in range(1, steps + 1):
             with self._lock:
+                if self._cancel.is_set():
+                    break
                 self.target_heading_rad = wrap_angle(start_h + delta_rad * (i / steps))
             time.sleep(step_dt)
 
@@ -526,23 +581,32 @@ class RuaControllerDaemon:
 
     def _schedule_upper_body(self, q_goal_mj17: np.ndarray, duration_s: float, banner: str) -> None:
         rstate = self.sonic.get_robot_state()
-        dur = max(float(self.safety["min_arm_move_duration_s"]), float(duration_s))
+        goals = np.atleast_2d(q_goal_mj17)
         with self._lock:
-            if not self.upper_active and rstate["connected"]:
-                q_start = rstate["body_q"][12:29].copy()
-            else:
-                q_start = self.ub_q_cur.copy()
-            max_delta = float(np.max(np.abs(q_goal_mj17 - q_start)))
-            min_vel_dur = max_delta / max(float(self.safety["max_joint_vel_rad_s"]), 0.2)
-            dur = max(dur, min_vel_dur)
-            self.ub_q_start = q_start
-            self.ub_q_goal = q_goal_mj17.copy()
-            self.ub_q_cur = q_start.copy()
+            if self._cancel.is_set() or not rstate["connected"]:
+                raise RuntimeError("Arm movement cancelled or disconnected")
+            start = self.ub_q_cur.copy() if self.upper_active else rstate["body_q"][12:].copy()
+            # Apply the minimum duration to the whole move. Independently
+            # enforce the cosine peak velocity on each waypoint interval.
+            segment_limits = dict(self.safety, min_arm_move_duration_s=0.)
+            if not math.isfinite(duration_s) or duration_s < 0:
+                raise ValueError("Invalid arm duration")
+            interval = max(duration_s, self.safety["min_arm_move_duration_s"]) / len(goals)
+            segments = []
+            prev = start
+            for goal in goals:
+                segments.append((goal.copy(), trajectory_duration(prev, goal, interval, segment_limits)))
+                prev = goal
+            total = sum(t for _, t in segments)
+            self.ub_q_start = start
+            self.ub_q_goal, self.ub_dur = segments.pop(0)
+            self._segments = segments
+            self.ub_q_cur = start.copy()
             self.ub_t0 = time.time()
-            self.ub_dur = dur
             self.upper_active = True
             self.action_banner = banner
-        time.sleep(dur + 0.20)
+        if self._cancel.wait(total + .20):
+            raise RuntimeError("Arm movement cancelled")
 
     def look(self, waist_pitch_rad: float = 0.0, waist_yaw_rad: float = 0.0, duration_s: float = 1.2) -> Dict[str, Any]:
         if not self.engaged:
@@ -558,143 +622,61 @@ class RuaControllerDaemon:
         self._schedule_upper_body(q_ub, duration_s, f"LOOK waist_pitch={q_ub[2]:+.2f} yaw={q_ub[0]:+.2f}")
         return self.get_full_status()
 
-    def move_arm(
-        self,
-        side: str,
-        xyz: Optional[List[float]] = None,
-        delta_xyz: Optional[List[float]] = None,
-        grasp_style: str = "side",
-        rpy: Optional[List[float]] = None,
-        use_palm_center: bool = True,
-        allow_waist: bool = False,
-        duration_s: float = 1.6,
-    ) -> Dict[str, Any]:
+    def _arm_seed(self):
         if not self.engaged:
             self.engage()
-        assert side in ("left", "right"), "side must be 'left' or 'right'"
-        rstate = self.sonic.get_robot_state()
-        q_seed = rstate["body_q"].copy() if rstate["connected"] else np.zeros(29, dtype=np.float64)
+        state = self._state()
+        seed = state["body_q"].copy()
         with self._lock:
             if self.upper_active:
-                q_seed[12:29] = self.ub_q_goal.copy()
+                seed[12:] = self.ub_q_cur
+        return seed, state["base_quat"]
 
-        fk_now = self.kin.get_fk_summary(q_seed, rstate["base_quat"])
-        cur_ee = np.asarray(
-            (fk_now["left_palm_xyz"] if side == "left" else fk_now["right_palm_xyz"])
-            if use_palm_center
-            else (fk_now["left_wrist_xyz"] if side == "left" else fk_now["right_wrist_xyz"]),
-            dtype=np.float64,
-        )
+    def move_arm(self, side, xyz=None, delta_xyz=None, grasp_style="side", rpy=None,
+                 use_palm_center=True, allow_waist=False, duration_s=1.6, palm_mode=None,
+                 target_rot=None, min_z_pelvis=None, linear=False):
+        seed, quat = self._arm_seed()
+        fk = self.kin.get_fk_summary(seed, quat)
+        if side not in ("left", "right"):
+            raise ValueError("Invalid side")
+        start = np.array(fk[side + ("_palm_xyz" if use_palm_center else "_wrist_xyz")])
+        if xyz is None and delta_xyz is None:
+            raise ValueError("Provide xyz or delta_xyz")
+        target = np.asarray(xyz if xyz is not None else start + delta_xyz, float).reshape(3)
+        goal = clamp_palm(side, target, self.safety, min_z_pelvis)
+        count = max(2, math.ceil(np.linalg.norm(goal - start) / .025)) if linear else 1
+        path = []
+        for point in np.linspace(start, goal, count + 1)[1:]:
+            ik = self.kin.solve_arm_ik(
+                side, point, seed, quat, grasp_style, rpy, use_palm_center, allow_waist,
+                palm_mode=palm_mode, target_rot=target_rot, min_z_pelvis=min_z_pelvis)
+            joints = ik.pop("upper_body_mj17")
+            error = ik["error"] or self.kin.check_path(seed, quat, joints, [side], min_z_pelvis)
+            if error:
+                return dict(ik, ok=False, error=error, requested_xyz=target.tolist())
+            path.append(joints)
+            seed[12:] = joints
+        self._schedule_upper_body(np.array(path), duration_s, f"MOVE_ARM {side} -> {goal.round(3)}")
+        return dict(ok=True, requested_xyz=target.tolist(), clamped_xyz=goal.tolist(),
+                    ik_predicted_xyz=ik["achieved_xyz"], ik_pos_err_m=ik["pos_err_m"],
+                    ik_rot_err_rad=ik["rot_err_rad"], waypoint_count=len(path),
+                    measured_fk_after=self.get_full_status()["fk"])
 
-        if xyz is not None:
-            target = np.asarray(xyz, dtype=np.float64).reshape(3)
-        elif delta_xyz is not None:
-            target = cur_ee + np.asarray(delta_xyz, dtype=np.float64).reshape(3)
-        else:
-            return {"ok": False, "error": "Either xyz or delta_xyz must be provided"}
-
-        # Clamp to safe Cartesian workspace box in pelvis_level frame
-        ws = self.safety["palm_workspace"]
-        y_min = ws["y_left_min"] if side == "left" else ws["y_right_min"]
-        y_max = ws["y_left_max"] if side == "left" else ws["y_right_max"]
-        clamped = np.array(
-            [
-                np.clip(target[0], ws["x_min"], ws["x_max"]),
-                np.clip(target[1], y_min, y_max),
-                np.clip(target[2], ws["z_min"], ws["z_max"]),
-            ],
-            dtype=np.float64,
-        )
-
-        ik_res = self.kin.solve_arm_ik(
-            side=side,
-            target_xyz=clamped,
-            current_body_q29=q_seed,
-            base_quat_wxyz=rstate["base_quat"],
-            grasp_style=grasp_style,
-            target_rpy=rpy,
-            use_palm_center=use_palm_center,
-            allow_waist=allow_waist,
-        )
-        q_goal_ub = ik_res["upper_body_mj17"]
-        self._schedule_upper_body(
-            q_goal_ub,
-            duration_s,
-            f"MOVE_ARM {side} -> {np.round(clamped, 3).tolist()} ({grasp_style})",
-        )
-
-        st_after = self.get_full_status()
-        return {
-            "ok": ik_res["ok"],
-            "requested_xyz": np.round(target, 4).tolist(),
-            "clamped_xyz": np.round(clamped, 4).tolist(),
-            "ik_predicted_xyz": ik_res["achieved_xyz"],
-            "ik_pos_err_m": ik_res["pos_err_m"],
-            "ik_rot_err_rad": ik_res["rot_err_rad"],
-            "measured_fk_after": st_after["fk"],
-        }
-
-    def move_bimanual(
-        self,
-        left_xyz: List[float],
-        right_xyz: List[float],
-        grasp_style: str = "side",
-        left_rpy: Optional[List[float]] = None,
-        right_rpy: Optional[List[float]] = None,
-        use_palm_center: bool = True,
-        allow_waist: bool = False,
-        duration_s: float = 1.6,
-    ) -> Dict[str, Any]:
-        """Move BOTH left and right arms synchronously at 50 Hz (e.g. bimanual box squeezing & lifting)."""
-        if not self.engaged:
-            self.engage()
-        rstate = self.sonic.get_robot_state()
-        q_seed = rstate["body_q"].copy() if rstate["connected"] else np.zeros(29, dtype=np.float64)
-        with self._lock:
-            if self.upper_active:
-                q_seed[12:29] = self.ub_q_goal.copy()
-
-        ws = self.safety["palm_workspace"]
-        lt = np.asarray(left_xyz, dtype=np.float64).reshape(3)
-        rt = np.asarray(right_xyz, dtype=np.float64).reshape(3)
-        l_clamped = np.array([
-            np.clip(lt[0], ws["x_min"], ws["x_max"]),
-            np.clip(lt[1], ws["y_left_min"], ws["y_left_max"]),
-            np.clip(lt[2], ws["z_min"], ws["z_max"]),
-        ], dtype=np.float64)
-        r_clamped = np.array([
-            np.clip(rt[0], ws["x_min"], ws["x_max"]),
-            np.clip(rt[1], ws["y_right_min"], ws["y_right_max"]),
-            np.clip(rt[2], ws["z_min"], ws["z_max"]),
-        ], dtype=np.float64)
-
-        ik_res = self.kin.solve_bimanual_ik(
-            left_target_xyz=l_clamped,
-            right_target_xyz=r_clamped,
-            current_body_q29=q_seed,
-            base_quat_wxyz=rstate["base_quat"],
-            grasp_style=grasp_style,
-            left_rpy=left_rpy,
-            right_rpy=right_rpy,
-            use_palm_center=use_palm_center,
-            allow_waist=allow_waist,
-        )
-        self._schedule_upper_body(
-            ik_res["upper_body_mj17"],
-            duration_s,
-            f"MOVE_BIMANUAL L={np.round(l_clamped, 2).tolist()} R={np.round(r_clamped, 2).tolist()}",
-        )
-        st_after = self.get_full_status()
-        return {
-            "ok": ik_res["ok"],
-            "left_clamped_xyz": np.round(l_clamped, 4).tolist(),
-            "right_clamped_xyz": np.round(r_clamped, 4).tolist(),
-            "left_ik_xyz": ik_res["left_achieved_xyz"],
-            "right_ik_xyz": ik_res["right_achieved_xyz"],
-            "left_pos_err_m": ik_res["left_pos_err_m"],
-            "right_pos_err_m": ik_res["right_pos_err_m"],
-            "measured_fk_after": st_after["fk"],
-        }
+    def move_bimanual(self, left_xyz, right_xyz, grasp_style="side", left_rpy=None,
+                      right_rpy=None, use_palm_center=True, allow_waist=False, duration_s=1.6,
+                      palm_mode=None, left_rot=None, right_rot=None, min_z_pelvis=None):
+        seed, quat = self._arm_seed()
+        ik = self.kin.solve_bimanual_ik(
+            left_xyz, right_xyz, seed, quat, grasp_style, left_rpy, right_rpy,
+            use_palm_center, allow_waist, palm_mode=palm_mode, left_rot=left_rot,
+            right_rot=right_rot, min_z_pelvis=min_z_pelvis)
+        joints = ik.pop("upper_body_mj17")
+        error = ik["error"] or self.kin.check_path(seed, quat, joints, ("left", "right"), min_z_pelvis)
+        if error:
+            return dict(ik, ok=False, error=error)
+        self._schedule_upper_body(joints, duration_s, "MOVE_BIMANUAL")
+        return dict(ik, left_ik_xyz=ik["left_achieved_xyz"], right_ik_xyz=ik["right_achieved_xyz"],
+                    measured_fk_after=self.get_full_status()["fk"])
 
     def home_arms(self, release_override: bool = False, duration_s: float = 1.6) -> Dict[str, Any]:
         if not self.engaged:
@@ -789,6 +771,8 @@ class RuaControllerDaemon:
 
 
 def make_http_handler(daemon: RuaControllerDaemon):
+    motion_lock = threading.Lock()
+
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, fmt: str, *args: Any) -> None:
             pass  # Keep daemon stdout clean
@@ -824,10 +808,26 @@ def make_http_handler(daemon: RuaControllerDaemon):
                 self._send_json({"ok": False, "error": f"Unknown endpoint {self.path}"}, 404)
 
         def do_POST(self) -> None:
-            length = int(self.headers.get("Content-Length", "0"))
-            body = json.loads(self.rfile.read(length).decode("utf-8")) if length > 0 else {}
+            if self.path in ("/stop", "/observe", "/locate_3d", "/segment_preview",
+                             "/perception/unload", "/pixel_to_3d"):
+                return self._dispatch()
+            if not motion_lock.acquire(blocking=False):
+                self._send_json({"ok": False, "error": "Another movement is in progress"}, 409)
+                return
             try:
-                if self.path == "/engage":
+                if hasattr(daemon, "_cancel"):
+                    daemon._cancel.clear()
+                self._dispatch()
+            finally:
+                motion_lock.release()
+
+        def _dispatch(self):
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+                body = json.loads(self.rfile.read(length).decode("utf-8")) if length > 0 else {}
+                if self.path.removeprefix("/") in COMMANDS:
+                    self._send_json(getattr(daemon, self.path[1:])(**body))
+                elif self.path == "/engage":
                     self._send_json(daemon.engage())
                 elif self.path == "/stop":
                     self._send_json(daemon.soft_stop())
@@ -870,6 +870,9 @@ def make_http_handler(daemon: RuaControllerDaemon):
                             delta_xyz=body.get("delta_xyz"),
                             grasp_style=str(body.get("grasp_style", "side")),
                             rpy=body.get("rpy"),
+                            target_rot=body.get("target_rot"),
+                            palm_mode=body.get("palm_mode"),
+                            min_z_pelvis=body.get("min_z_pelvis"),
                             use_palm_center=bool(body.get("use_palm_center", True)),
                             allow_waist=bool(body.get("allow_waist", False)),
                             duration_s=float(body.get("duration_s", 1.6)),
@@ -883,6 +886,10 @@ def make_http_handler(daemon: RuaControllerDaemon):
                             grasp_style=str(body.get("grasp_style", "side")),
                             left_rpy=body.get("left_rpy"),
                             right_rpy=body.get("right_rpy"),
+                            left_rot=body.get("left_rot"),
+                            right_rot=body.get("right_rot"),
+                            palm_mode=body.get("palm_mode"),
+                            min_z_pelvis=body.get("min_z_pelvis"),
                             use_palm_center=bool(body.get("use_palm_center", True)),
                             allow_waist=bool(body.get("allow_waist", False)),
                             duration_s=float(body.get("duration_s", 1.6)),

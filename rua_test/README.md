@@ -146,6 +146,8 @@ python rua_test/rua_cli.py unload_perception
 
 `POST /locate_3d` 接收 `point_uv`、`negative_points`（坐标对列表）、`bbox_xyxy`（含端点）或 `text_prompt`，另可指定 `backend`、`save_preview` 和 `return_jpeg`。内置颜色提示包括 `red`、`brown`、`cardboard box`。其他物体可由上游检测器提供框。`POST /segment_preview` 强制保存 PNG 到 `rua_test/runtime/`，可通过 `jpeg_b64` 获取 JPEG。`POST /perception/unload` 关闭工作进程并释放 CUDA 上下文。切换到深度分割后如需释放已加载的模型，调用此接口。
 
+`/observe` 返回递增的 `observe_id`。将检测到的像素传给 `/locate_3d` 时，请同时传入 `"use_last_observe": true` 和对应的 `observe_id`，以复用同一帧 RGB-D、相机内参和机器人姿态。守护进程只缓存最近一次观测。指定的 ID 已过期或尚无缓存时，请重新调用 `/observe` 并更新像素和 ID。省略 ID 时使用最近一次缓存，省略 `use_last_observe` 时默认读取实时数据。
+
 - `latency_ms` 是分割耗时，首次包含加载。`score` 是 SAM 预测质量，深度路径固定为 0。
 - `object_3d` 使用水平骨盆坐标系和米。可见点均值为 `visible_centroid_xyz_m`。前表面点 `front_surface_xyz_m` 取自靠近最小 X 的实测点，优先靠近物体的 YZ 中心。以 0.5% 和 99.5% 分位数估计轴对齐边界，边界中点为 `center_xyz_m`。小型近圆物体可用宽度补偿遮挡厚度，底部距支撑面小于 28 mm 时可延伸至支撑面。所用假设见 `center_assumptions`。单视角可能低估尺寸，特别是背面不可见的大箱子。PCA 基于可见点，近球形物体的主轴方向不稳定。
 - `table_z_m` 为拟合平面在骨盆 XY 原点的高度，`height_above_table_m` 为物体顶部相对物体下方平面的高度。无可靠平面时两者均为 null。`reachability` 仅检查配置中的手掌工作空间。`suggested_walk` 是相对位移建议，双手抱箱以身体中线为目标。高度超界时平移无法解决。接口不会执行移动或抓取。
@@ -169,3 +171,60 @@ MUJOCO_GL=egl python -m rua_test.tests.benchmark_perception --device cpu
 ```
 
 基准测试使用 848×480 原图，编码器内部缩放到 512×512。CUDA 路径使用 FP16 自动混合精度。独立进程将 Torch 分配器限制在 480 MiB，CUDA 上下文和第三方库还有额外开销。基准测试分别报告 Torch 分配和保留峰值、`nvidia-smi` 进程显存采样峰值及预热后耗时。CPU 路径用于检查精度，无法验证 CUDA 预算。
+
+## 五、多物体桌面基准与操作技能
+
+在仓库根目录启动新场景。原来的 `edu_u8_rua_sim` 纸箱场景保持独立。第二、第三终端沿用第二节的 SONIC `--input-type zmq_manager` 和 `rua_daemon.py --mode sim`。
+
+```bash
+MUJOCO_GL=egl python gear_sonic/scripts/run_sim_loop.py \
+  --wbc-version edu_u8_rua_bench --enable-offscreen --enable-image-publish
+```
+
+### 场景坐标
+
+下表使用 MuJoCo **世界系**，单位为米。初始骨盆位于 `(0, 0, 0.793)`，朝向 +X。桌面范围为 X ∈ [0.51, 0.99]，Y ∈ [−0.45, 0.45]，Z = 0.72。近边位于 X = 0.51。头部 Gemini 335 输出 848×480 RGB-D，双腕各输出 640×480 RGB。
+
+| 物体 | 世界系中心 (X, Y, Z) | 用途 |
+| --- | --- | --- |
+| 蓝瓶 `target_bottle` | (0.575, 0.105, 0.815) | P1 侧向包络，160 g |
+| 红苹果 `target_apple` | (0.738, −0.185, 0.754) | P2 斜上方抓取，150 g |
+| 黄块 `target_block` | (0.760, −0.062, 0.738) | P3 三指捏取，60 g |
+| 绿杯 `target_cup` | (0.755, 0.310, 0.770) | P6 轻质圆柱，45 g |
+| 紫盘 `target_tray` | (0.615, −0.060, 0.724) | 固定底板上表面 Z = 0.728，边缘高出底板 12 mm |
+| 抽屉 `table_drawer` | (0.835, −0.335, 0.795) | P5 把手中心 (0.678, −0.335, 0.795)，沿 −X 拉出，行程 0–0.145 m |
+
+### 调用约定
+
+先执行 `engage`。所有命令使用重力对齐的 **pelvis_level** 坐标，X 向前，Y 向左，Z 向上。机器人站稳后请用 `observe` 和 `locate_3d` 刷新目标及桌面高度。下列示例假设站稳后骨盆仅沿 +X 前移 0.12 m，实际操作请使用重新定位的结果。抽屉动作需要先对准把手，拉动前需用 P5 勾住把手。
+
+```bash
+python rua_test/rua_cli.py walk_to_reach --xyz .455 .105 .022 --preferred-arm left --max-steps 3
+python rua_test/rua_cli.py pick_object --side left --xyz .455 .105 .022 --table-z -.073 --primitive p1 --lift-m .14
+python rua_test/rua_cli.py place_on --side left --xyz .487 -.042 .045 --table-z -.065 --hover-m .10
+python rua_test/rua_cli.py nudge_hand --side left --dx -.02 --dz .01 --duration .8
+python rua_test/rua_cli.py pull_along --side right --axis -1 0 0 --distance .08 --duration 1.5
+python rua_test/rua_cli.py push_along --side right --axis 1 0 0 --distance .08 --duration 1.5
+```
+
+每个命令对应同名 HTTP POST 路径，默认地址为 `http://127.0.0.1:18765`。动作串行执行，忙时返回 409。`/stop` 可打断后续轨迹与阶段。操作中可并发读取 `GET /status`。
+
+| 路径 | JSON 参数和返回值 |
+| --- | --- |
+| `/walk_to_reach` | `target_xyz_pelvis`、`preferred_arm`、`max_steps`。返回 `already_reachable`、`steps_taken` 和 `final_reachability`。每段 ≤ 0.35 m/s、≤ 3 s。转角使用 IMU 反馈，位移按指令估算。步行后必须重新定位，保持行走路径畅通。 |
+| `/nudge_hand` | `side`、`dx`、`dy`、`dz`、`duration_s`。基于实测 FK，单轴最多 8 cm。 |
+| `/pick_object` | `side`、`target_xyz_or_obj3d`、`primitive`、`lift_m`、`force_scale`、`table_z`。可传三维中心或定位结果中的 `object_3d`（CLI 用 `--object-3d` 传 JSON）。auto 使用推荐原语，缺省为 P6。P4 采用侧向捏取。抓取前后检查触觉和 FORCE_HOLD，失败时查看 `failed_stage` 和 `stages`。 |
+| `/place_on` | `side`、`target_xyz`、`table_z`、`hover_m`、`release_clearance_m`。目标为松手时的掌心抓取点，按物体高度和握持偏移换算。指定表面高度时松手点至少高于表面 5 cm（默认）。 |
+| `/pull_along`、`/push_along` | `side`、`axis_xyz`、`distance_m`、`duration_s`。方向由向量符号决定，自动归一化。沿直线分段求解，限幅至工作空间和 0.30 m，两者均保留当前握姿。 |
+
+`/move_arm` 与 `/move_bimanual` 支持 `min_z_pelvis` 和 `palm_mode`，可选 `side_envelope`、`top_angled`、`front_hook`、`custom_rot`。自定义旋转使用腕部坐标系到 pelvis_level 的 3×3 旋转矩阵（+X 指向指尖，+Z 指向拇指），单臂用 `target_rot`，双臂用 `left_rot` 和 `right_rot`。CLI 对应选项为 `--palm-mode` 与 `--min-z-pelvis`，自定义方向可用 `--rpy` 或双臂各自的 RPY 参数。IK 对目标限幅，要求位置残差小于 1 cm、方向误差小于 0.15 rad。腰部辅助时，另一侧肩肘可小幅补偿以保持掌心在工作空间内。下发前采样检查掌心高度、工作空间与双掌间距（至少 12 cm）。余弦轨迹按峰值速度自动延长，每关节指令不超过 1.2 rad/s。掌心检查无法覆盖所有手指、障碍物或实测跟踪误差。
+
+### 主机 GPU 冒烟测试
+
+在全新场景、相机出图、SONIC 等待控制、守护进程已启动后，运行以下脚本。脚本自行调用 `engage`，只接受仿真模式。
+
+```bash
+/home/xuk/miniconda3/envs/sonic/bin/python rua_test/tests/run_sim_e2e_smoke.py
+```
+
+脚本在 `engage` 后等待 1.5 秒，再从 RGB-D 定位蓝瓶和紫盘，按需步行并重新定位，执行抓取、提起和放置。它持续监测 IMU 倾角、关节值和数据时效，并检查触觉保持、FK 抬升量、松手状态及蓝瓶与托盘的相对位置。失败时请求软停止并以非零状态退出。可加 `--backend fallback` 单独检查 CPU 深度分割路径。

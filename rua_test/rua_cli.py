@@ -62,6 +62,36 @@ def main() -> None:
         locate.add_argument("--return-jpeg", action="store_true")
     sub.add_parser("unload_perception", help="Release SAM and its worker CUDA context")
 
+    reach = sub.add_parser("walk_to_reach", help="Approach a pelvis-frame target in bounded steps")
+    reach.add_argument("--xyz", "--target-xyz-pelvis", dest="target_xyz_pelvis", type=float, nargs=3, required=True)
+    reach.add_argument("--preferred-arm", choices=("auto", "left", "right"), default="auto")
+    reach.add_argument("--max-steps", type=int, default=3)
+    skills = {"walk_to_reach": reach}
+    for name in ("nudge_hand", "pick_object", "place_on", "pull_along", "push_along"):
+        cmd = skills[name] = sub.add_parser(name)
+        cmd.add_argument("--side", choices=("left", "right"), required=True)
+        if name in ("pick_object", "place_on"):
+            cmd.add_argument("--table-z", type=float)
+        else:
+            cmd.add_argument("--duration", "--duration-s", dest="duration_s", type=float,
+                             default=.8 if name == "nudge_hand" else 1.5)
+        if name in ("pull_along", "push_along"):
+            cmd.add_argument("--axis", "--axis-xyz", dest="axis_xyz", type=float, nargs=3, required=True)
+            cmd.add_argument("--distance", "--distance-m", dest="distance_m", type=float, required=True)
+    for axis in ("dx", "dy", "dz"):
+        skills["nudge_hand"].add_argument("--" + axis, type=float, default=0.)
+    pick = skills["pick_object"]
+    source = pick.add_mutually_exclusive_group(required=True)
+    source.add_argument("--xyz", "--target-xyz", dest="target_xyz_or_obj3d", type=float, nargs=3)
+    source.add_argument("--object-3d", dest="target_xyz_or_obj3d", type=json.loads, help="Object3D JSON")
+    pick.add_argument("--primitive", default="auto")
+    pick.add_argument("--lift-m", type=float, default=.14)
+    pick.add_argument("--force-scale", type=float, default=1.)
+    place = skills["place_on"]
+    place.add_argument("--xyz", "--target-xyz", dest="target_xyz", type=float, nargs=3, required=True)
+    place.add_argument("--hover-m", type=float, default=.10)
+    place.add_argument("--release-clearance-m", type=float, default=.05)
+
     p_walk = sub.add_parser("walk", help="Walk in body-local direction (auto-returns to IDLE after duration)")
     p_walk.add_argument("--vx", type=float, default=0.0, help="Forward/backward speed m/s (+forward, -backward)")
     p_walk.add_argument("--vy", type=float, default=0.0, help="Strafe speed m/s (+left, -right)")
@@ -98,6 +128,11 @@ def main() -> None:
     p_bi.add_argument("--allow-waist", action="store_true", help="Allow shared waist_pitch assist (default False keeps upright torso)")
     p_bi.add_argument("--duration", type=float, default=1.6)
 
+    for arm in (p_arm, p_bi):
+        arm.add_argument("--palm-mode", choices=["side_envelope", "top_angled", "front_hook", "custom_rot"],
+                         help="Approach frame. Supply wrist RPY for custom_rot.")
+        arm.add_argument("--min-z-pelvis", type=float, help="Minimum palm height throughout the trajectory")
+
     p_home = sub.add_parser("home_arms", help="Smoothly return upper body to comfortable default posture")
     p_home.add_argument("--release", action="store_true", help="Release upper-body override back to locomotion planner")
     p_home.add_argument("--duration", type=float, default=1.6)
@@ -125,7 +160,10 @@ def main() -> None:
 
     args = parser.parse_args()
 
-    if args.cmd == "status":
+    if args.cmd in skills:
+        payload = {key: val for key, val in vars(args).items() if key not in ("cmd", "url")}
+        res = call_daemon(args.url, "/" + args.cmd, payload, timeout=120.)
+    elif args.cmd == "status":
         res = call_daemon(args.url, "/status")
     elif args.cmd == "engage":
         res = call_daemon(args.url, "/engage", {})
@@ -165,6 +203,8 @@ def main() -> None:
                 "xyz": args.xyz,
                 "delta_xyz": args.delta_xyz,
                 "grasp_style": args.style,
+                "palm_mode": args.palm_mode,
+                "min_z_pelvis": args.min_z_pelvis,
                 "rpy": args.rpy,
                 "use_palm_center": not args.wrist_frame,
                 "allow_waist": args.allow_waist,
@@ -179,6 +219,8 @@ def main() -> None:
                 "left_xyz": args.left_xyz,
                 "right_xyz": args.right_xyz,
                 "grasp_style": args.style,
+                "palm_mode": args.palm_mode,
+                "min_z_pelvis": args.min_z_pelvis,
                 "left_rpy": args.left_rpy,
                 "right_rpy": args.right_rpy,
                 "use_palm_center": not args.wrist_frame,

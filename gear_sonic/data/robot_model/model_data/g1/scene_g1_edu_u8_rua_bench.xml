@@ -1,0 +1,94 @@
+<mujoco model="g1_edu_u8_rua_bench">
+  <include file="g1_29dof_rev_1_0_revo2.xml"/>
+  <!-- Elliptic contact with reduced tangential slip for fingertip grasps. -->
+  <option cone="elliptic" impratio="10"/>
+
+  <statistic center="0.45 0 0.65" extent="2.2"/>
+
+  <visual>
+    <headlight diffuse="0.62 0.63 0.66" ambient="0.30 0.31 0.33" specular="0.48 0.50 0.54"/>
+    <rgba haze="0.15 0.22 0.30 1"/>
+    <global azimuth="140" elevation="-18" offwidth="1280" offheight="960"/>
+  </visual>
+
+  <asset>
+    <texture type="skybox" builtin="gradient" rgb1="0.26 0.38 0.52" rgb2="0.04 0.06 0.09" width="512" height="3072"/>
+    <texture type="2d" name="groundplane" builtin="checker" mark="edge" rgb1="0.18 0.24 0.31" rgb2="0.11 0.16 0.22"
+      markrgb="0.55 0.60 0.65" width="300" height="300"/>
+    <material name="groundplane" texture="groundplane" texuniform="true" texrepeat="5 5" reflectance="0.15"/>
+    <material name="table_top_slate" rgba="0.30 0.33 0.37 1" specular="0.12" shininess="0.2"/>
+    <material name="table_leg_dark" rgba="0.20 0.22 0.25 1" specular="0.3" shininess="0.3"/>
+  </asset>
+
+  <worldbody>
+    <light name="key_light" pos="1.8 -1.2 2.4" dir="-0.55 0.35 -0.75" directional="true"
+      diffuse="0.68 0.69 0.70" specular="0.55 0.56 0.60" castshadow="true"/>
+    <light name="fill_light" pos="-1.5 1.5 1.8" dir="0.5 -0.5 -0.7" directional="true"
+      diffuse="0.30 0.32 0.35" specular="0.15 0.16 0.18" castshadow="false"/>
+    <geom name="floor" size="0 0 0.05" type="plane" material="groundplane"/>
+    <site name="com_marker" pos="0.1 0 0" size="0.05" rgba="1 0 0 0" type="sphere" group="4"/>
+
+    <!-- Work table in front of G1 (front edge at x=0.51 m, top surface at z=0.72 m) -->
+    <body name="work_table" pos="0.75 0.0 0.0">
+      <geom name="table_top" type="box" pos="0 0 0.70" size="0.24 0.45 0.02" material="table_top_slate" friction="0.9 0.004 0.0005"/>
+      <geom name="table_leg_fl" type="cylinder" fromto="-0.20  0.40 0.0 -0.20  0.40 0.68" size="0.022" material="table_leg_dark"/>
+      <geom name="table_leg_fr" type="cylinder" fromto="-0.20 -0.40 0.0 -0.20 -0.40 0.68" size="0.022" material="table_leg_dark"/>
+      <geom name="table_leg_bl" type="cylinder" fromto=" 0.20  0.40 0.0  0.20  0.40 0.68" size="0.022" material="table_leg_dark"/>
+      <geom name="table_leg_br" type="cylinder" fromto=" 0.20 -0.40 0.0  0.20 -0.40 0.68" size="0.022" material="table_leg_dark"/>
+    </body>
+
+    <!-- World coordinates in m. Each free body's origin is its geometric center. -->
+    <body name="target_bottle" pos=".575 .105 .815">
+      <freejoint/>
+      <geom class="pickable" type="cylinder" size=".028 .095" mass=".160" rgba=".025 .43 .96 1"/>
+    </body>
+    <body name="target_apple" pos=".738 -.185 .754">
+      <freejoint/>
+      <geom class="pickable" type="sphere" size=".034" mass=".150" rgba=".92 .045 .04 1"/>
+    </body>
+    <body name="target_block" pos=".76 -.062 .738">
+      <freejoint/>
+      <geom class="pickable" type="box" size=".018 .018 .018" mass=".060" rgba="1 .81 .025 1"/>
+    </body>
+    <body name="target_cup" pos=".755 .310 .770">
+      <freejoint/>
+      <geom class="pickable" type="cylinder" size=".031 .05" mass=".045" rgba=".03 .78 .19 1"/>
+    </body>
+
+    <body name="target_tray" pos=".615 -.060 .724" childclass="tray">
+      <geom size=".080 .080 .004"/>
+      <geom pos="-.077 0 .010" size=".003 .080 .006"/>
+      <geom pos=".077 0 .010" size=".003 .080 .006"/>
+      <geom pos="0 -.077 .010" size=".074 .003 .006"/>
+      <geom pos="0 .077 .010" size=".074 .003 .006"/>
+    </body>
+
+    <!-- Fixed carcass, 2 mm running gaps. Positive slide opens toward the robot. -->
+    <body name="cabinet" pos=".842 -.335 .72" childclass="cabinet">
+      <geom pos="0 0 .006" size=".108 .095 .006"/>
+      <geom pos="0 0 .144" size=".108 .095 .006"/>
+      <geom pos="0 -.089 .075" size=".108 .006 .063"/>
+      <geom pos="0 .089 .075" size=".108 .006 .063"/>
+      <geom pos=".102 0 .075" size=".006 .083 .063"/>
+      <body name="table_drawer" pos="-.007 0 .075">
+        <joint name="drawer_slide" type="slide" axis="-1 0 0" limited="true" range="0 .145" damping="3" frictionloss=".7"/>
+        <geom type="box" size=".101 .081 .061" rgba=".68 .72 .75 1" mass=".42"/>
+        <geom pos="-.124 -.055 0" size=".023 .006 .006" mass=".012"/>
+        <geom pos="-.124 .055 0" size=".023 .006 .006" mass=".012"/>
+        <geom name="drawer_handle" type="capsule" fromto="-.157 -.055 0 -.157 .055 0" size=".010"
+              rgba="1 .38 .05 1" mass=".055" condim="4" friction="1 .004 .0005"/>
+      </body>
+    </body>
+  </worldbody>
+  <default>
+    <default class="pickable">
+      <geom condim="6" friction=".95 .004 .0005" solref=".008 1" solimp=".96 .995 .001"/>
+    </default>
+    <default class="tray">
+      <geom type="box" rgba=".58 .32 .78 1" condim="4" friction="1.15 .004 .0005"/>
+    </default>
+    <default class="cabinet">
+      <geom type="box" rgba=".24 .18 .14 1" friction=".7 .004 .0005"/>
+    </default>
+  </default>
+</mujoco>

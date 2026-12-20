@@ -25,18 +25,18 @@ class PerceptionWorker:
         self.pool = None
         self.lock = threading.Lock()
 
-    def locate(self, cameras, sonic, request):
-        # Serialize before capture so concurrent callers cannot queue stale RGB-D.
+    def locate(self, frames, state, request):
+        # Send only the captured head image, depth, calibration and pose across processes.
+        intrinsics = frames.get("head_intrinsics")
+        head = {k: frames.get(k) for k in ("ego_view_bgr", "ego_depth_mm")}
+        head["head_intrinsics"] = dict(intrinsics) if intrinsics is not None else None
+        pose = {k: state[k] for k in ("body_q", "base_quat")}
         with self.lock:
-            snapshot = cameras.get_latest()
-            frames = {k: snapshot.get(k) for k in ("ego_view_bgr", "ego_depth_mm", "head_intrinsics")}
-            state = sonic.get_robot_state()
-            pose = {k: state[k] for k in ("body_q", "base_quat")}
             if self.pool is None:
                 self.pool = ProcessPoolExecutor(1, mp_context=multiprocessing.get_context("spawn"),
                                                initializer=_initialize, initargs=self.args)
             try:
-                return self.pool.submit(_locate, frames, pose, request).result()
+                return self.pool.submit(_locate, head, pose, request).result()
             except BrokenProcessPool:
                 self.pool.shutdown(wait=False)
                 self.pool = None

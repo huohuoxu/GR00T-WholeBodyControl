@@ -1,4 +1,4 @@
-"""Forward kinematics, 3D depth back-projection, and damped-least-squares upper-body IK
+"""Forward kinematics, 3D depth back-projection, and bounded least-squares upper-body IK
 for Unitree G1 EDU U8 (g1_29dof_rev_1_0_revo2.xml).
 
 Coordinate Frame Convention (`pelvis_level` — default for all RUA commands):
@@ -19,6 +19,8 @@ from typing import Any, Dict, Optional, Sequence, Tuple
 import mujoco
 import numpy as np
 import yaml
+from scipy.optimize import least_squares
+from scipy.spatial.transform import Rotation
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_MJCF_PATH = REPO_ROOT / "gear_sonic/data/robot_model/model_data/g1/g1_29dof_rev_1_0_revo2.xml"
@@ -73,25 +75,18 @@ def rpy_to_rotmat(roll: float, pitch: float, yaw: float) -> np.ndarray:
 
 def rotmat_error_vec(r_cur: np.ndarray, r_des: np.ndarray) -> np.ndarray:
     """3D orientation error vector in world/pelvis_level frame moving r_cur -> r_des."""
-    r_err = r_des @ r_cur.T
-    trace = np.clip((np.trace(r_err) - 1.0) * 0.5, -1.0, 1.0)
-    angle = math.acos(float(trace))
-    if angle < 1e-6:
-        return np.zeros(3, dtype=np.float64)
-    axis = np.array(
-        [r_err[2, 1] - r_err[1, 2], r_err[0, 2] - r_err[2, 0], r_err[1, 0] - r_err[0, 1]],
-        dtype=np.float64,
-    ) / (2.0 * math.sin(angle))
-    return axis * angle
+    return Rotation.from_matrix(r_des @ r_cur.T).as_rotvec()
 
 
 class G1KinematicsIK:
     """MuJoCo-backed FK, 3D depth back-projection, and smooth upper-body IK solver."""
 
-    def __init__(self, mjcf_path: Path = DEFAULT_MJCF_PATH, head_camera: Optional[Dict[str, Any]] = None):
-        if head_camera is None:
-            with (REPO_ROOT / "rua_test/config.yaml").open(encoding="utf-8") as stream:
-                head_camera = yaml.safe_load(stream)["head_camera"]
+    def __init__(self, mjcf_path: Path = DEFAULT_MJCF_PATH, head_camera=None, safety=None):
+        if head_camera is None or safety is None:
+            cfg = yaml.safe_load((REPO_ROOT / "rua_test/config.yaml").read_text())
+            head_camera = head_camera or cfg["head_camera"]
+            safety = safety or cfg["safety"]
+        self.safety = {"min_palm_separation_m": .12, **safety}
         self.head_intrinsics = head_camera["intrinsics"]
         self.T_torso_color = np.asarray(head_camera["T_torso_color"], dtype=float)
         self._mj_lock = threading.Lock()
@@ -143,9 +138,12 @@ class G1KinematicsIK:
             rp, _ = self._palm_pose("right")
             lw = self.data.xpos[self.left_wrist_bid].copy()
             rw = self.data.xpos[self.right_wrist_bid].copy()
+            rotations = {side + "_wrist_rot": self.data.xmat[bid].reshape(3, 3).tolist()
+                         for side, bid in (("left", self.left_wrist_bid), ("right", self.right_wrist_bid))}
             hc_pos = self.data.cam_xpos[self.head_cam_id].copy()
         return {
             "frame": "pelvis_level (+X forward, +Y left, +Z vertical up)",
+            **rotations,
             "left_palm_xyz": np.round(lp, 4).tolist(),
             "right_palm_xyz": np.round(rp, 4).tolist(),
             "left_wrist_xyz": np.round(lw, 4).tolist(),
@@ -240,277 +238,195 @@ class G1KinematicsIK:
         }
 
     def solve_arm_ik(
-        self,
-        side: str,
-        target_xyz: Sequence[float],
-        current_body_q29: Sequence[float],
-        base_quat_wxyz: Sequence[float] = (1.0, 0.0, 0.0, 0.0),
-        grasp_style: str = "side",
-        target_rpy: Optional[Sequence[float]] = None,
-        use_palm_center: bool = True,
-        allow_waist: bool = False,
-        orientation_weight: float = 0.35,
-        max_iters: int = 120,
-    ) -> Dict[str, Any]:
-        """Solve damped-least-squares IK for left or right arm (and optional waist) in pelvis_level frame.
-
-        Returns 17-DOF upper-body joint vector in MuJoCo order (q29[12:29]).
-        """
-        assert side in ("left", "right"), f"Invalid side: {side}"
-        q_work = np.asarray(current_body_q29, dtype=np.float64).reshape(29).copy()
-        target_pos = np.asarray(target_xyz, dtype=np.float64).reshape(3)
-
-        # Build desired orientation matrix for wrist_yaw_link in pelvis_level frame:
-        # Note: when wrist_yaw_link has identity rotation (arm straight forward +X):
-        #   +X_wrist = forward (+X_pelvis)
-        #   -Y_wrist (left) / +Y_wrist (right) = palm normal (inward!)
-        #   +Z_wrist = thumb up (+Z_pelvis)!
-        # So identity rotation of wrist_yaw_link IS ALREADY the ideal vertical-cylinder side-grasp orientation!
-        if target_rpy is not None:
-            r_des_wrist = rpy_to_rotmat(float(target_rpy[0]), float(target_rpy[1]), float(target_rpy[2]))
-        elif grasp_style == "top":
-            # Rotate wrist roll by +/-90 deg so palm faces downward (-Z)
-            roll_top = math.pi * 0.5 if side == "left" else -math.pi * 0.5
-            r_des_wrist = rpy_to_rotmat(roll_top, 0.0, 0.0)
-        else:
-            # "side": palm facing inward (+Y for right, -Y for left), thumb up (+Z), fingers forward (+X)
-            r_des_wrist = np.eye(3, dtype=np.float64)
-
-        # Active joint indices within the 29-DOF body vector
-        arm_slice = list(range(15, 22)) if side == "left" else list(range(22, 29))
-        active_indices = ([12, 14] + arm_slice) if allow_waist else arm_slice
-        active_dof_adrs = self.body_dof_adrs[active_indices]
-
-        # Comfortable forward-reach posture prior (acted strictly in Jacobian nullspace!)
-        q_nom = np.asarray(current_body_q29, dtype=np.float64).reshape(29).copy()
-        q_nom[12:15] = 0.0
-        if side == "left":
-            q_nom[15:22] = np.array([-0.65, 0.22, 0.0, 0.85, 0.0, 0.0, 0.0])
-        else:
-            q_nom[22:29] = np.array([-0.65, -0.22, 0.0, 0.85, 0.0, 0.0, 0.0])
-
-        bid_wrist = self.left_wrist_bid if side == "left" else self.right_wrist_bid
-        bid_base = self.left_base_bid if side == "left" else self.right_base_bid
-        palm_off = LEFT_PALM_OFFSET_IN_BASE if side == "left" else RIGHT_PALM_OFFSET_IN_BASE
-
-        # Safe joint bounds (cap waist_pitch <= 0.36 rad & waist_yaw <= 0.45 rad for standing COM stability)
-        j_min = self.body_jnt_min.copy() + 0.02
-        j_max = self.body_jnt_max.copy() - 0.02
-        j_min[12], j_max[12] = -0.45, 0.45
-        j_min[14], j_max[14] = -0.25, 0.36
-
-        def _run_dls(q_seed: np.ndarray) -> Tuple[np.ndarray, np.ndarray, float, float]:
-            qw = q_seed.copy()
-            jacp = np.zeros((3, self.model.nv), dtype=np.float64)
-            jacr = np.zeros((3, self.model.nv), dtype=np.float64)
-            jacr_w = np.zeros((3, self.model.nv), dtype=np.float64)
-            damping = 0.035
-            null_gain = 0.04
-            n_act = len(active_indices)
-            eye_act = np.eye(n_act, dtype=np.float64)
-
-            w_reg = np.full(n_act, damping * damping, dtype=np.float64)
-            if allow_waist:
-                w_reg[0] *= 3.5  # waist_yaw
-                w_reg[1] *= 2.5  # waist_pitch
-
-            for _ in range(max_iters):
-                self.sync_state(qw, base_quat_wxyz)
-                if use_palm_center:
-                    cur_pos = self.data.xpos[bid_base] + self.data.xmat[bid_base].reshape(3, 3) @ palm_off
-                    mujoco.mj_jac(self.model, self.data, jacp, jacr, cur_pos, bid_base)
-                else:
-                    cur_pos = self.data.xpos[bid_wrist].copy()
-                    mujoco.mj_jacBody(self.model, self.data, jacp, jacr, bid_wrist)
-
-                mujoco.mj_jacBody(self.model, self.data, None, jacr_w, bid_wrist)
-                r_cur_wrist = self.data.xmat[bid_wrist].reshape(3, 3)
-
-                e_pos = target_pos - cur_pos
-                e_rot = rotmat_error_vec(r_cur_wrist, r_des_wrist)
-                if np.linalg.norm(e_pos) < 1.0e-3 and np.linalg.norm(e_rot) < 0.025:
-                    break
-
-                jp = jacp[:, active_dof_adrs]
-                jr = jacr_w[:, active_dof_adrs] * orientation_weight
-                j_full = np.vstack([jp, jr])
-                e_full = np.concatenate([e_pos, e_rot * orientation_weight])
-
-                j_pinv = np.linalg.solve(j_full.T @ j_full + np.diag(w_reg), j_full.T)
-                dq_task = j_pinv @ e_full
-                null_proj = eye_act - j_pinv @ j_full
-                dq_null = null_proj @ (null_gain * (q_nom[active_indices] - qw[active_indices]))
-                dq = np.clip(dq_task + dq_null, -0.15, 0.15)
-
-                qw[active_indices] = np.clip(qw[active_indices] + dq, j_min[active_indices], j_max[active_indices])
-
-            self.sync_state(qw, base_quat_wxyz)
-            f_pos = (
-                self.data.xpos[bid_base] + self.data.xmat[bid_base].reshape(3, 3) @ palm_off
-                if use_palm_center
-                else self.data.xpos[bid_wrist].copy()
-            )
-            f_rot_err = float(np.linalg.norm(rotmat_error_vec(self.data.xmat[bid_wrist].reshape(3, 3), r_des_wrist)))
-            p_err = float(np.linalg.norm(target_pos - f_pos))
-            return qw, f_pos, p_err, f_rot_err
-
-        # Try from current pose first (smooth continuity); if trapped in elbow=0 local extremum, try forward-reach seed
-        with self._mj_lock:
-            q_best, final_pos, pos_err, final_rot_err = _run_dls(q_work)
-            if pos_err > 0.015:
-                q_seed2 = q_work.copy()
-                if side == "left":
-                    q_seed2[15:22] = np.array([-0.75, 0.25, 0.0, 0.95, 0.0, 0.0, 0.0])
-                else:
-                    q_seed2[22:29] = np.array([-0.75, -0.25, 0.0, 0.95, 0.0, 0.0, 0.0])
-                if allow_waist:
-                    q_seed2[14] = max(q_seed2[14], 0.12)
-                q2, f_pos2, p_err2, f_rot2 = _run_dls(q_seed2)
-                if p_err2 < pos_err - 0.003:
-                    q_best, final_pos, pos_err, final_rot_err = q2, f_pos2, p_err2, f_rot2
-
-        return {
-            "ok": pos_err < 0.05,
-            "upper_body_mj17": q_best[12:29].copy(),
-            "achieved_xyz": np.round(final_pos, 4).tolist(),
-            "pos_err_m": round(pos_err, 4),
-            "rot_err_rad": round(float(final_rot_err), 4),
-        }
+        self, side, target_xyz, current_body_q29, base_quat_wxyz=(1., 0., 0., 0.),
+        grasp_style="side", target_rpy=None, use_palm_center=True, allow_waist=False,
+        orientation_weight=.35, max_iters=120, *, palm_mode=None, target_rot=None,
+        min_z_pelvis=None,
+    ):
+        """Target a grasp pocket. Rotations use the wrist frame (+X fingers, +Z thumb)."""
+        rot = approach_rotation(side, palm_mode or grasp_style, target_rpy, target_rot)
+        return self._solve({side: (target_xyz, rot)}, current_body_q29, base_quat_wxyz,
+                           use_palm_center, allow_waist, orientation_weight, max_iters, min_z_pelvis)
 
     def solve_bimanual_ik(
-        self,
-        left_target_xyz: Sequence[float],
-        right_target_xyz: Sequence[float],
-        current_body_q29: Sequence[float],
-        base_quat_wxyz: Sequence[float] = (1.0, 0.0, 0.0, 0.0),
-        grasp_style: str = "side",
-        left_rpy: Optional[Sequence[float]] = None,
-        right_rpy: Optional[Sequence[float]] = None,
-        use_palm_center: bool = True,
-        allow_waist: bool = True,
-        orientation_weight: float = 0.32,
-        max_iters: int = 130,
-    ) -> Dict[str, Any]:
-        """Solve coupled bimanual damped-least-squares IK (left_arm + right_arm + optional shared waist_pitch)
-        so BOTH palms move synchronously in lockstep (e.g. squeezing and lifting a cardboard box)."""
-        q_work = np.asarray(current_body_q29, dtype=np.float64).reshape(29).copy()
-        q_work[12] = 0.0  # Keep waist_yaw centered for symmetric bimanual manipulation
-        q_work[13] = 0.0
-        tgt_l = np.asarray(left_target_xyz, dtype=np.float64).reshape(3)
-        tgt_r = np.asarray(right_target_xyz, dtype=np.float64).reshape(3)
+        self, left_target_xyz, right_target_xyz, current_body_q29,
+        base_quat_wxyz=(1., 0., 0., 0.), grasp_style="side", left_rpy=None, right_rpy=None,
+        use_palm_center=True, allow_waist=True, orientation_weight=.32, max_iters=130,
+        *, palm_mode=None, left_rot=None, right_rot=None, min_z_pelvis=None,
+    ):
+        """Solve both arm tasks together with optional shared waist pitch."""
+        mode = palm_mode or grasp_style
+        targets = {
+            "left": (left_target_xyz, approach_rotation("left", mode, left_rpy, left_rot)),
+            "right": (right_target_xyz, approach_rotation("right", mode, right_rpy, right_rot)),
+        }
+        return self._solve(targets, current_body_q29, base_quat_wxyz, use_palm_center,
+                           allow_waist, orientation_weight, max_iters, min_z_pelvis)
 
-        if left_rpy is not None:
-            r_des_l = rpy_to_rotmat(float(left_rpy[0]), float(left_rpy[1]), float(left_rpy[2]))
-        elif grasp_style == "top":
-            r_des_l = rpy_to_rotmat(math.pi * 0.5, 0.0, 0.0)
-        else:
-            r_des_l = np.eye(3, dtype=np.float64)
+    def _solve(self, targets, seed, quat, palm, waist, orientation_weight, iterations, floor):
+        q = np.asarray(seed, float).reshape(29).copy()
+        if (not np.isfinite(q).all() or not np.isfinite(quat).all()
+                or not math.isfinite(orientation_weight) or orientation_weight <= 0):
+            raise ValueError("Invalid IK seed, quaternion or orientation weight")
+        both = len(targets) == 2
+        active = ([14] if both else [12, 14]) if waist else []
+        tasks = {}
+        for side, (xyz, rot) in targets.items():
+            start = 15 if side == "left" else 22
+            active.extend(range(start, start + 7))
+            goal = clamp_palm(side, xyz, self.safety, floor)
+            # Leave room for sub-mm numerical residuals at the workspace boundary.
+            low, high = palm_bounds(side, self.safety, floor)
+            aim = np.clip(goal, low + .0008, high - .0008)
+            wrist = self.left_wrist_bid if side == "left" else self.right_wrist_bid
+            tasks[side] = goal, aim, rot, wrist
 
-        if right_rpy is not None:
-            r_des_r = rpy_to_rotmat(float(right_rpy[0]), float(right_rpy[1]), float(right_rpy[2]))
-        elif grasp_style == "top":
-            r_des_r = rpy_to_rotmat(-math.pi * 0.5, 0.0, 0.0)
-        else:
-            r_des_r = np.eye(3, dtype=np.float64)
+        # Waist motion also moves the idle palm. Allow its shoulder and elbow
+        # to compensate only as needed to keep that palm within the box.
+        compensate = waist and not both
+        if compensate:
+            idle = "right" if "left" in tasks else "left"
+            idle_start = 22 if idle == "right" else 15
+            idle_wrist = self.right_wrist_bid if idle == "right" else self.left_wrist_bid
+            active.extend(range(idle_start, idle_start + 4))
+            idle_low, idle_high = palm_bounds(idle, self.safety)
 
-        arm_both = list(range(15, 29))
-        active_indices = ([14] + arm_both) if allow_waist else arm_both
-        active_dof_adrs = self.body_dof_adrs[active_indices]
+        lo, hi = self.body_jnt_min + .01, self.body_jnt_max - .01
+        lo[12], hi[12], lo[14], hi[14] = -.45, .45, -.25, .36
+        dofs = self.body_dof_adrs[active]
+        prior = q[active].copy()
+        reg = np.full(len(active), .004)
+        if waist:
+            reg[:1 if both else 2] = .016
+        jp, jr = np.zeros((2, 3, self.model.nv))
 
-        q_nom = q_work.copy()
-        q_nom[12:15] = 0.0
-        q_nom[15:22] = np.array([-0.65, 0.25, 0.0, 0.85, 0.0, 0.0, 0.0])
-        q_nom[22:29] = np.array([-0.65, -0.25, 0.0, 0.85, 0.0, 0.0, 0.0])
-
-        j_min = self.body_jnt_min.copy() + 0.02
-        j_max = self.body_jnt_max.copy() - 0.02
-        j_min[14], j_max[14] = -0.20, 0.34
-
-        def _run_coupled(q_seed: np.ndarray):
-            qw = q_seed.copy()
-            jacp_l = np.zeros((3, self.model.nv), dtype=np.float64)
-            jacr_l = np.zeros((3, self.model.nv), dtype=np.float64)
-            jacp_r = np.zeros((3, self.model.nv), dtype=np.float64)
-            jacr_r = np.zeros((3, self.model.nv), dtype=np.float64)
-            jacrw_l = np.zeros((3, self.model.nv), dtype=np.float64)
-            jacrw_r = np.zeros((3, self.model.nv), dtype=np.float64)
-
-            damping = 0.035
-            null_gain = 0.04
-            n_act = len(active_indices)
-            eye_act = np.eye(n_act, dtype=np.float64)
-            w_reg = np.full(n_act, damping * damping, dtype=np.float64)
-            if allow_waist:
-                w_reg[0] *= 3.0  # waist_pitch regularization
-
-            for _ in range(max_iters):
-                self.sync_state(qw, base_quat_wxyz)
-                if use_palm_center:
-                    cur_l = self.data.xpos[self.left_base_bid] + self.data.xmat[self.left_base_bid].reshape(3, 3) @ LEFT_PALM_OFFSET_IN_BASE
-                    cur_r = self.data.xpos[self.right_base_bid] + self.data.xmat[self.right_base_bid].reshape(3, 3) @ RIGHT_PALM_OFFSET_IN_BASE
-                    mujoco.mj_jac(self.model, self.data, jacp_l, jacr_l, cur_l, self.left_base_bid)
-                    mujoco.mj_jac(self.model, self.data, jacp_r, jacr_r, cur_r, self.right_base_bid)
+        def evaluate(x, jac=False):
+            q[active] = x
+            self.data.qpos[self.body_qpos_adrs] = q
+            mujoco.mj_kinematics(self.model, self.data)
+            if jac:
+                mujoco.mj_comPos(self.model, self.data)
+            parts = []
+            for side, (_, aim, rot, wrist) in tasks.items():
+                pos = self._palm_pose(side)[0] if palm else self.data.xpos[wrist]
+                cur = self.data.xmat[wrist].reshape(3, 3)
+                if jac:
+                    # The base link is rigidly attached to the wrist. Each rotated
+                    # basis vector has derivative omega x vector.
+                    mujoco.mj_jac(self.model, self.data, jp, jr, pos, wrist)
+                    parts.append(jp[:, dofs])
+                    parts.extend(weight * np.cross(jr[:, dofs].T, v).T for v in cur.T)
                 else:
-                    cur_l = self.data.xpos[self.left_wrist_bid].copy()
-                    cur_r = self.data.xpos[self.right_wrist_bid].copy()
-                    mujoco.mj_jacBody(self.model, self.data, jacp_l, jacr_l, self.left_wrist_bid)
-                    mujoco.mj_jacBody(self.model, self.data, jacp_r, jacr_r, self.right_wrist_bid)
-
-                mujoco.mj_jacBody(self.model, self.data, None, jacrw_l, self.left_wrist_bid)
-                mujoco.mj_jacBody(self.model, self.data, None, jacrw_r, self.right_wrist_bid)
-
-                ep_l = tgt_l - cur_l
-                ep_r = tgt_r - cur_r
-                er_l = rotmat_error_vec(self.data.xmat[self.left_wrist_bid].reshape(3, 3), r_des_l)
-                er_r = rotmat_error_vec(self.data.xmat[self.right_wrist_bid].reshape(3, 3), r_des_r)
-
-                if max(np.linalg.norm(ep_l), np.linalg.norm(ep_r)) < 1.0e-3 and max(np.linalg.norm(er_l), np.linalg.norm(er_r)) < 0.025:
-                    break
-
-                j_full = np.vstack([
-                    jacp_l[:, active_dof_adrs],
-                    jacrw_l[:, active_dof_adrs] * orientation_weight,
-                    jacp_r[:, active_dof_adrs],
-                    jacrw_r[:, active_dof_adrs] * orientation_weight,
-                ])
-                e_full = np.concatenate([ep_l, er_l * orientation_weight, ep_r, er_r * orientation_weight])
-
-                j_pinv = np.linalg.solve(j_full.T @ j_full + np.diag(w_reg), j_full.T)
-                dq_task = j_pinv @ e_full
-                dq_null = (eye_act - j_pinv @ j_full) @ (null_gain * (q_nom[active_indices] - qw[active_indices]))
-                dq = np.clip(dq_task + dq_null, -0.15, 0.15)
-                qw[active_indices] = np.clip(qw[active_indices] + dq, j_min[active_indices], j_max[active_indices])
-
-            self.sync_state(qw, base_quat_wxyz)
-            fl = (
-                self.data.xpos[self.left_base_bid] + self.data.xmat[self.left_base_bid].reshape(3, 3) @ LEFT_PALM_OFFSET_IN_BASE
-                if use_palm_center else self.data.xpos[self.left_wrist_bid].copy()
-            )
-            fr = (
-                self.data.xpos[self.right_base_bid] + self.data.xmat[self.right_base_bid].reshape(3, 3) @ RIGHT_PALM_OFFSET_IN_BASE
-                if use_palm_center else self.data.xpos[self.right_wrist_bid].copy()
-            )
-            el = float(np.linalg.norm(tgt_l - fl))
-            er = float(np.linalg.norm(tgt_r - fr))
-            return qw, fl, fr, el, er
+                    parts.extend((pos - aim, weight * (cur - rot).T.ravel()))
+            if compensate:
+                pos = self._palm_pose(idle)[0]
+                excess = pos - np.clip(pos, idle_low + .006, idle_high - .006)
+                if jac:
+                    mujoco.mj_jac(self.model, self.data, jp, None, pos, idle_wrist)
+                    parts.append(jp[:, dofs] * (excess != 0)[:, None])
+                else:
+                    parts.append(excess)
+            parts.append(np.diag(reg) if jac else reg * (x - prior))
+            return np.concatenate(parts)
 
         with self._mj_lock:
-            q_best, fl, fr, el, er = _run_coupled(q_work)
-            if max(el, er) > 0.015:
-                q_s2 = q_work.copy()
-                q_s2[15:22] = np.array([-0.75, 0.25, 0.0, 0.95, 0.0, 0.0, 0.0])
-                q_s2[22:29] = np.array([-0.75, -0.25, 0.0, 0.95, 0.0, 0.0, 0.0])
-                if allow_waist:
-                    q_s2[14] = max(q_s2[14], 0.10)
-                q2, fl2, fr2, el2, er2 = _run_coupled(q_s2)
-                if max(el2, er2) < max(el, er) - 0.003:
-                    q_best, fl, fr, el, er = q2, fl2, fr2, el2, er2
+            self.sync_state(q, quat)
+            # Bounded trust-region least squares avoids sticking at a clipped
+            # wrist limit. Reduce orientation weight only if position suffers.
+            lower, upper = lo[active], hi[active]
+            x = np.clip(prior, lower, upper)
+            result = {}
+            for scale in (1., .18, .04):
+                weight = orientation_weight * scale
+                fit = least_squares(evaluate, x, jac=lambda a: evaluate(a, True),
+                                    bounds=(lower, upper), max_nfev=iterations, ftol=1e-6)
+                x = fit.x
+                evaluate(x)
+                valid = True
+                for side, (goal, _, rot, wrist) in tasks.items():
+                    pos = self._palm_pose(side)[0] if palm else self.data.xpos[wrist]
+                    err = float(np.linalg.norm(pos - goal))
+                    angle = float(np.linalg.norm(rotmat_error_vec(self.data.xmat[wrist].reshape(3, 3), rot)))
+                    prefix = side + "_" if both else ""
+                    result.update({prefix + "achieved_xyz": pos.tolist(), prefix + "clamped_xyz": goal.tolist(),
+                                   prefix + "pos_err_m": err, prefix + "rot_err_rad": angle})
+                    valid &= err < .01 and angle < .15
+                if valid:
+                    break
+            error = self._palm_guard(targets, floor)
+            if not valid and not error:
+                error = "Unreachable position or orientation"
+            return dict(result, ok=not error, error=error, upper_body_mj17=q[12:].copy())
 
-        return {
-            "ok": max(el, er) < 0.055,
-            "upper_body_mj17": q_best[12:29].copy(),
-            "left_achieved_xyz": np.round(fl, 4).tolist(),
-            "right_achieved_xyz": np.round(fr, 4).tolist(),
-            "left_pos_err_m": round(el, 4),
-            "right_pos_err_m": round(er, 4),
-        }
+    def _palm_guard(self, sides, floor=None):
+        """Check actual palm centers, including when the target was a wrist."""
+        palms = {s: self._palm_pose(s)[0] for s in ("left", "right")}
+        if np.linalg.norm(palms["left"] - palms["right"]) < self.safety["min_palm_separation_m"]:
+            return "Insufficient palm separation"
+        for side, pos in palms.items():
+            if not np.array_equal(pos, clamp_palm(side, pos, self.safety, floor if side in sides else None)):
+                return f"{side} palm outside workspace or below clearance"
+        return None
+
+    def check_path(self, seed, quat, goal, sides, floor=None):
+        """Check the joint-space arc at <= 0.02 rad intervals before dispatch."""
+        q = np.asarray(seed, float).copy()
+        start = q[12:].copy()
+        count = max(2, math.ceil(np.max(np.abs(goal - start)) / .02))
+        with self._mj_lock:
+            self.sync_state(q, quat)
+            for sample in np.linspace(start, goal, count + 1):
+                q[12:] = sample
+                self.data.qpos[self.body_qpos_adrs] = q
+                mujoco.mj_kinematics(self.model, self.data)
+                error = self._palm_guard(sides, floor)
+                if error:
+                    return error
+        return None
+
+
+def palm_bounds(side, safety, min_z_pelvis=None):
+    if side not in ("left", "right"):
+        raise ValueError("side must be left or right")
+    ws = safety["palm_workspace"]
+    low = np.array([ws["x_min"], ws[f"y_{side}_min"], ws["z_min"]], float)
+    high = np.array([ws["x_max"], ws[f"y_{side}_max"], ws["z_max"]], float)
+    if min_z_pelvis is not None:
+        if not math.isfinite(min_z_pelvis) or min_z_pelvis > high[2]:
+            raise ValueError("Invalid minimum palm height")
+        low[2] = max(low[2], min_z_pelvis)
+    return low, high
+
+
+def clamp_palm(side, xyz, safety, min_z_pelvis=None):
+    p = np.asarray(xyz, float).reshape(3)
+    if not np.isfinite(p).all():
+        raise ValueError("Non-finite XYZ")
+    return np.clip(p, *palm_bounds(side, safety, min_z_pelvis))
+
+
+def approach_rotation(side, mode, rpy=None, rot=None):
+    sign = 1 if side == "left" else -1
+    if rot is not None:
+        matrix = np.asarray(rot, float).reshape(3, 3)
+        if not np.allclose(matrix.T @ matrix, np.eye(3), atol=1e-6) or np.linalg.det(matrix) < 0:
+            raise ValueError("Expected right-handed orthonormal rotation")
+        return matrix
+    if rpy is not None:
+        return rpy_to_rotmat(*rpy)
+    if mode in ("side", "side_envelope"):
+        return np.eye(3)
+    if mode in ("top", "top_angled"):
+        return rpy_to_rotmat(sign * math.pi / 2, .18 if mode == "top_angled" else 0., 0.)
+    if mode == "front_hook":
+        return rpy_to_rotmat(sign * math.pi / 2, .36, 0.)
+    raise ValueError("Unknown palm mode or missing custom rotation")
+
+
+def trajectory_duration(start, goal, requested, safety):
+    """Peak speed of a half-cosine segment is pi/2 times its average speed."""
+    vmax = min(float(safety["max_joint_vel_rad_s"]), 1.2)
+    delta = float(np.max(np.abs(np.subtract(goal, start))))
+    if not np.isfinite([vmax, requested, delta]).all() or vmax <= 0 or requested < 0:
+        raise ValueError("Invalid trajectory duration, goal or speed")
+    return max(safety["min_arm_move_duration_s"], requested, math.pi * delta / (2 * vmax) + 1e-6)
