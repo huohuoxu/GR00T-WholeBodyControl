@@ -152,6 +152,19 @@ class G1KinematicsIK:
             "waist_ypr_rad": np.round(np.asarray(body_q29)[12:15], 4).tolist(),
         }
 
+    def wrist_projection(self, side, body_q29, base_quat_wxyz):
+        """Return a consistent FK snapshot in pelvis_level, with optical axes right/down/forward."""
+        cam = getattr(self, side + "_wrist_cam_id")
+        if cam < 0:
+            raise ValueError("Missing wrist camera")
+        with self._mj_lock:
+            self.sync_state(body_q29, base_quat_wxyz)
+            palm, _ = self._palm_pose(side)
+            origin = self.data.cam_xpos[cam].copy()
+            rotation = self.data.cam_xmat[cam].reshape(3, 3) * [1, -1, -1]
+            focal = 240. / math.tan(math.radians(self.model.cam_fovy[cam]) / 2)
+        return palm, origin, rotation, focal
+
     def head_projection(self, shape_hw, body_q29, base_quat_wxyz, mode, real_intrinsics=None):
         """Snapshot (fx, fy, cx, cy), optical and torso poses in the leveled pelvis frame."""
         h, w = shape_hw
@@ -241,18 +254,18 @@ class G1KinematicsIK:
         self, side, target_xyz, current_body_q29, base_quat_wxyz=(1., 0., 0., 0.),
         grasp_style="side", target_rpy=None, use_palm_center=True, allow_waist=False,
         orientation_weight=.35, max_iters=120, *, palm_mode=None, target_rot=None,
-        min_z_pelvis=None,
+        min_z_pelvis=None, cancel=None,
     ):
         """Target a grasp pocket. Rotations use the wrist frame (+X fingers, +Z thumb)."""
         rot = approach_rotation(side, palm_mode or grasp_style, target_rpy, target_rot)
         return self._solve({side: (target_xyz, rot)}, current_body_q29, base_quat_wxyz,
-                           use_palm_center, allow_waist, orientation_weight, max_iters, min_z_pelvis)
+                           use_palm_center, allow_waist, orientation_weight, max_iters, min_z_pelvis, cancel)
 
     def solve_bimanual_ik(
         self, left_target_xyz, right_target_xyz, current_body_q29,
         base_quat_wxyz=(1., 0., 0., 0.), grasp_style="side", left_rpy=None, right_rpy=None,
         use_palm_center=True, allow_waist=True, orientation_weight=.32, max_iters=130,
-        *, palm_mode=None, left_rot=None, right_rot=None, min_z_pelvis=None,
+        *, palm_mode=None, left_rot=None, right_rot=None, min_z_pelvis=None, cancel=None,
     ):
         """Solve both arm tasks together with optional shared waist pitch."""
         mode = palm_mode or grasp_style
@@ -261,9 +274,9 @@ class G1KinematicsIK:
             "right": (right_target_xyz, approach_rotation("right", mode, right_rpy, right_rot)),
         }
         return self._solve(targets, current_body_q29, base_quat_wxyz, use_palm_center,
-                           allow_waist, orientation_weight, max_iters, min_z_pelvis)
+                           allow_waist, orientation_weight, max_iters, min_z_pelvis, cancel)
 
-    def _solve(self, targets, seed, quat, palm, waist, orientation_weight, iterations, floor):
+    def _solve(self, targets, seed, quat, palm, waist, orientation_weight, iterations, floor, cancel):
         q = np.asarray(seed, float).reshape(29).copy()
         if (not np.isfinite(q).all() or not np.isfinite(quat).all()
                 or not math.isfinite(orientation_weight) or orientation_weight <= 0):
@@ -301,6 +314,8 @@ class G1KinematicsIK:
         jp, jr = np.zeros((2, 3, self.model.nv))
 
         def evaluate(x, jac=False):
+            if cancel is not None and cancel.is_set():
+                raise InterruptedError("IK cancelled")
             q[active] = x
             self.data.qpos[self.body_qpos_adrs] = q
             mujoco.mj_kinematics(self.model, self.data)

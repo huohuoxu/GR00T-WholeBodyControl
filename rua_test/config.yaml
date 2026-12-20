@@ -30,6 +30,10 @@ safety:
   min_squat_height_m: 0.50
   max_squat_height_m: 0.78
 
+  # walk_to_reach reserves room for grasp offsets, trim, alignment and placement.
+  comfortable_x_max_m: 0.46
+  comfortable_y_inset_m: 0.04  # from each wall of the selected arm's workspace
+
   # Upper-body Cartesian workspace envelope in gravity-leveled pelvis frame (meters)
   # (+X forward, +Y left, +Z vertically up from pelvis)
   palm_workspace:
@@ -85,3 +89,17 @@ perception:
   depth_min_m: 0.15
   depth_max_m: 2.5
   mask_erode_px: 2
+
+wrist_servo:
+  # Null projects the Revo2 FK pocket at runtime. Optional [u,v] overrides at 640x480.
+  anchor_px: {left: null, right: null}  # MJCF left [340.31,122.85], right [298.69,122.85]
+  table_z: -0.073  # bench in pelvis_level, override after a new head observation
+  clearance_m: 0.05
+  max_frame_age_s: 0.5
+  enable_fk_trim: true
+  enable_wrist_align: false
+
+grasp_verify:
+  empty_air_limit: 930
+  sample_s: 0.05
+  hold_check_s: 0.35

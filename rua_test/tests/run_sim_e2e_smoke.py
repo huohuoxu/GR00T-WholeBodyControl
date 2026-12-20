@@ -48,7 +48,7 @@ def run(url, backend):
                 check(request("/status", timeout=2))
             except Exception as exc:
                 failures.append(str(exc))
-                call_daemon(url, "/stop", {}, timeout=3)
+                call_daemon(url, "/abort", {}, timeout=3)
                 return
 
     def blob(color):
@@ -89,8 +89,15 @@ def run(url, backend):
         require(.10 < tray["extent_xyz_m"][1] < .21 and tray["extent_xyz_m"][2] < .05,
                 f"Unexpected tray geometry, {extents}")
         require(.14 < bottle["extent_xyz_m"][2] < .23, f"Lost bottle, {extents}")
-        pick = request("/pick_object", dict(side="left", target_xyz_or_obj3d=bottle, primitive="p1"))
+        pick = request("/pick_object", dict(side="left", target_xyz_or_obj3d=bottle, primitive="p1",
+                                           enable_fk_trim=True, enable_wrist_align=True,
+                                           target_color="blue", backend=backend))
         log = {s["stage"]: s["result"] for s in pick["stages"]}
+        print("FK trim", log["approach"]["fk_trim"], "wrist", log["wrist_align"], flush=True)
+        require(log["wrist_align"]["aligned"], "Wrist alignment failed")
+        require(log["verify_hold"]["verdict"] == "GRASPED", "Post-lift verification failed")
+        verify = request("/verify_grasp", dict(side="left", primitive="p1", test_lift_m=0.))
+        require(verify["verdict"] == "GRASPED", "Could not sustain grasp")
         dz = (log["lift"]["measured_fk_after"]["left_palm_xyz"][2] -
               log["approach"]["measured_fk_after"]["left_palm_xyz"][2])
         print("Measured lift", dz, "m, tactile", log["verify_hold"], flush=True)
@@ -98,7 +105,8 @@ def run(url, backend):
         # Preserve the measured grasp-pocket offset. Tray floor is 8 mm above the table.
         tx, ty, _ = tray["center_xyz_m"]
         bx, by, _ = bottle["center_xyz_m"]
-        gx, gy, gz = pick["plan"]["grasp_xyz"]
+        gx, gy, gz = log["lift"]["clamped_xyz"]
+        gz -= pick["plan"]["lift_xyz"][2] - pick["plan"]["grasp_xyz"][2]
         surface = tray["table_z_m"] + .008
         release = [tx + gx - bx, ty + gy - by, surface + gz - bottle["table_z_m"] + .015]
         place = request("/place_on", dict(side="left", target_xyz=release, table_z=surface))
@@ -114,7 +122,7 @@ def run(url, backend):
                 f"Released bottle outside tray region at {(x, y, z)}")
         require(not failures, str(failures))
     except BaseException:
-        call_daemon(url, "/stop", {}, timeout=3)
+        call_daemon(url, "/abort", {}, timeout=3)
         raise
     finally:
         done.set()

@@ -1,0 +1,182 @@
+"""Wrist RGB visual feedback in the gravity-leveled pelvis frame."""
+import math
+
+import cv2
+import numpy as np
+
+from rua_test.core.kinematics_ik import clamp_palm, palm_bounds
+
+_HUES = {"blue": (96, 132), "green": (40, 85), "red": (-12, 11),
+         "purple": (133, 165), "yellow": (20, 36), "orange": (7, 19)}
+_CENTER = np.array([319.5, 239.5])
+
+
+def _project(point, origin, rotation, focal):
+    optical = rotation.T @ (point - origin)
+    if optical[2] <= 0:
+        raise ValueError("Target behind wrist camera")
+    return _CENTER + focal * optical[:2] / optical[2], float(optical[2])
+
+
+def _color_mask(image, color, seed):
+    hue, sat, val = cv2.split(cv2.cvtColor(image, cv2.COLOR_BGR2HSV))
+    if color:
+        lo, hi = _HUES[color]
+        is_blue = color == "blue"
+    else:
+        u, v = seed
+        if sat[v, u] < 70 or val[v, u] < 35:
+            raise ValueError("No saturated color at wrist prompt")
+        lo, hi = int(hue[v, u]) - 10, int(hue[v, u]) + 10
+        is_blue = 96 <= hue[v, u] <= 132
+    # Match the head detector's blue saturation cut to reject the blue-gray bench.
+    min_sat = 165 if is_blue else 100
+    mask = ((hue.astype(int) - lo) % 180 <= hi - lo) & (sat >= min_sat) & (val >= 35)
+    count, labels, stats, centers = cv2.connectedComponentsWithStats(mask.astype(np.uint8))
+    candidates = [i for i in range(1, count) if stats[i, -1] >= 120]
+    if not candidates:
+        raise ValueError("No matching wrist contour")
+    if seed is not None:
+        hit = labels[seed[1], seed[0]]
+        if hit in candidates:
+            return labels == hit
+        best = min(candidates, key=lambda i: np.linalg.norm(centers[i] - seed))
+    else:
+        best = max(candidates, key=lambda i: stats[i, -1])
+    return labels == best
+
+
+def _prompt(target_color, target_prompt):
+    if target_color:
+        color = target_color.lower()
+        if color not in _HUES:
+            raise ValueError("Unsupported wrist color")
+        return color, None
+    if isinstance(target_prompt, str):
+        words = target_prompt.lower().split()
+        color = next((c for c in _HUES if c in words), None)
+        if not color:
+            raise ValueError("Use a color phrase or a wrist point prompt")
+        return color, None
+    if isinstance(target_prompt, dict):
+        target_prompt = target_prompt.get("point_uv")
+    return None, target_prompt
+
+
+def _pixel(uv):
+    u, v = map(round, uv)
+    if not (0 <= u < 640 and 0 <= v < 480):
+        raise ValueError("Prompt outside wrist image")
+    return u, v
+
+
+class VisualServo:
+    def wrist_align(self, side, target_color=None, target_prompt=None, target_xyz_pelvis=None,
+                    max_steps=3, max_step_m=.03, tol_px=28., backend="auto", *,
+                    table_z=None, min_z_pelvis=None):
+        if (type(max_steps) is not int or max_steps < 0 or not math.isfinite(max_step_m)
+                or max_step_m <= 0 or not math.isfinite(tol_px) or tol_px < 0):
+            raise ValueError("Invalid wrist servo limits")
+        if backend not in ("auto", "fallback", "color", "sam2_tiny"):
+            raise ValueError("Unknown wrist backend")
+        cfg = self.cfg["wrist_servo"]
+        floor = (cfg["table_z"] if table_z is None else table_z) + cfg["clearance_m"]
+        if min_z_pelvis is not None:
+            floor = max(floor, min_z_pelvis)
+        palm_bounds(side, self.safety, floor)
+        color, point = _prompt(target_color, target_prompt)
+        target = None if target_xyz_pelvis is None else np.asarray(target_xyz_pelvis, float).reshape(3)
+        if target is not None and not np.isfinite(target).all():
+            raise ValueError("Non-finite wrist target")
+        limit, steps = min(.03, max_step_m), min(3, max_steps)
+        report = dict(ok=False, aligned=False, steps_taken=0, initial_err_px=None,
+                      final_err_px=None, applied_nudges_m=[], used_fallback=False, observations=[])
+        last_stamp = None
+        for i in range(steps + 1):
+            state = self._state()
+            frames = self.cameras.get_latest()
+            image = frames.get(side + "_wrist_bgr")
+            stamp = frames.get("timestamp")
+            if (image is None or image.shape != (480, 640, 3)
+                    or frames.get("age_s", 0) > cfg["max_frame_age_s"]
+                    or (last_stamp is not None and stamp == last_stamp)):
+                return dict(report, error="Missing, stale or invalid wrist frame")
+            last_stamp = stamp
+            palm, origin, rotation, focal = self.kin.wrist_projection(
+                side, state["body_q"], state["base_quat"])
+            if not np.array_equal(palm, clamp_palm(side, palm, self.safety, floor)):
+                return dict(report, error="Palm outside workspace or below table clearance")
+            anchor, depth = _project(palm, origin, rotation, focal)
+            override = cfg["anchor_px"].get(side)
+            if override is not None:
+                _pixel(override)
+                anchor = np.array(override, float)
+            projected = None
+            try:
+                if target is not None:
+                    projected, depth = _project(target, origin, rotation, focal)
+                seed = _pixel(point) if point is not None else None
+                if projected is not None:
+                    # The center can be just beyond the border while the
+                    # object remains visible. A color match is still required.
+                    clipped = np.clip(projected, [0, 0], [639, 479])
+                    if not color or np.linalg.norm(projected - clipped) > tol_px:
+                        seed = _pixel(projected)
+                    else:
+                        seed = _pixel(clipped)
+                if not color and seed is None:
+                    raise ValueError("Provide a wrist color, prompt or 3D target")
+                mask = None
+                if backend == "sam2_tiny" or (backend == "auto" and not color):
+                    if seed is None:
+                        ys, xs = np.where(_color_mask(image, color, None))
+                        seed = _pixel([xs.mean(), ys.mean()])
+                    mask = self.perception.wrist_mask(image, seed, self._cancel)
+                used = "sam2_tiny"
+                if mask is None:
+                    mask = _color_mask(image, color, seed)
+                    used = "color"
+                    report["used_fallback"] = True
+                ys, xs = np.where(mask)
+                if len(xs) < 120:
+                    raise ValueError("Insufficient wrist segmentation")
+            except ValueError as exc:
+                return dict(report, error=str(exc))
+            uv = np.array([xs.mean(), ys.mean()])
+            # A cylinder extending beyond BOTH borders has no observable
+            # center along its axis. Keep the 3D prior for that coordinate.
+            unobservable = []
+            for axis, pixels in enumerate((xs, ys)):
+                if pixels.min() == 0 and pixels.max() == image.shape[1-axis] - 1:
+                    unobservable.append(axis)
+                    uv[axis] = projected[axis] if projected is not None else anchor[axis]
+            if len(unobservable) == 2:
+                return dict(report, error="Wrist target spans both image axes")
+            err = uv - anchor
+            norm = float(np.linalg.norm(err))
+            depth = float(np.clip(depth, .06, .25))
+            report["observations"].append(dict(uv=uv.tolist(), reference_px=anchor.tolist(),
+                                                clipped_axes=unobservable,
+                                                error_px=err.tolist(), depth_m=depth, backend=used))
+            if not i:
+                report["initial_err_px"] = norm
+            report["final_err_px"] = norm
+            if norm <= tol_px:
+                return dict(report, ok=True, aligned=True)
+            if i == steps:
+                break
+            # For fixed orientation and optical depth Z, translating the
+            # camera by t changes uv by -(f/Z) R[:, :2]^T t.
+            delta = rotation[:, :2] @ err * (depth / focal)
+            delta = clamp_palm(side, palm + np.clip(delta, -limit, limit), self.safety, floor) - palm
+            if np.max(np.abs(delta)) > limit + 1e-9 or np.linalg.norm(delta) < 1e-6:
+                return dict(report, error="Wrist correction blocked by workspace or table")
+            self._state()
+            move = self.nudge_hand(side, *delta, min_z_pelvis=floor, relative_to_command=True)
+            if not move.get("ok"):
+                return dict(report, error=move.get("error", "Wrist nudge failed"))
+            report["applied_nudges_m"].append(move.get("command_delta_m", delta.tolist()))
+            report["steps_taken"] += 1
+            if point is not None:
+                point = anchor
+        return dict(report, error="Wrist alignment did not converge")

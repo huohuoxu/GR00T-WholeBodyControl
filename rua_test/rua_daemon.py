@@ -9,6 +9,7 @@ SONIC C++ whole-body control (`g1_deploy_onnx_ref --input-type zmq_manager`), Mu
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor, wait
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import math
@@ -32,7 +33,7 @@ if str(REPO_ROOT) not in sys.path:
 
 from rua_test.skills.perception_worker import PerceptionWorker
 from rua_test.core.camera_client import UnifiedCameraClient
-from rua_test.core.hand_client import UnifiedHandClient, primitive_snapshot
+from rua_test.core.hand_client import UnifiedHandClient, primitive_snapshot, run_hand_call
 from rua_test.core.kinematics_ik import G1KinematicsIK, clamp_palm, trajectory_duration
 from rua_test.skills import COMMANDS, ManipulationSkills
 from rua_test.core.sonic_zmq_bridge import DEFAULT_UPPER17_MUJOCO, SonicZmqBridge, wrap_angle
@@ -99,6 +100,7 @@ class RuaControllerDaemon(ManipulationSkills):
 
         self._lock = threading.Lock()
         self._cancel = threading.Event()
+        self._hand_commands = ThreadPoolExecutor(1, thread_name_prefix="hand-rpc")
         self._segments = []
         self.engaged = False
         self._was_sonic_connected = False
@@ -142,6 +144,18 @@ class RuaControllerDaemon(ManipulationSkills):
         if self.enable_hud:
             self._hud_thread = threading.Thread(target=self._opencv_hud_loop, daemon=True)
             self._hud_thread.start()
+
+    def _hand_call(self, method, *args, **kwargs):
+        """An unresponsive hand transport must not hold the HTTP motion lock."""
+        cancel = self._cancel
+        if not hasattr(self, "_hand_commands"):
+            return run_hand_call(cancel, method, *args, **kwargs)
+        job = self._hand_commands.submit(run_hand_call, cancel, method, *args, **kwargs)
+        while not cancel.is_set():
+            if wait([job], timeout=.01).done:
+                return job.result()
+        job.cancel()
+        raise InterruptedError("Hand motion cancelled")
 
     def _hand_poll_loop(self) -> None:
         while self._running:
@@ -319,6 +333,7 @@ class RuaControllerDaemon(ManipulationSkills):
 
     def engage(self) -> Dict[str, Any]:
         with self._lock:
+            self._wait()
             self.upper_active = False
             self.loco_mode = 0
             self.move_body_xy[:] = 0.0
@@ -329,17 +344,19 @@ class RuaControllerDaemon(ManipulationSkills):
 
         # Send start=True command to transition SONIC from WAIT_FOR_CONTROL -> CONTROL
         for _ in range(3):
+            self._wait()
             self.sonic.send_command(start=True, stop=False, planner=True)
-            time.sleep(0.08)
+            self._wait(0.08)
 
         # Wait up to 0.6s for SONIC's g1_debug telemetry (5557) to come online after entering CONTROL
         rstate = self.sonic.get_robot_state()
         t_wait = time.time() + 0.6
         while not rstate["connected"] and time.time() < t_wait:
-            time.sleep(0.04)
+            self._wait(0.04)
             rstate = self.sonic.get_robot_state()
 
         with self._lock:
+            self._wait()
             cur_ub = rstate["body_q"][12:29].copy() if rstate["connected"] else DEFAULT_UPPER17_MUJOCO.copy()
             self.ub_q_cur = cur_ub.copy()
             self.ub_q_start = cur_ub.copy()
@@ -351,29 +368,44 @@ class RuaControllerDaemon(ManipulationSkills):
             self.target_heading_rad = rstate["yaw_rel_init_rad"] if rstate["connected"] else 0.0
             self.action_banner = "ENGAGED (SONIC 50Hz Planner IDLE)"
 
-        time.sleep(self.ub_dur + .1)  # Let upright DEFAULT_UPPER17 posture settle
+        self._wait(self.ub_dur + .1)  # Let upright DEFAULT_UPPER17 posture settle
         if self.mode == "sim":
             try:
-                self.hands.set_sim_elastic_band(False)
+                self._hand_call(self.hands.set_sim_elastic_band, False)
             except Exception:
                 pass
-            time.sleep(1.0)
+            self._wait(1.0)
         return self.get_full_status()
 
-    def soft_stop(self) -> Dict[str, Any]:
-        self._cancel.set()
-        rstate = self.sonic.get_robot_state()
+    def abort(self) -> dict:
+        start = time.perf_counter()
+        # Serialize cancellation with admitting a new motion. Only local
+        # planner data and the latest cached SONIC packet are needed.
         with self._lock:
+            self._cancel.set()
+            rstate = self.sonic.get_robot_state()
             self.loco_mode = 0
-            self.move_body_xy[:] = 0.0
-            self.loco_speed = -1.0
-            self.loco_EndTime = 0.0
+            self.move_body_xy[:] = 0.
+            self.loco_speed = self.squat_height = -1.
+            self.loco_EndTime = 0.
             self._segments.clear()
-            if rstate["connected"] and self.upper_active:
-                self.ub_q_goal = rstate["body_q"][12:29].copy()
-                self.ub_q_start = self.ub_q_goal.copy()
-                self.ub_dur = 0.0
-            self.action_banner = "SOFT STOP (holding IDLE)"
+            self.ub_dur = 0.
+            if rstate["connected"]:
+                self.ub_q_cur = np.array(rstate["body_q"][12:29], float)
+                self.target_heading_rad = rstate["yaw_rel_init_rad"]
+                self.upper_active = self.engaged
+            self.ub_q_goal = self.ub_q_cur.copy()
+            self.ub_q_start = self.ub_q_cur.copy()
+            self.ub_v_cur[:] = 0.
+            self.action_banner = "ABORTED (holding IDLE)"
+            state = dict(engaged=self.engaged, sonic_connected=rstate["connected"],
+                         loco_mode=self.loco_mode, upper_body_q_rad=self.ub_q_cur.tolist(),
+                         upper_body_override_active=self.upper_active)
+        return dict(ok=True, aborted=True, state=state,
+                    abort_latency_ms=(time.perf_counter() - start) * 1000.)
+
+    def soft_stop(self) -> Dict[str, Any]:
+        self.abort()
         return self.get_full_status()
 
     def detect_color_blobs_3d(
@@ -516,12 +548,19 @@ class RuaControllerDaemon(ManipulationSkills):
         dur = float(np.clip(duration_s, 0.1, max_dur))
         mag = math.hypot(vx, vy)
         if mag < 1e-3:
-            return self.soft_stop()
+            with self._lock:
+                self._wait()
+                self.loco_mode = 0
+                self.move_body_xy[:] = 0.
+                self.loco_speed = -1.
+                self.loco_EndTime = 0.
+            return self.get_full_status()
 
         spd = min(mag, max_spd)
         dir_xy = np.array([vx / mag, vy / mag], dtype=np.float64)
 
         with self._lock:
+            self._wait()
             # Release upper-body lock during locomotion unless explicitly holding an object,
             # or keep active if upper_active is already True!
             self.loco_mode = 1  # slowWalk (most stable for tabletop approach!)
@@ -530,7 +569,7 @@ class RuaControllerDaemon(ManipulationSkills):
             self.loco_EndTime = time.time() + dur
             self.action_banner = f"WALK dir=({dir_xy[0]:+.2f},{dir_xy[1]:+.2f}) spd={spd:.2f}m/s dur={dur:.2f}s"
 
-        time.sleep(dur + 0.75)  # Wait for walk + automatic IDLE settle
+        self._wait(dur + 0.75)  # Wait for walk + automatic IDLE settle
         return self.get_full_status()
 
     def turn(self, delta_deg: float) -> Dict[str, Any]:
@@ -543,6 +582,7 @@ class RuaControllerDaemon(ManipulationSkills):
         step_dt = 0.08
 
         with self._lock:
+            self._wait()
             start_h = self.target_heading_rad
             self.loco_mode = 1  # slowWalk with zero movement enables smooth in-place turn
             self.move_body_xy[:] = 0.0
@@ -552,21 +592,22 @@ class RuaControllerDaemon(ManipulationSkills):
 
         for i in range(1, steps + 1):
             with self._lock:
-                if self._cancel.is_set():
-                    break
+                self._wait()
                 self.target_heading_rad = wrap_angle(start_h + delta_rad * (i / steps))
-            time.sleep(step_dt)
+            self._wait(step_dt)
 
         with self._lock:
+            self._wait()
             self.loco_mode = 0
             self.action_banner = f"IDLE (turned {clamped_deg:+.1f} deg)"
-        time.sleep(0.5)
+        self._wait(0.5)
         return self.get_full_status()
 
     def squat(self, height_m: Optional[float] = None) -> Dict[str, Any]:
         if not self.engaged:
             self.engage()
         with self._lock:
+            self._wait()
             if height_m is None or height_m < 0:
                 self.loco_mode = 0
                 self.squat_height = -1.0
@@ -576,14 +617,15 @@ class RuaControllerDaemon(ManipulationSkills):
                 self.loco_mode = 4
                 self.squat_height = h
                 self.action_banner = f"SQUAT height={h:.2f}m"
-        time.sleep(1.0)
+        self._wait(1.0)
         return self.get_full_status()
 
     def _schedule_upper_body(self, q_goal_mj17: np.ndarray, duration_s: float, banner: str) -> None:
         rstate = self.sonic.get_robot_state()
         goals = np.atleast_2d(q_goal_mj17)
         with self._lock:
-            if self._cancel.is_set() or not rstate["connected"]:
+            self._wait()
+            if not rstate["connected"]:
                 raise RuntimeError("Arm movement cancelled or disconnected")
             start = self.ub_q_cur.copy() if self.upper_active else rstate["body_q"][12:].copy()
             # Apply the minimum duration to the whole move. Independently
@@ -605,14 +647,14 @@ class RuaControllerDaemon(ManipulationSkills):
             self.ub_t0 = time.time()
             self.upper_active = True
             self.action_banner = banner
-        if self._cancel.wait(total + .20):
-            raise RuntimeError("Arm movement cancelled")
+        self._wait(total + .20)
 
     def look(self, waist_pitch_rad: float = 0.0, waist_yaw_rad: float = 0.0, duration_s: float = 1.2) -> Dict[str, Any]:
         if not self.engaged:
             self.engage()
         rstate = self.sonic.get_robot_state()
         with self._lock:
+            self._wait()
             q_ub = self.ub_q_goal.copy() if self.upper_active else (
                 rstate["body_q"][12:29].copy() if rstate["connected"] else DEFAULT_UPPER17_MUJOCO.copy()
             )
@@ -628,6 +670,7 @@ class RuaControllerDaemon(ManipulationSkills):
         state = self._state()
         seed = state["body_q"].copy()
         with self._lock:
+            self._wait()
             if self.upper_active:
                 seed[12:] = self.ub_q_cur
         return seed, state["base_quat"]
@@ -647,9 +690,10 @@ class RuaControllerDaemon(ManipulationSkills):
         count = max(2, math.ceil(np.linalg.norm(goal - start) / .025)) if linear else 1
         path = []
         for point in np.linspace(start, goal, count + 1)[1:]:
+            self._wait()
             ik = self.kin.solve_arm_ik(
                 side, point, seed, quat, grasp_style, rpy, use_palm_center, allow_waist,
-                palm_mode=palm_mode, target_rot=target_rot, min_z_pelvis=min_z_pelvis)
+                palm_mode=palm_mode, target_rot=target_rot, min_z_pelvis=min_z_pelvis, cancel=self._cancel)
             joints = ik.pop("upper_body_mj17")
             error = ik["error"] or self.kin.check_path(seed, quat, joints, [side], min_z_pelvis)
             if error:
@@ -669,7 +713,7 @@ class RuaControllerDaemon(ManipulationSkills):
         ik = self.kin.solve_bimanual_ik(
             left_xyz, right_xyz, seed, quat, grasp_style, left_rpy, right_rpy,
             use_palm_center, allow_waist, palm_mode=palm_mode, left_rot=left_rot,
-            right_rot=right_rot, min_z_pelvis=min_z_pelvis)
+            right_rot=right_rot, min_z_pelvis=min_z_pelvis, cancel=self._cancel)
         joints = ik.pop("upper_body_mj17")
         error = ik["error"] or self.kin.check_path(seed, quat, joints, ("left", "right"), min_z_pelvis)
         if error:
@@ -684,6 +728,7 @@ class RuaControllerDaemon(ManipulationSkills):
         self._schedule_upper_body(DEFAULT_UPPER17_MUJOCO.copy(), duration_s, "HOME_ARMS")
         if release_override:
             with self._lock:
+                self._wait()
                 self.upper_active = False
                 self.action_banner = "IDLE (upper body released to planner)"
         return self.get_full_status()
@@ -696,17 +741,18 @@ class RuaControllerDaemon(ManipulationSkills):
         speed: int = 350,
     ) -> Dict[str, Any]:
         with self._lock:
+            self._wait()
             self.action_banner = f"HAND {side} -> {preset if preset else pos_1000}"
         if preset:
-            st = self.hands.set_preset(side=side, preset=preset, speed_1000=speed)
+            st = self._hand_call(self.hands.set_preset, side=side, preset=preset, speed_1000=speed)
         elif pos_1000 is not None:
             l_p = pos_1000 if side in ("left", "both") else None
             r_p = pos_1000 if side in ("right", "both") else None
-            st = self.hands.set_positions_1000(left_1000=l_p, right_1000=r_p, speed_1000=speed)
+            st = self._hand_call(self.hands.set_positions_1000, left_1000=l_p, right_1000=r_p, speed_1000=speed)
         else:
             return {"ok": False, "error": "Provide preset or pos_1000"}
-        time.sleep(0.35)
-        st = self.hands.get_state()
+        self._wait(0.35)
+        st = self._hand_call(self.hands.get_state)
         with self._hand_lock:
             self._cached_hand_state = st
         return {"ok": True, "hands": st}
@@ -721,17 +767,17 @@ class RuaControllerDaemon(ManipulationSkills):
             force_scale=float(body.get("force_scale", 1.0)),
         )
         if "left" in body or "right" in body:
-            result = self.hands.set_primitives_batch(body.get("left"), body.get("right"), **options)
+            result = self._hand_call(self.hands.set_primitives_batch, body.get("left"), body.get("right"), **options)
         else:
-            result = self.hands.set_primitive(
+            result = self._hand_call(self.hands.set_primitive,
                 side=str(body.get("side", "both")),
                 primitive=str(body.get("primitive", "open")),
                 progress=float(body.get("progress", 0.0)),
                 **options,
             )
         if wait:
-            time.sleep(min(wait, 5.0))
-            state = self.hands.get_state()
+            self._wait(min(wait, 5.0))
+            state = self._hand_call(self.hands.get_state)
             with self._hand_lock:
                 self._cached_hand_state = state
             result.update(primitive_snapshot(state))
@@ -745,13 +791,14 @@ class RuaControllerDaemon(ManipulationSkills):
             else float(tg["sim_force_thresh_N"] if self.mode == "sim" else tg["real_force_thresh_raw"])
         )
         with self._lock:
+            self._wait()
             self.action_banner = f"GRASP_TACTILE {side} ({style}, thresh={thresh})"
         extra_close = int(
             tg.get("sim_extra_close_1000", 260)
             if self.mode == "sim"
             else tg.get("real_extra_close_1000", 80)
         )
-        res = self.hands.grasp_tactile(
+        res = self._hand_call(self.hands.grasp_tactile,
             side=side,
             style=style,
             force_thresh=thresh,
@@ -759,11 +806,14 @@ class RuaControllerDaemon(ManipulationSkills):
             extra_squeeze_1000=extra_close,
         )
         with self._lock:
+            self._wait()
             self.action_banner = f"GRASP_TACTILE {side}: {'GRASPED' if res['grasped'] else 'NO_OBJECT'}"
         return res
 
     def shutdown(self) -> None:
         self._running = False
+        self._cancel.set()
+        self._hand_commands.shutdown(cancel_futures=True)
         self.cameras.close()
         self.hands.close()
         self.sonic.close()
@@ -772,12 +822,26 @@ class RuaControllerDaemon(ManipulationSkills):
 
 def make_http_handler(daemon: RuaControllerDaemon):
     motion_lock = threading.Lock()
+    if not hasattr(daemon, "_cancel"):
+        daemon._cancel = threading.Event()
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, fmt: str, *args: Any) -> None:
             pass  # Keep daemon stdout clean
 
+        _owns_motion = False
+
+        def _finish_motion(self):
+            with daemon._lock:
+                cancelled = daemon._cancel.is_set()
+                self._owns_motion = False
+                motion_lock.release()
+                return cancelled
+
         def _send_json(self, obj: Dict[str, Any], code: int = 200) -> None:
+            if self._owns_motion and self._finish_motion():
+                obj = dict(ok=False, aborted=True, error_code="ABORTED", error="Motion aborted")
+                code = 200
             raw = json.dumps(obj, ensure_ascii=False).encode("utf-8")
             self.send_response(code)
             self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -808,23 +872,33 @@ def make_http_handler(daemon: RuaControllerDaemon):
                 self._send_json({"ok": False, "error": f"Unknown endpoint {self.path}"}, 404)
 
         def do_POST(self) -> None:
-            if self.path in ("/stop", "/observe", "/locate_3d", "/segment_preview",
-                             "/perception/unload", "/pixel_to_3d"):
-                return self._dispatch()
-            if not motion_lock.acquire(blocking=False):
-                self._send_json({"ok": False, "error": "Another movement is in progress"}, 409)
-                return
-            try:
-                if hasattr(daemon, "_cancel"):
-                    daemon._cancel.clear()
-                self._dispatch()
-            finally:
-                motion_lock.release()
-
-        def _dispatch(self):
             try:
                 length = int(self.headers.get("Content-Length", "0"))
-                body = json.loads(self.rfile.read(length).decode("utf-8")) if length > 0 else {}
+                body = json.loads(self.rfile.read(length)) if length > 0 else {}
+                if not isinstance(body, dict) or any(k.startswith("_") for k in body):
+                    raise ValueError("Expected a JSON object with public arguments")
+            except ValueError as exc:
+                return self._send_json(dict(ok=False, error=str(exc)), 400)
+            if self.path == "/abort":
+                return self._send_json(daemon.abort())
+            if self.path in ("/stop", "/observe", "/locate_3d", "/segment_preview",
+                             "/perception/unload", "/pixel_to_3d"):
+                return self._dispatch(body)
+            with daemon._lock:
+                self._owns_motion = motion_lock.acquire(blocking=False)
+                if self._owns_motion and daemon._cancel.is_set():
+                    # Old RPCs retain the cancelled token even after a resume.
+                    daemon._cancel = threading.Event()
+            if not self._owns_motion:
+                return self._send_json({"ok": False, "error": "Another movement is in progress"}, 409)
+            try:
+                self._dispatch(body)
+            finally:
+                if self._owns_motion:
+                    self._finish_motion()
+
+        def _dispatch(self, body):
+            try:
                 if self.path.removeprefix("/") in COMMANDS:
                     self._send_json(getattr(daemon, self.path[1:])(**body))
                 elif self.path == "/engage":

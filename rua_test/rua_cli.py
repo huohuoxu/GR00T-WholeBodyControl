@@ -87,6 +87,30 @@ def main() -> None:
     pick.add_argument("--primitive", default="auto")
     pick.add_argument("--lift-m", type=float, default=.14)
     pick.add_argument("--force-scale", type=float, default=1.)
+    pick.add_argument("--enable-fk-trim", action=argparse.BooleanOptionalAction)
+    pick.add_argument("--enable-wrist-align", action=argparse.BooleanOptionalAction)
+    skills["abort"] = sub.add_parser("abort", help="Freeze measured posture and interrupt active motion")
+    for name in ("wrist_align", "verify_grasp", "safe_recover"):
+        cmd = skills[name] = sub.add_parser(name)
+        cmd.add_argument("--side", choices=("left", "right"), required=True)
+    wrist = skills["wrist_align"]
+    for cmd in (wrist, pick):
+        cmd.add_argument("--target-color", "--color")
+        cmd.add_argument("--target-prompt", "--prompt")
+        cmd.add_argument("--backend", choices=("auto", "sam2_tiny", "color", "fallback"), default="auto")
+    wrist.add_argument("--target-xyz-pelvis", "--xyz", type=float, nargs=3)
+    wrist.add_argument("--table-z", type=float)
+    wrist.add_argument("--max-steps", type=int, default=3)
+    wrist.add_argument("--max-step-m", type=float, default=.03)
+    wrist.add_argument("--tol-px", type=float, default=28.)
+    verify = skills["verify_grasp"]
+    verify.add_argument("--primitive")
+    verify.add_argument("--test-lift-m", type=float, default=.05)
+    verify.add_argument("--hold-check-s", type=float, default=.35)
+    recover = skills["safe_recover"]
+    recover.add_argument("--retract-z-m", type=float, default=.10)
+    recover.add_argument("--retract-x-m", type=float, default=-.06)
+    recover.add_argument("--go-home", action="store_true")
     place = skills["place_on"]
     place.add_argument("--xyz", "--target-xyz", dest="target_xyz", type=float, nargs=3, required=True)
     place.add_argument("--hover-m", type=float, default=.10)

@@ -219,6 +219,29 @@ python rua_test/rua_cli.py push_along --side right --axis 1 0 0 --distance .08 -
 
 `/move_arm` 与 `/move_bimanual` 支持 `min_z_pelvis` 和 `palm_mode`，可选 `side_envelope`、`top_angled`、`front_hook`、`custom_rot`。自定义旋转使用腕部坐标系到 pelvis_level 的 3×3 旋转矩阵（+X 指向指尖，+Z 指向拇指），单臂用 `target_rot`，双臂用 `left_rot` 和 `right_rot`。CLI 对应选项为 `--palm-mode` 与 `--min-z-pelvis`，自定义方向可用 `--rpy` 或双臂各自的 RPY 参数。IK 对目标限幅，要求位置残差小于 1 cm、方向误差小于 0.15 rad。腰部辅助时，另一侧肩肘可小幅补偿以保持掌心在工作空间内。下发前采样检查掌心高度、工作空间与双掌间距（至少 12 cm）。余弦轨迹按峰值速度自动延长，每关节指令不超过 1.2 rad/s。掌心检查无法覆盖所有手指、障碍物或实测跟踪误差。
 
+### 腕部对准、验抓与中断
+
+`pick_object` 默认启用 FK 补偿。实测抓取点偏差超过 12 mm 时，`approach.fk_trim` 记录一次补偿，每轴最多 35 mm。补偿叠加到原指令上，后续抬升保留调整后的抓取偏移。腕部对准默认关闭，开启后只有对准成功才会闭手。以下命令为独立示例，已抓取时不要重复对准。
+
+```bash
+python rua_test/rua_cli.py pick_object --side left --xyz .455 .105 .022 --primitive p1 --table-z -.073 --enable-fk-trim --enable-wrist-align --target-color blue
+python rua_test/rua_cli.py wrist_align --side left --color blue --xyz .455 .105 .022 --table-z -.073
+python rua_test/rua_cli.py verify_grasp --side left --primitive p1 --test-lift-m 0 --hold-check-s .35
+python rua_test/rua_cli.py abort
+python rua_test/rua_cli.py safe_recover --side left --retract-z-m .10 --retract-x-m -.06
+```
+
+| POST 路径 | 参数与行为 |
+| --- | --- |
+| `/wrist_align` | `side`、`target_color`、`target_prompt`（含颜色的短语或 HTTP 像素点数组）、`target_xyz_pelvis`、`table_z`、`backend`。默认 `auto` 在指定颜色时使用轮廓，否则尝试 SAM 2.1 Tiny，失败回退到颜色分割。可指定 `sam2_tiny` 或 `fallback`。 |
+| `/verify_grasp` | `side`、可选 `primitive`、`test_lift_m`（默认 0.05，0 表示原地）、`hold_check_s`（默认 0.35）。只有初始握持成立才试提。抓取流程在 `verify_hold` 原地复核，保留提起前的接触基线。 |
+| `/safe_recover` | 确认松手安全后显式调用。所选手执行 P0，先上抬 `retract_z_m` 再后退 `retract_x_m`，受工作空间约束。`go_home=true` 最后让双臂回位。 |
+| `/abort` | 在另一终端发送空 JSON 对象即可绕过动作锁。清空轨迹，按实测关节值冻结上身，切到 IDLE，保持 50 Hz 发布。返回 `aborted`、`abort_latency_ms` 和精简的 `state`。被打断的请求返回 `ok=false`、`aborted=true`、`error_code=ABORTED`。请求退出后下一条动作自动恢复。不会自动松手，已发送的手指指令和力控保持可能继续执行。 |
+
+腕部图像为 640×480。用实时 `cam_xmat` 将 MuJoCo 的右、上、后转换为光学坐标的右、下、前。按相机视场角投影 Revo2 抓取中心，默认参考点左手约 (340.31, 122.85)，右手约 (298.69, 122.85)。可在 `config.yaml` 的 `wrist_servo.anchor_px` 按侧覆盖。物体横跨两侧边界时，该轴优先使用三维投影，无三维先验时跳过该轴。深度限于 6–25 cm。必须按当前骨盆坐标更新桌面高度，配置默认值仅适用于基准台面。每次最多 3 步，每轴最多 3 cm，默认容差 28 px。检查 `aligned`、`steps_taken`、`initial_err_px`、`final_err_px`、`observations`、`applied_nudges_m` 和 `used_fallback`。
+
+验抓使用原语接触阈值和持续 FORCE_HOLD。通常要求拇指与对指持续接触，P4 要求拇指和食指，P5 要求至少两根非拇指手指。空合阈值和采样周期见 `grasp_verify`。返回 `GRASPED`、`EMPTY_GRASP`、`PARTIAL_CONTACT` 或 `SLIPPED`，附带接触、关节、滑移与刚度信息。`recovery_hint` 和 `suggested_nudge_m` 仅供决策，失败后请检查 `failed_stage` 和 `stages`，确认周围净空再恢复。
+
 ### 主机 GPU 冒烟测试
 
 在全新场景、相机出图、SONIC 等待控制、守护进程已启动后，运行以下脚本。脚本自行调用 `engage`，只接受仿真模式。
@@ -227,4 +250,4 @@ python rua_test/rua_cli.py push_along --side right --axis 1 0 0 --distance .08 -
 /home/xuk/miniconda3/envs/sonic/bin/python rua_test/tests/run_sim_e2e_smoke.py
 ```
 
-脚本在 `engage` 后等待 1.5 秒，再从 RGB-D 定位蓝瓶和紫盘，按需步行并重新定位，执行抓取、提起和放置。它持续监测 IMU 倾角、关节值和数据时效，并检查触觉保持、FK 抬升量、松手状态及蓝瓶与托盘的相对位置。失败时请求软停止并以非零状态退出。可加 `--backend fallback` 单独检查 CPU 深度分割路径。
+脚本在 `engage` 后等待 1.5 秒，再从 RGB-D 定位蓝瓶和紫盘，按需步行并重新定位，启用 FK 补偿和腕部对准，执行抓取、提起、原地验抓和放置。它持续监测 IMU 倾角、关节值和数据时效，并检查触觉保持、FK 抬升量、松手状态及蓝瓶与托盘的相对位置。失败时请求 `/abort`并以非零状态退出。可加 `--backend fallback` 单独检查 CPU 深度分割路径。

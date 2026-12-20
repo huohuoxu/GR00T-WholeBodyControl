@@ -7,11 +7,15 @@ import time
 import numpy as np
 import yaml
 
-from g1_edu_u8.revo2_hand.primitives import PRIMITIVE_SPECS, resolve_primitive_name
+from g1_edu_u8.revo2_hand.primitives import resolve_primitive_name
 from rua_test.core.kinematics_ik import REPO_ROOT, clamp_palm, palm_bounds
 from rua_test.core.sonic_zmq_bridge import wrap_angle
 
-COMMANDS = ("walk_to_reach", "nudge_hand", "pick_object", "place_on", "pull_along", "push_along")
+from .visual_servo import VisualServo
+from .tactile_verify import TactileVerify, _grasped, _opposed, _verdict
+
+COMMANDS = ("walk_to_reach", "nudge_hand", "pick_object", "place_on", "pull_along", "push_along",
+            "wrist_align", "verify_grasp", "safe_recover")
 
 
 def _xyz(value):
@@ -59,8 +63,12 @@ def compute_pregrasp_pose(side, obj_3d, primitive="auto", cfg=None, *, lift_m=.1
                 palm_mode=mode, resolved_primitive=name, min_z_pelvis=floor)
 
 
-class ManipulationSkills:
+class ManipulationSkills(VisualServo, TactileVerify):
     """Atomic skills using the daemon's bounded arm planner, SONIC and hand clients."""
+
+    def _wait(self, seconds=0.):
+        if self._cancel.wait(seconds):
+            raise InterruptedError("Motion cancelled")
 
     def _state(self):
         st = self.sonic.get_robot_state()
@@ -78,6 +86,15 @@ class ManipulationSkills:
         target = _xyz(target_xyz_pelvis).copy()
         side = ("left" if target[1] >= 0 else "right") if preferred_arm == "auto" else preferred_arm
         low, high = palm_bounds(side, self.safety)
+        x_max = self.safety.get("comfortable_x_max_m", .46)
+        inset = self.safety.get("comfortable_y_inset_m", .04)
+        if not (math.isfinite(x_max) and x_max > low[0] and 0 <= inset < (high[1] - low[1]) / 2):
+            raise ValueError("Invalid comfortable reach bounds")
+        high[0] = min(high[0], x_max)
+        low[1] += inset
+        high[1] -= inset
+        # Aim slightly off center so the chosen shoulder faces the object.
+        aim = np.clip([.38, .16 if side == "left" else -.16], low[:2], high[:2])
         if not isinstance(max_steps, int) or max_steps < 0:
             raise ValueError("max_steps must be a non-negative integer")
         steps = []
@@ -88,22 +105,20 @@ class ManipulationSkills:
             inside = bool((target >= low).all() and (target <= high).all())
             reachable = inside and any(
                 self.kin.solve_arm_ik(side, target, state["body_q"], state["base_quat"],
-                                      allow_waist=True, palm_mode=mode)["ok"]
+                                      allow_waist=True, palm_mode=mode, cancel=self._cancel)["ok"]
                 for mode in ("side_envelope", "top_angled")
             )
             if reachable or not height_ok or len(steps) == max_steps:
                 break
-            # Aim slightly off center so the chosen shoulder faces the object.
-            y = .16 if side == "left" else -.16
             bearing = math.atan2(target[1], target[0])
-            turn = wrap_angle(bearing - math.atan2(y, .38))
+            turn = wrap_angle(bearing - math.atan2(aim[1], aim[0]))
             if abs(turn) > math.radians(35):
                 limit = min(self.safety["max_turn_step_deg"], 60.)
                 deg = float(np.clip(math.degrees(turn), -limit, limit))
                 result = self.turn(delta_deg=deg)
                 steps.append(dict(turn_deg=deg))
             else:
-                delta = target[:2] - [.38, y]
+                delta = target[:2] - aim
                 dist = float(np.linalg.norm(delta))
                 if dist < .01:
                     break
@@ -127,13 +142,50 @@ class ManipulationSkills:
                     height_in_workspace=height_ok, target_xyz_pelvis=target.tolist(), estimated=bool(steps)),
                     error=None if reachable else "Target outside IK reach after bounded approach")
 
-    def nudge_hand(self, side, dx=0., dy=0., dz=0., duration_s=.8):
-        start, rot = self._palm(side)
-        goal = clamp_palm(side, start + np.clip(_xyz([dx, dy, dz]), -.08, .08), self.safety)
+    def _commanded_palm(self, side):
+        seed, quat = self._arm_seed()
+        fk = self.kin.get_fk_summary(seed, quat)
+        return np.array(fk[side + "_palm_xyz"]), fk[side + "_wrist_rot"]
+
+    def nudge_hand(self, side, dx=0., dy=0., dz=0., duration_s=.8, *,
+                   min_z_pelvis=None, relative_to_command=False):
+        start, rot = self._commanded_palm(side) if relative_to_command else self._palm(side)
+        delta = np.clip(_xyz([dx, dy, dz]), -.08, .08)
+        goal = clamp_palm(side, start + delta, self.safety, min_z_pelvis)
         if np.max(np.abs(goal - start)) > .0800001:
             raise ValueError("Palm too far outside workspace for one nudge")
-        return self.move_arm(side, xyz=goal, palm_mode="custom_rot", target_rot=rot,
-                             duration_s=duration_s, linear=True, allow_waist=True)
+        if relative_to_command and np.any(abs(goal - start) > abs(delta) + 1e-7):
+            raise ValueError("Command outside correction bounds")
+        result = self.move_arm(side, xyz=goal, palm_mode="custom_rot", target_rot=rot,
+                               duration_s=duration_s, linear=True, allow_waist=True,
+                               min_z_pelvis=min_z_pelvis)
+        return dict(result, command_delta_m=(goal - start).tolist())
+
+    def _fk_trim(self, side, grasp, floor):
+        measured, _ = self._palm(side)
+        error = grasp - measured
+        info = dict(error_m=error.tolist(), measured_xyz=measured.tolist())
+        if np.linalg.norm(error) <= .012:
+            return dict(info, ok=True, applied=False)
+        # Integrate the residual into the setpoint. A measured-relative
+        # nudge here would simply resend the original grasp command.
+        start, rot = self._commanded_palm(side)
+        low, high = palm_bounds(side, self.safety, floor)
+        if (start < low).any() or (start > high).any() or (high - low <= .002).any():
+            return dict(info, ok=True, applied=False, reason="No workspace for FK trim")
+        goal = np.clip(start + np.clip(error, -.035, .035), low + .001, high - .001)
+        delta = goal - start
+        if np.dot(delta, error) <= 0:
+            return dict(info, ok=True, applied=False, reason="FK trim blocked by workspace")
+        # move_arm checks IK and clearance for the entire path before scheduling it.
+        # Halve the feasible displacement after clipping, so the retry is distinct.
+        for scale in (1., .5):
+            move = self.move_arm(side, xyz=start + scale * delta, palm_mode="custom_rot",
+                                 target_rot=rot, duration_s=.8, linear=True, allow_waist=True,
+                                 min_z_pelvis=floor)
+            if move["ok"] or move.get("error") != "Unreachable position or orientation":
+                return dict(move, **info, applied=move["ok"], command_delta_m=(scale * delta).tolist())
+        return dict(info, ok=True, applied=False, reason=move["error"])
 
     def _along(self, side, axis_xyz, distance_m, duration_s):
         start, rot = self._palm(side)
@@ -163,25 +215,22 @@ class ManipulationSkills:
 
     def _tactile(self, side, primitive, timeout):
         deadline = time.monotonic() + timeout
-        consecutive = 0
+        window = []
         while True:
-            self._state()
-            state = self.hands.get_state()
-            status = state["primitive_status"][side]
-            touch = state.get(side + "_touch_net", status.get("net_normal", []))
-            holding = (status["stage"] == "FORCE_HOLD" and
-                       max(touch, default=0) >= .4 * PRIMITIVE_SPECS[primitive]["contact_thresh"])
-            consecutive = consecutive + 1 if status["primitive"] == primitive and holding else 0
-            ok = consecutive >= 3
-            if ok or time.monotonic() >= deadline:
-                return dict(ok=ok, status=status, touch_net=touch,
-                            error=None if ok else "No tactile force hold")
-            time.sleep(.05)
+            sample = self._contact_sample(side, primitive)
+            window = (window + [sample])[-3:]
+            sustained = [all(values) for values in zip(*(s["contacts"] for s in window))]
+            if len(window) == 3 and all(map(_grasped, window)) and _opposed(primitive, sustained):
+                return dict(sample, ok=True)
+            if time.monotonic() >= deadline:
+                return _verdict(side, window[0], sample, sustained, False,
+                                any(any(s["contacts"]) for s in window), len(window), stable=False)
+            self._wait(.05)
 
     def _open_hand(self, side):
         self._state()
-        result = self.hands.set_primitive(side, "open", progress=0.)
-        time.sleep(.45)
+        result = self._hand_call(self.hands.set_primitive, side, "open", progress=0.)
+        self._wait(.45)
         return result
 
     def _sequence(self, stages):
@@ -197,7 +246,9 @@ class ManipulationSkills:
                 return dict(ok=False, failed_stage=name, error=result.get("error", name), stages=log)
         return dict(ok=True, stages=log)
 
-    def pick_object(self, side, target_xyz_or_obj3d, primitive="auto", lift_m=.14, force_scale=1., table_z=None):
+    def pick_object(self, side, target_xyz_or_obj3d, primitive="auto", lift_m=.14, force_scale=1., table_z=None,
+                    enable_fk_trim=None, enable_wrist_align=None, target_color=None, target_prompt=None,
+                    backend="auto"):
         plan = compute_pregrasp_pose(side, target_xyz_or_obj3d, primitive, self.cfg,
                                     lift_m=lift_m, table_z=table_z)
         name = plan["resolved_primitive"]
@@ -217,16 +268,51 @@ class ManipulationSkills:
         start, _ = self._palm(side)
         ready = [min(.26, pre[0]), start[1], max(.06, pre[2], (floor or 0.) + .02)]
         initial_floor = floor if floor is not None and start[2] >= floor else None
+        cfg = self.cfg["wrist_servo"]
+        if enable_fk_trim is None:
+            enable_fk_trim = cfg["enable_fk_trim"]
+        if enable_wrist_align is None:
+            enable_wrist_align = cfg["enable_wrist_align"]
+        if table_z is None and isinstance(target_xyz_or_obj3d, dict):
+            table_z = target_xyz_or_obj3d.get("table_z_m")
+        baseline = {}
+
+        def approach():
+            result = self.move_arm(side, xyz=grasp, linear=True, min_z_pelvis=floor, **opts)
+            if result["ok"] and enable_fk_trim:
+                trim = self._fk_trim(side, grasp, floor)
+                result["fk_trim"] = trim
+                if not trim["ok"]:
+                    return dict(result, ok=False, error=trim.get("error", "FK trim failed"))
+            return result
+
+        def hold():
+            baseline.update(self._tactile(side, name, 3.))
+            return baseline
+
+        def lift_hand():
+            # Preserve any lateral and vertical corrections throughout lift.
+            corrected, _ = self._commanded_palm(side)
+            return self.move_arm(side, xyz=corrected + (lift - grasp), linear=True,
+                                 min_z_pelvis=floor, **opts)
+
         stages = [
             ("open", lambda: self._open_hand(side)),
             ("raise", lambda: self.move_arm(side, xyz=ready, min_z_pelvis=initial_floor, **opts)),
             ("pre_grasp", lambda: self.move_arm(side, xyz=pre, linear=True, min_z_pelvis=floor, **opts)),
-            ("approach", lambda: self.move_arm(side, xyz=grasp, linear=True, min_z_pelvis=floor, **opts)),
-            ("close", lambda: self.hands.set_primitive(side, name, progress=1., force_scale=force_scale)),
-            ("hold", lambda: self._tactile(side, name, 3.)),
-            ("lift", lambda: self.move_arm(side, xyz=lift, linear=True, min_z_pelvis=floor, **opts)),
-            ("verify_hold", lambda: self._tactile(side, name, .3)),
+            ("approach", approach),
         ]
+        if enable_wrist_align:
+            stages.append(("wrist_align", lambda: self.wrist_align(
+                side, target_color, target_prompt, center, backend=backend,
+                table_z=table_z, min_z_pelvis=floor)))
+        stages.extend([
+            ("close", lambda: self._hand_call(self.hands.set_primitive, side, name, progress=1., force_scale=force_scale)),
+            ("hold", hold),
+            ("lift", lift_hand),
+            ("verify_hold", lambda: self.verify_grasp(side, name, 0., self.cfg["grasp_verify"]["hold_check_s"],
+                                                       _baseline=baseline)),
+        ])
         return dict(self._sequence(stages), plan=plan)
 
     def place_on(self, side, target_xyz, table_z=None, hover_m=.10, release_clearance_m=.05):
