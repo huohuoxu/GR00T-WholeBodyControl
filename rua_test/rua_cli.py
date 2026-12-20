@@ -50,6 +50,18 @@ def main() -> None:
     p_3d.add_argument("--u", type=float, required=True, help="Horizontal pixel in the native head image (0 to width - 1)")
     p_3d.add_argument("--v", type=float, required=True, help="Vertical pixel in the native head image (0 to height - 1)")
 
+    for name in ("locate_3d", "segment_preview"):
+        locate = sub.add_parser(name, help="Segment a head RGB-D object and estimate pelvis-frame geometry")
+        locate.add_argument("--u", type=int)
+        locate.add_argument("--v", type=int)
+        locate.add_argument("--negative-point", action="append", type=int, nargs=2, metavar=("U", "V"))
+        locate.add_argument("--bbox-xyxy", "--bbox", type=int, nargs=4, metavar=("X1", "Y1", "X2", "Y2"))
+        locate.add_argument("--text-prompt", "--text")
+        locate.add_argument("--backend", choices=("auto", "sam2_tiny", "fallback"))
+        locate.add_argument("--save-preview", action="store_true")
+        locate.add_argument("--return-jpeg", action="store_true")
+    sub.add_parser("unload_perception", help="Release SAM and its worker CUDA context")
+
     p_walk = sub.add_parser("walk", help="Walk in body-local direction (auto-returns to IDLE after duration)")
     p_walk.add_argument("--vx", type=float, default=0.0, help="Forward/backward speed m/s (+forward, -backward)")
     p_walk.add_argument("--vy", type=float, default=0.0, help="Strafe speed m/s (+left, -right)")
@@ -123,6 +135,19 @@ def main() -> None:
         res = call_daemon(args.url, "/observe", {"save_path": args.save})
     elif args.cmd == "pixel_to_3d":
         res = call_daemon(args.url, "/pixel_to_3d", {"u": args.u, "v": args.v})
+    elif args.cmd in ("locate_3d", "segment_preview"):
+        if (args.u is None) != (args.v is None):
+            parser.error("Pass --u and --v together")
+        if args.u is None and not args.bbox_xyxy and not args.text_prompt:
+            parser.error("Provide --u and --v, --bbox or --text")
+        res = call_daemon(args.url, "/" + args.cmd, {
+            "point_uv": [args.u, args.v] if args.u is not None else None,
+            "negative_points": args.negative_point, "bbox_xyxy": args.bbox_xyxy,
+            "text_prompt": args.text_prompt, "backend": args.backend,
+            "save_preview": args.save_preview, "return_jpeg": args.return_jpeg,
+        }, timeout=60.)
+    elif args.cmd == "unload_perception":
+        res = call_daemon(args.url, "/perception/unload", {})
     elif args.cmd == "walk":
         res = call_daemon(args.url, "/walk", {"vx": args.vx, "vy": args.vy, "duration_s": args.duration})
     elif args.cmd == "turn":

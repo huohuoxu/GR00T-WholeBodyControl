@@ -74,3 +74,12 @@ head_camera:
     - [-1,  0,             0,            0       ]
     - [ 0, -0.8191522347, -0.5735761644, 0.402900]
     - [ 0,  0,             0,            1       ]
+
+perception:
+  backend: "auto"
+  sam2_device: "cuda"  # "cpu" explicitly opts into slower SAM inference
+  sam2_fp16: true
+  lazy_load: true
+  depth_min_m: 0.15
+  depth_max_m: 2.5
+  mask_erode_px: 2

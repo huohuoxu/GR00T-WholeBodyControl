@@ -29,6 +29,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from rua_test.skills.perception_worker import PerceptionWorker
 from rua_test.core.camera_client import UnifiedCameraClient
 from rua_test.core.hand_client import UnifiedHandClient, primitive_snapshot
 from rua_test.core.kinematics_ik import G1KinematicsIK
@@ -48,6 +49,7 @@ class RuaControllerDaemon:
         net = cfg["network"]
         self.safety = cfg["safety"]
 
+        self.perception = PerceptionWorker(cfg, mode, self.runtime_dir)
         self.kin = G1KinematicsIK(head_camera=cfg["head_camera"])
         self.sonic = SonicZmqBridge(
             cmd_bind_host=net["sonic_cmd_bind_host"],
@@ -433,6 +435,9 @@ class RuaControllerDaemon:
             "visual_color_Candidates_3d": detections,
         }
 
+    def locate_3d(self, **request) -> Dict[str, Any]:
+        return self.perception.locate(self.cameras, self.sonic, request)
+
     def pixel_to_3d(self, u: float, v: float) -> Dict[str, Any]:
         frames = self.cameras.get_latest()
         if frames["ego_depth_mm"] is None:
@@ -780,6 +785,7 @@ class RuaControllerDaemon:
         self.cameras.close()
         self.hands.close()
         self.sonic.close()
+        self.perception.unload()
 
 
 def make_http_handler(daemon: RuaControllerDaemon):
@@ -796,7 +802,9 @@ def make_http_handler(daemon: RuaControllerDaemon):
             self.wfile.write(raw)
 
         def do_GET(self) -> None:
-            if self.path == "/status":
+            if self.path == "/observe":
+                self._send_json(daemon.observe())
+            elif self.path == "/status":
                 self._send_json(daemon.get_full_status())
             elif self.path == "/hand/primitives":
                 try:
@@ -825,6 +833,13 @@ def make_http_handler(daemon: RuaControllerDaemon):
                     self._send_json(daemon.soft_stop())
                 elif self.path == "/observe":
                     self._send_json(daemon.observe(save_path=body.get("save_path")))
+                elif self.path in ("/locate_3d", "/segment_preview"):
+                    if self.path == "/segment_preview":
+                        body["save_preview"] = True
+                    self._send_json(daemon.locate_3d(**body))
+                elif self.path == "/perception/unload":
+                    daemon.perception.unload()
+                    self._send_json({"ok": True})
                 elif self.path == "/pixel_to_3d":
                     self._send_json(daemon.pixel_to_3d(u=float(body["u"]), v=float(body["v"])))
                 elif self.path == "/walk":

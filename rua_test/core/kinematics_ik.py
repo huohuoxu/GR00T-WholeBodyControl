@@ -154,6 +154,37 @@ class G1KinematicsIK:
             "waist_ypr_rad": np.round(np.asarray(body_q29)[12:15], 4).tolist(),
         }
 
+    def head_projection(self, shape_hw, body_q29, base_quat_wxyz, mode, real_intrinsics=None):
+        """Snapshot (fx, fy, cx, cy), optical and torso poses in the leveled pelvis frame."""
+        h, w = shape_hw
+        if mode == "sim":
+            fovy = math.radians(float(self.model.cam_fovy[self.head_cam_id]))
+            fx = fy = (h * 0.5) / math.tan(fovy * 0.5)
+            # OpenGL samples at pixel centers, indexed from (0, 0).
+            cx, cy = (w - 1) * 0.5, (h - 1) * 0.5
+        else:
+            intr = real_intrinsics
+            if not intr or intr.get("width", w) != w or intr.get("height", h) != h:
+                intr = self.head_intrinsics.get(f"{w}x{h}")
+            if not intr:
+                raise ValueError(f"No aligned head calibration for {w}x{h}")
+            fx, fy, cx, cy = (float(intr[key]) for key in ("fx", "fy", "cx", "cy"))
+
+        if not np.isfinite([fx, fy, cx, cy]).all() or min(fx, fy) <= 0:
+            raise ValueError("Invalid head calibration")
+        with self._mj_lock:
+            self.sync_state(body_q29, base_quat_wxyz)
+            t_pos = self.data.xpos[self.torso_bid].copy()
+            t_rot = self.data.xmat[self.torso_bid].reshape(3, 3).copy()
+            if mode == "sim":
+                # Convert MuJoCo right/up/backward to optical right/down/forward.
+                origin = self.data.cam_xpos[self.head_cam_id].copy()
+                rotation = self.data.cam_xmat[self.head_cam_id].reshape(3, 3) * [1, -1, -1]
+            else:
+                rotation = t_rot @ self.T_torso_color[:3, :3]
+                origin = t_pos + t_rot @ self.T_torso_color[:3, 3]
+        return (fx, fy, cx, cy), rotation, origin, t_rot, t_pos
+
     def pixel_to_3d(
         self,
         u: float,
@@ -185,33 +216,16 @@ class G1KinematicsIK:
             return {"ok": False, "error": f"No valid depth at pixel ({ui}, {vi})"}
 
         depth_m = float(np.median(valid)) / 1000.0
-        if mode == "sim":
-            fovy = math.radians(float(self.model.cam_fovy[self.head_cam_id]))
-            fx = fy = (h * 0.5) / math.tan(fovy * 0.5)
-            # OpenGL samples at pixel centers, indexed from (0, 0).
-            cx, cy = (w - 1) * 0.5, (h - 1) * 0.5
-        else:
-            intr = real_intrinsics
-            if not intr or intr.get("width", w) != w or intr.get("height", h) != h:
-                intr = self.head_intrinsics.get(f"{w}x{h}")
-            if not intr:
-                return {"ok": False, "error": f"No aligned head calibration for {w}x{h}"}
-            fx, fy, cx, cy = (float(intr[key]) for key in ("fx", "fy", "cx", "cy"))
-
+        try:
+            intr, rotation, origin, torso_rotation, torso_origin = self.head_projection(
+                (h, w), body_q29, base_quat_wxyz, mode, real_intrinsics
+            )
+        except ValueError as exc:
+            return {"ok": False, "error": str(exc)}
+        fx, fy, cx, cy = intr
         p_color = depth_m * np.array([(u - cx) / fx, (v - cy) / fy, 1.0])
-        with self._mj_lock:
-            self.sync_state(body_q29, base_quat_wxyz)
-            t_pos = self.data.xpos[self.torso_bid]
-            t_rot = self.data.xmat[self.torso_bid].reshape(3, 3)
-            if mode == "sim":
-                # Optical (right, down, forward) to MuJoCo (right, up, backward).
-                cam_pos = self.data.cam_xpos[self.head_cam_id]
-                cam_rot = self.data.cam_xmat[self.head_cam_id].reshape(3, 3)
-                p_pelvis = cam_pos + cam_rot @ (p_color * [1, -1, -1])
-                p_torso = t_rot.T @ (p_pelvis - t_pos)
-            else:
-                p_torso = self.T_torso_color[:3, :3] @ p_color + self.T_torso_color[:3, 3]
-                p_pelvis = t_pos + t_rot @ p_torso
+        p_pelvis = origin + rotation @ p_color
+        p_torso = torso_rotation.T @ (p_pelvis - torso_origin)
 
         horiz_dist = math.hypot(float(p_pelvis[0]), float(p_pelvis[1]))
         bearing_deg = math.degrees(math.atan2(float(p_pelvis[1]), float(p_pelvis[0])))

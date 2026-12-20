@@ -132,3 +132,40 @@ CLI 默认进度为 1，HTTP 请求省略进度时沿用 Orin 默认值 0。
 仿真中 `left_touch` / `right_touch` 为原始牛顿值，`*_touch_net` 为过滤自身接触后换算的法向力，
 `*_currents` 为虚拟电流指令。修改 `sim_tactile_primitives` 后重启 RUA，更新触觉过滤代码后也需重启仿真器。
 离线验证可在仓库根目录运行 `python -m unittest discover -s rua_test/tests -v`。
+
+### 桌面分割与三维定位
+
+在仓库根目录、已激活的 `sonic` 环境中运行。默认 `auto` 首次调用时在独立进程加载 SAM 2.1 Hiera Tiny。没有权重或 CUDA 时自动使用 CPU 深度连通域，响应中的 `backend_used` 和 `status` 说明实际路径。显式选择 `fallback` 无需安装 TorchVision 或 SAM。要在 CPU 上运行 SAM，可在启动守护进程前将 `perception.sam2_device` 改为 `cpu`。
+
+```bash
+python rua_test/rua_cli.py locate_3d --u 424 --v 185 --save-preview
+python rua_test/rua_cli.py segment_preview --bbox 342 98 505 277 --negative-point 290 180 --return-jpeg
+python rua_test/rua_cli.py locate_3d --text "cardboard box" --backend fallback
+python rua_test/rua_cli.py unload_perception
+```
+
+`POST /locate_3d` 接收 `point_uv`、`negative_points`（坐标对列表）、`bbox_xyxy`（含端点）或 `text_prompt`，另可指定 `backend`、`save_preview` 和 `return_jpeg`。内置颜色提示包括 `red`、`brown`、`cardboard box`。其他物体可由上游检测器提供框。`POST /segment_preview` 强制保存 PNG 到 `rua_test/runtime/`，可通过 `jpeg_b64` 获取 JPEG。`POST /perception/unload` 关闭工作进程并释放 CUDA 上下文。切换到深度分割后如需释放已加载的模型，调用此接口。
+
+- `latency_ms` 是分割耗时，首次包含加载。`score` 是 SAM 预测质量，深度路径固定为 0。
+- `object_3d` 使用水平骨盆坐标系和米。可见点均值为 `visible_centroid_xyz_m`。前表面点 `front_surface_xyz_m` 取自靠近最小 X 的实测点，优先靠近物体的 YZ 中心。以 0.5% 和 99.5% 分位数估计轴对齐边界，边界中点为 `center_xyz_m`。小型近圆物体可用宽度补偿遮挡厚度，底部距支撑面小于 28 mm 时可延伸至支撑面。所用假设见 `center_assumptions`。单视角可能低估尺寸，特别是背面不可见的大箱子。PCA 基于可见点，近球形物体的主轴方向不稳定。
+- `table_z_m` 为拟合平面在骨盆 XY 原点的高度，`height_above_table_m` 为物体顶部相对物体下方平面的高度。无可靠平面时两者均为 null。`reachability` 仅检查配置中的手掌工作空间。`suggested_walk` 是相对位移建议，双手抱箱以身体中线为目标。高度超界时平移无法解决。接口不会执行移动或抓取。
+
+#### 可选 SAM 依赖及验证
+
+以下命令适用于已有 Torch 2.8.0+cu128 的环境，依赖和权重仅保存在 Git 忽略的运行目录。已有安装可直接运行基准测试。
+
+```bash
+mkdir -p rua_test/runtime/models
+python -m pip install --no-deps --target rua_test/runtime/sam2_deps \
+  --index-url https://download.pytorch.org/whl/cu128 torchvision==0.23.0+cu128
+SAM2_BUILD_CUDA=0 python -m pip install --no-deps --no-build-isolation \
+  --target rua_test/runtime/sam2_deps sam2==1.1.0 hydra-core==1.3.2 iopath==0.1.10 \
+  omegaconf==2.3.0 antlr4-python3-runtime==4.9.3 portalocker==4.5.0
+curl -fL https://dl.fbaipublicfiles.com/segment_anything_2/092824/sam2.1_hiera_tiny.pt \
+  -o rua_test/runtime/models/sam2.1_hiera_tiny.pt
+echo "7402e0d864fa82708a20fbd15bc84245c2f26dff0eb43a4b5b93452deb34be69  rua_test/runtime/models/sam2.1_hiera_tiny.pt" | sha256sum -c -
+MUJOCO_GL=egl python -m rua_test.tests.benchmark_perception
+MUJOCO_GL=egl python -m rua_test.tests.benchmark_perception --device cpu
+```
+
+基准测试使用 848×480 原图，编码器内部缩放到 512×512。CUDA 路径使用 FP16 自动混合精度。独立进程将 Torch 分配器限制在 480 MiB，CUDA 上下文和第三方库还有额外开销。基准测试分别报告 Torch 分配和保留峰值、`nvidia-smi` 进程显存采样峰值及预热后耗时。CPU 路径用于检查精度，无法验证 CUDA 预算。
