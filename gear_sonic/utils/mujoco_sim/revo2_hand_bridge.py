@@ -80,6 +80,7 @@ class Revo2HandZmqBridge:
         self._right_target = np.zeros(6, dtype=np.float64)
         self._has_zmq_cmd = False
         self._elastic_band_override: Optional[bool] = None
+        self._reset_objects_requested = False
         self._latest_state: Dict[str, Any] = {
             "sim_time": 0.0,
             "active_joint_labels": ["thumb_flex", "thumb_aux", "index", "middle", "ring", "pinky"],
@@ -105,6 +106,12 @@ class Revo2HandZmqBridge:
         with self._lock:
             val = self._elastic_band_override
             self._elastic_band_override = None
+            return val
+
+    def pop_reset_objects_request(self) -> bool:
+        with self._lock:
+            val = self._reset_objects_requested
+            self._reset_objects_requested = False
             return val
 
     def update_state(
@@ -197,6 +204,8 @@ class Revo2HandZmqBridge:
                 self._latest_state["right_q_target"] = [0.0] * 6
             elif cmd == "set_elastic_band":
                 self._elastic_band_override = bool(req.get("enable", False))
+            elif cmd == "reset_objects":
+                self._reset_objects_requested = True
 
             return {"ok": True, "state": dict(self._latest_state)}
 

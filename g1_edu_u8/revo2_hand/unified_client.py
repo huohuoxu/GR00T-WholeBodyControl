@@ -405,6 +405,14 @@ class UnifiedHandClient:
             with self._io_lock:
                 self._sim_request(cmd="set_elastic_band", enable=bool(enable))
 
+    def reset_sim_objects(self) -> Dict[str, Any]:
+        if self.mode != "sim":
+            raise RuntimeError("reset_sim_objects() is only supported in sim mode")
+        with self._io_lock:
+            resp = self._sim_request(cmd="reset_objects")
+        ok = bool(resp.get("ok", True))
+        return {"ok": ok, "mode": "sim", "reset_objects": ok}
+
     def close(self) -> None:
         self._stop.set()
         with self._io_lock:

@@ -230,3 +230,7 @@ class G1RuaRobot:
     def home_arms(self):
         """Return both arms to the default posture."""
         return self._call("home_arms")
+
+    def reset_sim_objects(self):
+        """Reset tabletop objects and drawer in MuJoCo simulation without moving G1."""
+        return self._call("reset_sim_objects")

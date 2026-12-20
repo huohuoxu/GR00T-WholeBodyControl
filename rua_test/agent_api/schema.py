@@ -74,7 +74,7 @@ _TOOL_NAMES = (
     "engage", "observe", "locate_3d", "get_robot_state", "walk_to", "walk_to_reach",
     "set_torso_height", "look", "move_hand_to", "nudge_hand", "wrist_align", "pick_object",
     "place_on", "pull_along", "push_along", "grasp", "release", "verify_grasp", "safe_recover",
-    "abort", "soft_stop", "turn", "home_arms",
+    "abort", "soft_stop", "turn", "home_arms", "reset_sim_objects",
 )
 TOOL_SCHEMAS = {name: _schema(name) for name in _TOOL_NAMES}
 

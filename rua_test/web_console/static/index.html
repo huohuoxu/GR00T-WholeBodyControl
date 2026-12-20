@@ -112,11 +112,15 @@ input{accent-color:var(--green)}
     <label>Arm<select id="arm"><option value="auto">Auto</option><option value="left">Left</option><option value="right">Right</option></select></label>
     <label>Primitive<select id="primitive"><option value="auto">Auto</option><option value="p1">P1 Bottle</option><option value="p2">P2 Apple</option><option value="p3">P3 Block</option><option value="p4">P4 Card</option><option value="p5">P5 Hook</option><option value="p6">P6 Cup</option></select></label>
   </div>
-  <div class="stack" style="margin-top:12px">
+  <div class="row" style="margin-top:8px;justify-content:space-between">
+    <label><input type="checkbox" id="useWrist" checked> Wrist Align</label>
+    <label><input type="checkbox" id="autoRecover" checked> Auto Recover</label>
+  </div>
+  <div class="stack" style="margin-top:10px">
     <div class="two"><button class="primary" data-tool="pick_object" data-target>Pick Target</button><button data-tool="place_on" data-target>Place at Target</button>
       <button data-tool="wrist_align" data-target>Wrist Align</button><button data-tool="verify_grasp" data-arm>Verify Grasp</button>
       <button data-tool="release" data-arm>Release (P0)</button><button data-tool="safe_recover" data-arm>Safe Recover</button></div>
-    <button data-tool="home_arms">Home Arms</button>
+    <div class="two"><button data-tool="home_arms">Home Arms</button><button id="resetSim" data-tool="reset_sim_objects" data-sim>Reset Sim Objects</button></div>
   </div>
   <h3>Nudge · 2 cm</h3>
   <div id="nudges" class="nudges"></div>
@@ -130,7 +134,7 @@ input{accent-color:var(--green)}
 const $=id=>document.getElementById(id);
 const sides=['left','right'], fingers=['Thumb','Index','Middle','Ring','Pinky'];
 const fmt=a=>a?.map(x=>x.toFixed(3)).join('  ') || '—';
-let obj=null, heldArm=null, ready=false, busy=false, ticket=0, previewTimer, fresh=false;
+let obj=null, heldArm=null, ready=false, isSim=false, busy=false, ticket=0, previewTimer, fresh=false;
 const offsets={};
 const ctx=$('cross').getContext('2d');
 for(const side of sides){
@@ -191,7 +195,9 @@ function arm(){
 function buttons(){
   $('activeArm').textContent=arm()?'Active · '+arm():'Select a target or arm';
   for(const b of document.querySelectorAll('[data-tool],[data-turn],[data-walk],[data-axis]')){
-    b.disabled=busy || (b.id!=='engage' && !ready) || (b.hasAttribute('data-target') && (!obj||!fresh)) ||
+    b.disabled=busy || (b.id!=='engage' && !b.hasAttribute('data-sim') && !ready) ||
+      (b.hasAttribute('data-sim') && !isSim) ||
+      (b.hasAttribute('data-target') && (!obj||!fresh)) ||
       (b.hasAttribute('data-arm') && !arm());
   }
 }
@@ -199,7 +205,7 @@ $('arm').onchange=buttons;
 async function poll(){
   let s={};
   try{s=await (await fetch('/api/status')).json()}catch{}
-  ready=!!(s.ok && s.sonic_connected && s.engaged);fresh=s.ok && s.camera_age_s<1 && s.has_depth;
+  ready=!!(s.ok && s.sonic_connected && s.engaged);isSim=!!(s.ok && s.mode==='sim');fresh=s.ok && s.camera_age_s<1 && s.has_depth;
   if(!fresh && obj)clearTarget();
   $('mode').textContent=s.mode?.toUpperCase() || '—';
   $('sonic').textContent=s.sonic_connected?'● SONIC ONLINE':'○ SONIC OFFLINE';
@@ -223,11 +229,12 @@ async function poll(){
   }
   buttons();setTimeout(poll,400);
 }
-async function send(path,payload={},done){
+async function send(path,payload={},done,onFail){
   const urgent=path==='/api/abort' || payload.tool==='soft_stop';
   if(busy && !urgent)return;
   const id=++ticket;busy=true;buttons();
   $('logStatus').textContent=(payload.tool || path)+' …';
+  let failedReply=null;
   try{
     const response=await fetch(path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});
     const reply=await response.json();
@@ -237,9 +244,11 @@ async function send(path,payload={},done){
     $('log').textContent=JSON.stringify(reply,(k,v)=>k==='jpeg_b64'?undefined:v,2);
     $('log').scrollTop=0;
     if(reply.ok && done)done(reply.result);
+    else if(!reply.ok && onFail)failedReply=reply;
   }catch(e){
     if(id===ticket){$('logStatus').textContent='Connection error';$('log').textContent=e+' · Check robot state before retrying';}
   }finally{if(id===ticket){busy=false;buttons()}}
+  if(failedReply && onFail)onFail(failedReply);
 }
 $('mainView').onclick=e=>{
   const img=$('head');
@@ -262,8 +271,8 @@ function action(b){
   if(d.axis){tool='nudge_hand';args={side,['d'+d.axis]:+d.delta}}
   if(tool==='walk_to_reach')args={target_xyz_pelvis:xyz,preferred_arm:$('arm').value};
   if(tool==='pick_object'){
-    args={side,target_xyz_or_obj3d:obj,primitive,enable_wrist_align:true};
-    heldArm=side;delete offsets[side];
+    args={side,target_xyz_or_obj3d:obj,primitive,enable_wrist_align:$('useWrist').checked};
+    delete offsets[side];
   }
   if(tool==='place_on'){
     // Apply the previous pick's grasp-pocket offset to the clicked support point.
@@ -274,16 +283,29 @@ function action(b){
   if(['place_on','wrist_align'].includes(tool) && obj.table_z_m!=null)args.table_z=obj.table_z_m;
   if(['verify_grasp','release','safe_recover'].includes(tool))args={side};
   if(tool==='verify_grasp' && primitive!=='auto')args.primitive=primitive;
-  if(['walk_to','turn','walk_to_reach','set_torso_height','engage','pick_object','place_on'].includes(tool))clearTarget();
+  if(['walk_to','turn','walk_to_reach','set_torso_height','engage','pick_object','place_on','reset_sim_objects'].includes(tool))clearTarget();
   send('/api/action',{tool,arguments:args},result=>{
-    if(tool==='pick_object' && args.target_xyz_or_obj3d.table_z_m!=null){
-      const [x,y,z]=result.stages.find(s=>s.stage==='lift').result.clamped_xyz;
-      const dz=result.plan.lift_xyz[2]-result.plan.grasp_xyz[2];
-      offsets[side]=[x-xyz[0],y-xyz[1],z-dz-args.target_xyz_or_obj3d.table_z_m+.015];
+    if(tool==='pick_object'){
+      heldArm=side;
+      if(args.target_xyz_or_obj3d.table_z_m!=null){
+        const [x,y,z]=result.stages.find(s=>s.stage==='lift').result.clamped_xyz;
+        const dz=result.plan.lift_xyz[2]-result.plan.grasp_xyz[2];
+        offsets[side]=[x-xyz[0],y-xyz[1],z-dz-args.target_xyz_or_obj3d.table_z_m+.015];
+      }
     }
-    if(['place_on','release','safe_recover'].includes(tool)){
+    if(['place_on','release','safe_recover','reset_sim_objects'].includes(tool)){
+      delete offsets[side];
+      if(tool==='reset_sim_objects' || heldArm===side)heldArm=null;
+    }
+  },reply=>{
+    if(tool==='pick_object'){
       delete offsets[side];
       if(heldArm===side)heldArm=null;
+      buttons();
+      if($('autoRecover').checked && reply.error_code!=='ABORTED' && reply.error_code!=='DISCONNECTED'){
+        $('logStatus').textContent='Pick failed ('+reply.error_code+') · Auto recovering '+side+' …';
+        send('/api/action',{tool:'safe_recover',arguments:{side}});
+      }
     }
   });
 }

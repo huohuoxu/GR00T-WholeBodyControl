@@ -520,7 +520,35 @@ class DefaultEnv:
         obs["time"] = self.mj_data.time
         return obs
 
+    def reset_non_robot_objects(self) -> int:
+        """Reset all non-robot scene joints (tabletop free objects, drawers) to qpos0
+        without touching G1 robot joints or disrupting SONIC balance."""
+        pelvis_id = mujoco.mj_name2id(self.mj_model, mujoco.mjtObj.mjOBJ_BODY, "pelvis")
+        robot_root = int(self.mj_model.body_rootid[pelvis_id]) if pelvis_id != -1 else -1
+        count = 0
+        for jid in range(self.mj_model.njnt):
+            bid = int(self.mj_model.jnt_bodyid[jid])
+            if robot_root != -1 and int(self.mj_model.body_rootid[bid]) == robot_root:
+                continue
+            qadr = int(self.mj_model.jnt_qposadr[jid])
+            dadr = int(self.mj_model.jnt_dofadr[jid])
+            jtype = int(self.mj_model.jnt_type[jid])
+            if jtype == mujoco.mjtJoint.mjJNT_FREE:
+                nq, nv = 7, 6
+            elif jtype == mujoco.mjtJoint.mjJNT_BALL:
+                nq, nv = 4, 3
+            else:
+                nq, nv = 1, 1
+            self.mj_data.qpos[qadr : qadr + nq] = self.mj_model.qpos0[qadr : qadr + nq]
+            self.mj_data.qvel[dadr : dadr + nv] = 0.0
+            count += 1
+        if count > 0:
+            mujoco.mj_forward(self.mj_model, self.mj_data)
+        return count
+
     def sim_step(self):
+        if self.revo2_bridge is not None and self.revo2_bridge.pop_reset_objects_request():
+            self.reset_non_robot_objects()
         self.obs = self.prepare_obs()
         if self.unitree_bridge is not None:
             self.unitree_bridge.PublishLowState(self.obs)

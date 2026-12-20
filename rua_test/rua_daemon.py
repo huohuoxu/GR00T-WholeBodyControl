@@ -733,6 +733,16 @@ class RuaControllerDaemon(ManipulationSkills):
                 self.action_banner = "IDLE (upper body released to planner)"
         return self.get_full_status()
 
+    def reset_sim_objects(self) -> Dict[str, Any]:
+        if self.mode != "sim":
+            return {"ok": False, "error": "reset_sim_objects is only supported in sim mode"}
+        res = self._hand_call(self.hands.reset_sim_objects)
+        with self._observe_lock:
+            self._last_observe = None
+        with self._lock:
+            self.action_banner = "SIM OBJECTS RESET"
+        return {"ok": bool(res.get("ok", True)), "reset_objects": bool(res.get("reset_objects", True))}
+
     def hand_command(
         self,
         side: str,
@@ -983,6 +993,8 @@ def make_http_handler(daemon: RuaControllerDaemon):
                             duration_s=float(body.get("duration_s", 1.6)),
                         )
                     )
+                elif self.path == "/reset_sim_objects":
+                    self._send_json(daemon.reset_sim_objects())
                 elif self.path == "/hand":
                     self._send_json(
                         daemon.hand_command(

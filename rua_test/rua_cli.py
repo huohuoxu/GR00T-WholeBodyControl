@@ -160,6 +160,7 @@ def main() -> None:
     p_home = sub.add_parser("home_arms", help="Smoothly return upper body to comfortable default posture")
     p_home.add_argument("--release", action="store_true", help="Release upper-body override back to locomotion planner")
     p_home.add_argument("--duration", type=float, default=1.6)
+    sub.add_parser("reset_sim_objects", help="Reset MuJoCo tabletop objects and drawer to initial pose (sim only)")
 
     p_hand = sub.add_parser("hand", help="Command BrainCo Revo2 dexterous hand preset or 6-DOF positions [0..1000]")
     p_hand.add_argument("--side", type=str, choices=["left", "right", "both"], required=True)
@@ -254,6 +255,8 @@ def main() -> None:
         )
     elif args.cmd == "home_arms":
         res = call_daemon(args.url, "/home_arms", {"release_override": args.release, "duration_s": args.duration})
+    elif args.cmd == "reset_sim_objects":
+        res = call_daemon(args.url, "/reset_sim_objects", {})
     elif args.cmd == "hand":
         res = call_daemon(args.url, "/hand", {"side": args.side, "preset": args.preset, "pos_1000": args.pos, "speed": args.speed})
     elif args.cmd == "primitives":
