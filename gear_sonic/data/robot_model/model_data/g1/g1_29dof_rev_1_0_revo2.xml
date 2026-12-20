@@ -33,6 +33,8 @@
     <material name="revo2_black_body" rgba="0.13 0.13 0.15 1" specular="0.42" shininess="0.45" reflectance="0.03" />
     <material name="revo2_palm_accent" rgba="0.22 0.23 0.26 1" specular="0.50" shininess="0.50" />
     <material name="revo2_tactile_pad" rgba="0.27 0.29 0.33 1" specular="0.15" shininess="0.15" />
+    <material name="gemini335_mount_dark" rgba="0.16 0.17 0.19 1" specular="0.35" shininess="0.35" reflectance="0.02" />
+    <material name="gemini335_glass" rgba="0.05 0.08 0.12 1" specular="0.95" shininess="0.90" reflectance="0.22" />
     <mesh name="pelvis" file="pelvis.STL" />
     <mesh name="pelvis_contour_link" file="pelvis_contour_link.STL" />
     <mesh name="left_hip_pitch_link" file="left_hip_pitch_link.STL" />
@@ -52,6 +54,9 @@
     <mesh name="torso_link" file="torso_link_rev_1_0.STL" />
     <mesh name="logo_link" file="logo_link.STL" />
     <mesh name="head_link" file="head_link.STL" />
+    <mesh name="g1_head_mount_gemini335_35deg" file="g1_head_mount_gemini335_35deg.STL" />
+    <mesh name="orbbec_gemini335_body" file="orbbec_gemini335_body.STL" />
+    <mesh name="orbbec_gemini335_glass" file="orbbec_gemini335_glass.STL" />
     <mesh name="left_shoulder_pitch_link" file="left_shoulder_pitch_link.STL" />
     <mesh name="left_shoulder_roll_link" file="left_shoulder_roll_link.STL" />
     <mesh name="left_shoulder_yaw_link" file="left_shoulder_yaw_link.STL" />
@@ -193,8 +198,10 @@
           <joint name="waist_roll_joint" pos="0 0 0" axis="1 0 0" range="-0.52 0.52" actuatorfrcrange="-50 50" class="torso_motor" />
           <geom type="mesh" contype="0" conaffinity="0" group="1" density="0" mesh="waist_roll_link" material="g1_silver_metal" />
           <body name="torso_link">
-            <camera name="head_camera" pos="0.06 0.0 0.46" euler="0 -0.8 -1.57" />
-            <inertial pos="0.00203158 0.000339683 0.184568" quat="0.999803 -6.03319e-05 0.0198256 0.00131986" mass="7.818" diaginertia="0.121847 0.109825 0.0273735" />
+            <!-- Orbbec Gemini 335 RGB on 35-deg 3D-printed head mount (16:9 FOV 86x55 deg, upright: label down) -->
+            <camera name="head_camera" pos="0.101633 0.0 0.402900" xyaxes="0 -1 0 0.573576 0 0.819152" fovy="55.1016" />
+            <!-- Updated torso_link inertial including +132 g (35 g 35-deg mount + 97 g Orbbec Gemini 335) -->
+            <inertial pos="0.00323337 0.00033404 0.18836370" quat="0.68610458 -0.00104526 0.72750137 0.00108051" mass="7.950" diaginertia="0.0280704 0.1174258 0.1289209" />
             <joint name="waist_pitch_joint" pos="0 0 0" axis="0 1 0" range="-0.52 0.52" actuatorfrcrange="-50 50" class="torso_motor" />
             <geom type="mesh" contype="0" conaffinity="0" group="1" density="0" mesh="torso_link" material="g1_silver_metal" />
             <geom type="mesh" mesh="torso_link" group="3" material="g1_silver_metal" />
@@ -202,6 +209,10 @@
             <geom pos="0.0039635 0 -0.044" quat="1 0 0 0" type="mesh" mesh="logo_link" group="3" material="g1_silver_metal" />
             <geom pos="0.0039635 0 -0.044" type="mesh" contype="0" conaffinity="0" group="1" density="0" mesh="head_link" material="g1_dark_matte" />
             <geom pos="0.0039635 0 -0.044" type="mesh" mesh="head_link" group="3" material="g1_dark_matte" />
+            <!-- 35-deg 3D-printed head mount + Orbbec Gemini 335 (90x25x30 mm, 97 g, label/1/4-20 bottom facing down) -->
+            <geom name="head_gemini335_mount" pos="0.0003 0 0.4125" quat="1 0 0 0" type="mesh" contype="0" conaffinity="0" group="1" density="0" mesh="g1_head_mount_gemini335_35deg" material="gemini335_mount_dark" />
+            <geom name="head_gemini335_body" pos="0.07583 0 0.420968" quat="0.953717 0 0.300706 0" type="mesh" contype="0" conaffinity="0" group="1" density="0" mesh="orbbec_gemini335_body" material="revo2_black_body" />
+            <geom name="head_gemini335_glass" pos="0.07583 0 0.420968" quat="0.953717 0 0.300706 0" type="mesh" contype="0" conaffinity="0" group="1" density="0" mesh="orbbec_gemini335_glass" material="gemini335_glass" />
             <site name="imu" size="0.01" pos="-0.03959 -0.00224 0.14792" />
             <body name="left_shoulder_pitch_link" pos="0.0039563 0.10022 0.24778" quat="0.990264 0.139201 1.38722e-05 -9.86868e-05">
               <inertial pos="0 0.035892 -0.011628" quat="0.654152 0.0130458 -0.326267 0.68225" mass="0.718" diaginertia="0.000465864 0.000432842 0.000406394" />

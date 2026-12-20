@@ -1,0 +1,68 @@
+# RUA (Robot Use Agent) Configuration & Safety Envelope
+mode: "sim"  # default mode ("sim" or "real"); override via --mode CLI flag
+
+network:
+  # Local PC <-> SONIC C++ g1_deploy_onnx_ref (--input-type zmq_manager)
+  sonic_cmd_bind_host: "*"
+  sonic_cmd_port: 5556          # ZMQ PUB bound by rua_daemon -> subscribed by g1_deploy_onnx_ref
+  sonic_debug_host: "127.0.0.1"
+  sonic_debug_port: 5557        # ZMQ PUB bound by g1_deploy_onnx_ref (topic: g1_debug)
+
+  # Sim endpoints (local MuJoCo)
+  sim_camera_host: "127.0.0.1"
+  sim_camera_port: 5555         # ZMQ PUB from run_sim_loop.py (--enable-offscreen --enable-image-publish)
+  sim_hand_host: "127.0.0.1"
+  sim_hand_port: 5560           # ZMQ REQ/REP Revo2HandZmqBridge
+
+  # Real robot onboard server (G1 Orin NX 192.168.123.164)
+  real_onboard_host: "192.168.123.164"
+  real_onboard_port: 8765
+
+  # Local RUA daemon HTTP control port (used by rua_cli.py and live_hud.py)
+  daemon_host: "127.0.0.1"
+  daemon_port: 18765
+
+safety:
+  # Locomotion limits
+  max_walk_speed_mps: 0.35      # clamped slowWalk / walk speed
+  max_walk_duration_s: 3.0      # hard per-command walk duration cap before auto-IDLE
+  max_turn_step_deg: 60.0       # max single-step heading turn
+  min_squat_height_m: 0.50
+  max_squat_height_m: 0.78
+
+  # Upper-body Cartesian workspace envelope in gravity-leveled pelvis frame (meters)
+  # (+X forward, +Y left, +Z vertically up from pelvis)
+  palm_workspace:
+    x_min: 0.14
+    x_max: 0.54
+    y_left_min: -0.08
+    y_left_max: 0.48
+    y_right_min: -0.48
+    y_right_max: 0.08
+    z_min: -0.18
+    z_max: 0.55
+
+  # Joint trajectory smoothing
+  min_arm_move_duration_s: 0.8
+  max_joint_vel_rad_s: 1.2
+
+tactile_grasp:
+  sim_force_thresh_N: 1.2       # Newtons on MuJoCo fingertip <touch> sensor (ensures firm opposed thumb+finger preload)
+  real_force_thresh_raw: 45.0   # Capacitive normal_force1 units on real Revo2Touch
+  sim_extra_close_1000: 260     # Position-PD overdrive in MuJoCo (kp=4.0) so clamping torque persists during 3D lift
+  real_extra_close_1000: 80     # Gentle extra closure on real Revo2 hardware after tactile threshold
+  max_close_1000: 900           # Max finger closure (0..1000)
+
+head_camera:
+  model: "Orbbec Gemini 335"
+  # Rectified color and aligned depth (D2C) share this pixel grid.
+  intrinsics:
+    848x480: {fx: 459.826782, fy: 460.041077, cx: 425.798218, cy: 239.922607}
+    640x480: {fx: 459.826782, fy: 460.041077, cx: 321.798218, cy: 239.922607}
+  distortion: [0, 0, 0, 0, 0, 0, 0, 0]
+  # 35° downward mount. Optical (right, down, forward) to torso_link, in meters.
+  T_torso_color:
+    - [ 0, -0.5735761644,  0.8191522347, 0.101633]
+    - [-1,  0,             0,            0       ]
+    - [ 0, -0.8191522347, -0.5735761644, 0.402900]
+    - [ 0,  0,             0,            1       ]

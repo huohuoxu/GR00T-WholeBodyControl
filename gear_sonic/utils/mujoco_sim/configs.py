@@ -15,7 +15,7 @@ import yaml
 
 from gear_sonic.utils.network.network_utils import resolve_interface
 
-WBC_VERSIONS = ["sonic_model12", "edu_u8_revo2"]
+WBC_VERSIONS = ["sonic_model12", "edu_u8_revo2", "edu_u8_rua_sim"]
 
 @dataclass
 class ArgsConfigTemplate:
@@ -317,6 +317,8 @@ class BaseConfig(ArgsConfigTemplate):
             config_path = str(configs_dir / "g1_29dof_sonic_model12.yaml")
         elif self.wbc_version == "edu_u8_revo2":
             config_path = str(configs_dir / "g1_29dof_edu_u8_revo2.yaml")
+        elif self.wbc_version == "edu_u8_rua_sim":
+            config_path = str(configs_dir / "g1_29dof_edu_u8_rua_sim.yaml")
         else:
             raise ValueError(
                 f"Invalid wbc_version: {self.wbc_version}, please use one of: "

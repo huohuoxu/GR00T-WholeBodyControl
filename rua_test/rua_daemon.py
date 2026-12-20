@@ -1,0 +1,904 @@
+#!/usr/bin/env python3
+"""RUA 50 Hz Background Control Daemon (`rua_daemon.py`).
+
+Bridges low-frequency LLM/RUA reasoning commands (`rua_cli.py`) to high-frequency (50 Hz)
+SONIC C++ whole-body control (`g1_deploy_onnx_ref --input-type zmq_manager`), MuJoCo IK,
+3-camera + metric depth perception, Revo2 tactile grasping, and a live OpenCV HUD window.
+"""
+
+from __future__ import annotations
+
+import argparse
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import math
+import os
+from pathlib import Path
+import sys
+import threading
+import time
+from typing import Any, Dict, List, Optional
+
+import cv2
+import numpy as np
+import yaml
+
+cv2.setNumThreads(2)
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from rua_test.core.camera_client import UnifiedCameraClient
+from rua_test.core.hand_client import UnifiedHandClient
+from rua_test.core.kinematics_ik import G1KinematicsIK
+from rua_test.core.sonic_zmq_bridge import DEFAULT_UPPER17_MUJOCO, SonicZmqBridge, wrap_angle
+
+
+class RuaControllerDaemon:
+    """Thread-safe 50 Hz whole-body trajectory & perception coordinator."""
+
+    def __init__(self, cfg: Dict[str, Any], mode: str, enable_hud: bool = True):
+        self.cfg = cfg
+        self.mode = mode
+        self.enable_hud = enable_hud
+        self.runtime_dir = REPO_ROOT / "rua_test" / "runtime"
+        self.runtime_dir.mkdir(parents=True, exist_ok=True)
+
+        net = cfg["network"]
+        self.safety = cfg["safety"]
+
+        self.kin = G1KinematicsIK(head_camera=cfg["head_camera"])
+        self.sonic = SonicZmqBridge(
+            cmd_bind_host=net["sonic_cmd_bind_host"],
+            cmd_port=int(net["sonic_cmd_port"]),
+            debug_host=net["sonic_debug_host"],
+            debug_port=int(net["sonic_debug_port"]),
+        )
+        self.cameras = UnifiedCameraClient(
+            mode=mode,
+            sim_host=net["sim_camera_host"],
+            sim_port=int(net["sim_camera_port"]),
+            real_host=net["real_onboard_host"],
+            real_port=int(net["real_onboard_port"]),
+        )
+        self.hands = UnifiedHandClient(
+            mode=mode,
+            sim_host=net["sim_hand_host"],
+            sim_port=int(net["sim_hand_port"]),
+            real_host=net["real_onboard_host"],
+            real_port=int(net["real_onboard_port"]),
+        )
+
+        self._lock = threading.Lock()
+        self.engaged = False
+        self._was_sonic_connected = False
+        self.action_banner = "READY (waiting for engage)"
+        self.last_mark_uv: Optional[tuple] = None
+
+        # Locomotion planner state (50 Hz)
+        self.loco_mode: int = 0          # 0=IDLE, 1=SLOW_WALK, 2=WALK, 4=SQUAT
+        self.loco_EndTime: float = 0.0
+        self.move_body_xy = np.array([0.0, 0.0], dtype=np.float64)
+        self.loco_speed: float = -1.0
+        self.squat_height: float = -1.0
+        self.target_heading_rad: float = 0.0
+
+        # Upper-body 17-DOF smooth cosine trajectory state (MuJoCo order q29[12:29])
+        self.upper_active: bool = False
+        self.ub_q_cur = DEFAULT_UPPER17_MUJOCO.copy()
+        self.ub_v_cur = np.zeros(17, dtype=np.float64)
+        self.ub_q_start = DEFAULT_UPPER17_MUJOCO.copy()
+        self.ub_q_goal = DEFAULT_UPPER17_MUJOCO.copy()
+        self.ub_t0: float = 0.0
+        self.ub_dur: float = 0.0
+
+        # Cached hand state (polled at ~8 Hz in background so 50 Hz loop never blocks)
+        self._cached_hand_state: Dict[str, Any] = {
+            "mode": mode,
+            "touch_unit": "N" if mode == "sim" else "raw",
+            "left_pos_1000": [400, 400, 50, 50, 50, 50],
+            "right_pos_1000": [400, 400, 50, 50, 50, 50],
+            "left_touch": [0, 0, 0, 0, 0],
+            "right_touch": [0, 0, 0, 0, 0],
+        }
+        self._hand_lock = threading.Lock()
+
+        self._running = True
+        self._ctrl_thread = threading.Thread(target=self._control_loop_50hz, daemon=True)
+        self._hand_poll_thread = threading.Thread(target=self._hand_poll_loop, daemon=True)
+        self._ctrl_thread.start()
+        self._hand_poll_thread.start()
+
+        if self.enable_hud:
+            self._hud_thread = threading.Thread(target=self._opencv_hud_loop, daemon=True)
+            self._hud_thread.start()
+
+    def _hand_poll_loop(self) -> None:
+        while self._running:
+            try:
+                st = self.hands.get_state()
+                with self._hand_lock:
+                    self._cached_hand_state = st
+            except Exception:
+                pass
+            time.sleep(0.15)
+
+    def get_cached_hand_state(self) -> Dict[str, Any]:
+        with self._hand_lock:
+            return dict(self._cached_hand_state)
+
+    def _control_loop_50hz(self) -> None:
+        dt = 0.02
+        while self._running:
+            t_now = time.time()
+            rstate = self.sonic.get_robot_state()
+
+            with self._lock:
+                if rstate["connected"]:
+                    self._was_sonic_connected = True
+                elif self._was_sonic_connected:
+                    # SONIC exited (e.g. operator pressed 'o' E-Stop); auto-reset to clean unengaged state!
+                    self._was_sonic_connected = False
+                    self.engaged = False
+                    self.upper_active = False
+                    self.loco_mode = 0
+                    self.move_body_xy[:] = 0.0
+                    self.loco_speed = -1.0
+                    self.loco_EndTime = 0.0
+                    self.action_banner = "SONIC STOPPED (waiting for engage)"
+
+                engaged = self.engaged
+                # Auto-expire timed walk back to IDLE
+                if self.loco_mode in (1, 2) and self.loco_EndTime > 0.0 and t_now >= self.loco_EndTime:
+                    self.loco_mode = 0
+                    self.move_body_xy[:] = 0.0
+                    self.loco_speed = -1.0
+                    self.loco_EndTime = 0.0
+                    if self.action_banner.startswith("WALK"):
+                        self.action_banner = "IDLE (walk finished)"
+
+                # Smooth cosine interpolation for 17-DOF upper body
+                ub_pos = None
+                ub_vel = None
+                if self.upper_active:
+                    if self.ub_dur > 1e-3 and t_now < self.ub_t0 + self.ub_dur:
+                        s = np.clip((t_now - self.ub_t0) / self.ub_dur, 0.0, 1.0)
+                        alpha = 0.5 * (1.0 - math.cos(math.pi * s))
+                        dalpha_dt = (0.5 * math.pi / self.ub_dur) * math.sin(math.pi * s)
+                        self.ub_q_cur = self.ub_q_start + alpha * (self.ub_q_goal - self.ub_q_start)
+                        self.ub_v_cur = dalpha_dt * (self.ub_q_goal - self.ub_q_start)
+                    else:
+                        self.ub_q_cur = self.ub_q_goal.copy()
+                        self.ub_v_cur[:] = 0.0
+                    ub_pos = self.ub_q_cur.copy()
+                    ub_vel = self.ub_v_cur.copy()
+
+                mode = self.loco_mode
+                heading = self.target_heading_rad
+                bx, by = float(self.move_body_xy[0]), float(self.move_body_xy[1])
+                spd = self.loco_speed
+                hgt = self.squat_height
+
+            if engaged:
+                ch, sh = math.cos(heading), math.sin(heading)
+                facing_world = [ch, sh, 0.0]
+                if math.hypot(bx, by) > 1e-4:
+                    mx = ch * bx - sh * by
+                    my = sh * bx + ch * by
+                    movement_world = [mx, my, 0.0]
+                else:
+                    movement_world = [0.0, 0.0, 0.0]
+
+                self.sonic.send_planner(
+                    mode=mode,
+                    movement_world=movement_world,
+                    facing_world=facing_world,
+                    speed=spd,
+                    height=hgt,
+                    upper_body_pos_mj17=ub_pos,
+                    upper_body_vel_mj17=ub_vel,
+                )
+
+            elapsed = time.time() - t_now
+            if elapsed < dt:
+                time.sleep(dt - elapsed)
+
+    def render_current_hud_bgr(self) -> np.ndarray:
+        frames = self.cameras.get_latest()
+        rstate = self.sonic.get_robot_state()
+        fk = self.kin.get_fk_summary(rstate["body_q"], rstate["base_quat"])
+        return self._render_panel(frames, rstate, fk, self.get_cached_hand_state())
+
+    def _render_panel(self, frames: dict, rstate: dict, fk: dict, hstate: dict) -> np.ndarray:
+        with self._lock:
+            banner = self.action_banner
+            mark_uv = self.last_mark_uv
+        robot_info = {
+            "mode": self.mode,
+            "sonic_connected": rstate["connected"],
+            "yaw_rel_init_rad": rstate["yaw_rel_init_rad"],
+            "fk": fk,
+        }
+        return self.cameras.render_annotated_panel(
+            frames=frames,
+            robot_info=robot_info,
+            hand_info=hstate,
+            action_banner=banner,
+            mark_uv=mark_uv,
+        )
+
+    def _opencv_hud_loop(self) -> None:
+        if not os.environ.get("DISPLAY"):
+            print("[RUA HUD] No DISPLAY detected; skipping local OpenCV window (use live_hud.py or observe snapshots).")
+            return
+        win_name = f"G1 EDU U8 - RUA Live Multi-Camera & Tactile HUD [{self.mode.upper()}]"
+        try:
+            cv2.namedWindow(win_name, cv2.WINDOW_NORMAL)
+            cv2.resizeWindow(win_name, 1280, 1040)
+        except Exception as exc:
+            print(f"[RUA HUD] Failed to open OpenCV window: {exc}")
+            return
+
+        print(f"[RUA HUD] Live OpenCV window opened: '{win_name}'")
+        while self._running:
+            try:
+                panel = self.render_current_hud_bgr()
+                cv2.imshow(win_name, panel)
+                key = cv2.waitKey(50) & 0xFF
+                if key == 27:  # ESC closes HUD window only (daemon keeps running safely)
+                    cv2.destroyWindow(win_name)
+                    break
+            except Exception:
+                time.sleep(0.2)
+
+    # ------------------------------------------------------------------
+    # High-level RUA Atomic Skills
+    # ------------------------------------------------------------------
+    def get_full_status(self) -> Dict[str, Any]:
+        rstate = self.sonic.get_robot_state()
+        fk = self.kin.get_fk_summary(rstate["body_q"], rstate["base_quat"])
+        hstate = self.get_cached_hand_state()
+        frames = self.cameras.get_latest()
+        with self._lock:
+            engaged = self.engaged
+            banner = self.action_banner
+            ub_active = self.upper_active
+            heading_deg = round(math.degrees(self.target_heading_rad), 2)
+        return {
+            "ok": True,
+            "mode": self.mode,
+            "engaged": engaged,
+            "sonic_connected": rstate["connected"],
+            "camera_age_s": frames["age_s"],
+            "has_depth": frames["ego_depth_mm"] is not None,
+            "action_banner": banner,
+            "upper_body_override_active": ub_active,
+            "yaw_rel_init_deg": round(math.degrees(rstate["yaw_rel_init_rad"]), 2),
+            "target_heading_deg": heading_deg,
+            "fk": fk,
+            "hands": hstate,
+            "upper_body_q_rad": np.round(rstate["body_q"][12:29], 4).tolist(),
+        }
+
+    def engage(self) -> Dict[str, Any]:
+        with self._lock:
+            self.upper_active = False
+            self.loco_mode = 0
+            self.move_body_xy[:] = 0.0
+            self.loco_speed = -1.0
+            self.loco_EndTime = 0.0
+            self.engaged = True
+            self.action_banner = "ENGAGING SONIC..."
+
+        # Send start=True command to transition SONIC from WAIT_FOR_CONTROL -> CONTROL
+        for _ in range(3):
+            self.sonic.send_command(start=True, stop=False, planner=True)
+            time.sleep(0.08)
+
+        # Wait up to 0.6s for SONIC's g1_debug telemetry (5557) to come online after entering CONTROL
+        rstate = self.sonic.get_robot_state()
+        t_wait = time.time() + 0.6
+        while not rstate["connected"] and time.time() < t_wait:
+            time.sleep(0.04)
+            rstate = self.sonic.get_robot_state()
+
+        with self._lock:
+            cur_ub = rstate["body_q"][12:29].copy() if rstate["connected"] else DEFAULT_UPPER17_MUJOCO.copy()
+            self.ub_q_cur = cur_ub.copy()
+            self.ub_q_start = cur_ub.copy()
+            self.ub_q_goal = DEFAULT_UPPER17_MUJOCO.copy()
+            self.ub_t0 = time.time()
+            self.ub_dur = 1.2
+            self.upper_active = True
+            self.target_heading_rad = rstate["yaw_rel_init_rad"] if rstate["connected"] else 0.0
+            self.action_banner = "ENGAGED (SONIC 50Hz Planner IDLE)"
+
+        time.sleep(1.3)  # Let upright DEFAULT_UPPER17 posture settle
+        if self.mode == "sim":
+            try:
+                self.hands.set_sim_elastic_band(False)
+            except Exception:
+                pass
+            time.sleep(1.0)
+        return self.get_full_status()
+
+    def soft_stop(self) -> Dict[str, Any]:
+        rstate = self.sonic.get_robot_state()
+        with self._lock:
+            self.loco_mode = 0
+            self.move_body_xy[:] = 0.0
+            self.loco_speed = -1.0
+            self.loco_EndTime = 0.0
+            if rstate["connected"] and self.upper_active:
+                self.ub_q_goal = rstate["body_q"][12:29].copy()
+                self.ub_q_start = self.ub_q_goal.copy()
+                self.ub_dur = 0.0
+            self.action_banner = "SOFT STOP (holding IDLE)"
+        return self.get_full_status()
+
+    def detect_color_blobs_3d(
+        self,
+        ego_bgr: np.ndarray,
+        depth_mm: Optional[np.ndarray],
+        rstate: Dict[str, Any],
+        head_intrinsics: Optional[Dict[str, float]] = None,
+    ) -> List[Dict[str, Any]]:
+        """Non-privileged visual helper: detects prominent red/blue/green foreground regions in ego_view RGB
+        and back-projects their pixel centroids via Head Z16 Depth!"""
+        hsv = cv2.cvtColor(ego_bgr, cv2.COLOR_BGR2HSV)
+        color_ranges = {
+            "cardboard": [((12, 70, 60), (27, 235, 245))],
+            "red": [((0, 110, 70), (11, 255, 255)), ((168, 110, 70), (180, 255, 255))],
+            "blue": [((100, 110, 60), (132, 255, 255))],
+            "green": [((40, 90, 60), (85, 255, 255))],
+        }
+        detections: List[Dict[str, Any]] = []
+        for cname, ranges in color_ranges.items():
+            mask = np.zeros(hsv.shape[:2], dtype=np.uint8)
+            for lo, hi in ranges:
+                mask |= cv2.inRange(hsv, np.array(lo, dtype=np.uint8), np.array(hi, dtype=np.uint8))
+            cnts, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            for c in sorted(cnts, key=cv2.contourArea, reverse=True)[:2]:
+                area = cv2.contourArea(c)
+                if area < 120:
+                    continue
+                x, y, w, h = cv2.boundingRect(c)
+                M = cv2.moments(c)
+                u = int(M["m10"] / M["m00"]) if M["m00"] > 0 else (x + w // 2)
+                v = int(M["m01"] / M["m00"]) if M["m00"] > 0 else (y + h // 2)
+                item: Dict[str, Any] = {
+                    "color": cname,
+                    "pixel_uv": [u, v],
+                    "bbox_xywh": [int(x), int(y), int(w), int(h)],
+                    "area_px": round(float(area), 1),
+                }
+                if depth_mm is not None and depth_mm.shape == ego_bgr.shape[:2]:
+                    p3d = self.kin.pixel_to_3d(
+                        u=u,
+                        v=v,
+                        depth_mm_img=depth_mm,
+                        body_q29=rstate["body_q"],
+                        base_quat_wxyz=rstate["base_quat"],
+                        mode=self.mode,
+                        real_intrinsics=head_intrinsics,
+                    )
+                    if p3d.get("ok"):
+                        item["depth_m"] = p3d["depth_m"]
+                        item["xyz_pelvis_m"] = p3d["xyz_pelvis_m"]
+                        item["horizontal_dist_m"] = p3d["horizontal_dist_m"]
+                detections.append(item)
+        return detections
+
+    def observe(self, save_path: Optional[str] = None) -> Dict[str, Any]:
+        frames = self.cameras.get_latest()
+        rstate = self.sonic.get_robot_state()
+        # Refresh hand state synchronously on observe so tactile values are fresh
+        try:
+            hstate = self.hands.get_state()
+            with self._hand_lock:
+                self._cached_hand_state = hstate
+        except Exception:
+            hstate = self.get_cached_hand_state()
+
+        fk = self.kin.get_fk_summary(rstate["body_q"], rstate["base_quat"])
+        panel = self._render_panel(frames, rstate, fk, hstate)
+        out_file = Path(save_path) if save_path else (self.runtime_dir / "latest_observe.jpg")
+        out_file.parent.mkdir(parents=True, exist_ok=True)
+        cv2.imwrite(str(out_file), panel, [int(cv2.IMWRITE_JPEG_QUALITY), 90])
+
+        # Also save individual views for close inspection if needed
+        if frames["ego_view_bgr"] is not None:
+            cv2.imwrite(str(self.runtime_dir / "latest_head.jpg"), frames["ego_view_bgr"])
+        if frames["right_wrist_bgr"] is not None:
+            cv2.imwrite(str(self.runtime_dir / "latest_right_wrist.jpg"), frames["right_wrist_bgr"])
+        if frames["left_wrist_bgr"] is not None:
+            cv2.imwrite(str(self.runtime_dir / "latest_left_wrist.jpg"), frames["left_wrist_bgr"])
+
+        detections = []
+        if frames["ego_view_bgr"] is not None:
+            detections = self.detect_color_blobs_3d(
+                frames["ego_view_bgr"], frames["ego_depth_mm"], rstate, frames.get("head_intrinsics")
+            )
+
+        return {
+            "ok": True,
+            "composite_image_path": str(out_file),
+            "mode": self.mode,
+            "sonic_connected": rstate["connected"],
+            "yaw_rel_init_deg": round(math.degrees(rstate["yaw_rel_init_rad"]), 2),
+            "fk": fk,
+            "hands": hstate,
+            "visual_color_Candidates_3d": detections,
+        }
+
+    def pixel_to_3d(self, u: float, v: float) -> Dict[str, Any]:
+        frames = self.cameras.get_latest()
+        if frames["ego_depth_mm"] is None:
+            return {"ok": False, "error": "Head depth image not available yet"}
+        rstate = self.sonic.get_robot_state()
+        with self._lock:
+            self.last_mark_uv = (int(round(u)), int(round(v)))
+        return self.kin.pixel_to_3d(
+            u=u,
+            v=v,
+            depth_mm_img=frames["ego_depth_mm"],
+            body_q29=rstate["body_q"],
+            base_quat_wxyz=rstate["base_quat"],
+            mode=self.mode,
+            real_intrinsics=frames.get("head_intrinsics"),
+        )
+
+    def walk(self, vx: float, vy: float, duration_s: float) -> Dict[str, Any]:
+        if not self.engaged:
+            self.engage()
+        max_spd = float(self.safety["max_walk_speed_mps"])
+        max_dur = float(self.safety["max_walk_duration_s"])
+        dur = float(np.clip(duration_s, 0.1, max_dur))
+        mag = math.hypot(vx, vy)
+        if mag < 1e-3:
+            return self.soft_stop()
+
+        spd = min(mag, max_spd)
+        dir_xy = np.array([vx / mag, vy / mag], dtype=np.float64)
+
+        with self._lock:
+            # Release upper-body lock during locomotion unless explicitly holding an object,
+            # or keep active if upper_active is already True!
+            self.loco_mode = 1  # slowWalk (most stable for tabletop approach!)
+            self.move_body_xy = dir_xy
+            self.loco_speed = spd
+            self.loco_EndTime = time.time() + dur
+            self.action_banner = f"WALK dir=({dir_xy[0]:+.2f},{dir_xy[1]:+.2f}) spd={spd:.2f}m/s dur={dur:.2f}s"
+
+        time.sleep(dur + 0.75)  # Wait for walk + automatic IDLE settle
+        return self.get_full_status()
+
+    def turn(self, delta_deg: float) -> Dict[str, Any]:
+        if not self.engaged:
+            self.engage()
+        max_step = float(self.safety["max_turn_step_deg"])
+        clamped_deg = float(np.clip(delta_deg, -max_step, max_step))
+        delta_rad = math.radians(clamped_deg)
+        steps = max(5, int(abs(clamped_deg) / 4.0))
+        step_dt = 0.08
+
+        with self._lock:
+            start_h = self.target_heading_rad
+            self.loco_mode = 1  # slowWalk with zero movement enables smooth in-place turn
+            self.move_body_xy[:] = 0.0
+            self.loco_speed = -1.0
+            self.loco_EndTime = 0.0
+            self.action_banner = f"TURN {clamped_deg:+.1f} deg"
+
+        for i in range(1, steps + 1):
+            with self._lock:
+                self.target_heading_rad = wrap_angle(start_h + delta_rad * (i / steps))
+            time.sleep(step_dt)
+
+        with self._lock:
+            self.loco_mode = 0
+            self.action_banner = f"IDLE (turned {clamped_deg:+.1f} deg)"
+        time.sleep(0.5)
+        return self.get_full_status()
+
+    def squat(self, height_m: Optional[float] = None) -> Dict[str, Any]:
+        if not self.engaged:
+            self.engage()
+        with self._lock:
+            if height_m is None or height_m < 0:
+                self.loco_mode = 0
+                self.squat_height = -1.0
+                self.action_banner = "STAND (mode=IDLE)"
+            else:
+                h = float(np.clip(height_m, self.safety["min_squat_height_m"], self.safety["max_squat_height_m"]))
+                self.loco_mode = 4
+                self.squat_height = h
+                self.action_banner = f"SQUAT height={h:.2f}m"
+        time.sleep(1.0)
+        return self.get_full_status()
+
+    def _schedule_upper_body(self, q_goal_mj17: np.ndarray, duration_s: float, banner: str) -> None:
+        rstate = self.sonic.get_robot_state()
+        dur = max(float(self.safety["min_arm_move_duration_s"]), float(duration_s))
+        with self._lock:
+            if not self.upper_active and rstate["connected"]:
+                q_start = rstate["body_q"][12:29].copy()
+            else:
+                q_start = self.ub_q_cur.copy()
+            max_delta = float(np.max(np.abs(q_goal_mj17 - q_start)))
+            min_vel_dur = max_delta / max(float(self.safety["max_joint_vel_rad_s"]), 0.2)
+            dur = max(dur, min_vel_dur)
+            self.ub_q_start = q_start
+            self.ub_q_goal = q_goal_mj17.copy()
+            self.ub_q_cur = q_start.copy()
+            self.ub_t0 = time.time()
+            self.ub_dur = dur
+            self.upper_active = True
+            self.action_banner = banner
+        time.sleep(dur + 0.20)
+
+    def look(self, waist_pitch_rad: float = 0.0, waist_yaw_rad: float = 0.0, duration_s: float = 1.2) -> Dict[str, Any]:
+        if not self.engaged:
+            self.engage()
+        rstate = self.sonic.get_robot_state()
+        with self._lock:
+            q_ub = self.ub_q_goal.copy() if self.upper_active else (
+                rstate["body_q"][12:29].copy() if rstate["connected"] else DEFAULT_UPPER17_MUJOCO.copy()
+            )
+        q_ub[0] = float(np.clip(waist_yaw_rad, -0.55, 0.55))
+        q_ub[1] = 0.0
+        q_ub[2] = float(np.clip(waist_pitch_rad, -0.20, 0.42))
+        self._schedule_upper_body(q_ub, duration_s, f"LOOK waist_pitch={q_ub[2]:+.2f} yaw={q_ub[0]:+.2f}")
+        return self.get_full_status()
+
+    def move_arm(
+        self,
+        side: str,
+        xyz: Optional[List[float]] = None,
+        delta_xyz: Optional[List[float]] = None,
+        grasp_style: str = "side",
+        rpy: Optional[List[float]] = None,
+        use_palm_center: bool = True,
+        allow_waist: bool = False,
+        duration_s: float = 1.6,
+    ) -> Dict[str, Any]:
+        if not self.engaged:
+            self.engage()
+        assert side in ("left", "right"), "side must be 'left' or 'right'"
+        rstate = self.sonic.get_robot_state()
+        q_seed = rstate["body_q"].copy() if rstate["connected"] else np.zeros(29, dtype=np.float64)
+        with self._lock:
+            if self.upper_active:
+                q_seed[12:29] = self.ub_q_goal.copy()
+
+        fk_now = self.kin.get_fk_summary(q_seed, rstate["base_quat"])
+        cur_ee = np.asarray(
+            (fk_now["left_palm_xyz"] if side == "left" else fk_now["right_palm_xyz"])
+            if use_palm_center
+            else (fk_now["left_wrist_xyz"] if side == "left" else fk_now["right_wrist_xyz"]),
+            dtype=np.float64,
+        )
+
+        if xyz is not None:
+            target = np.asarray(xyz, dtype=np.float64).reshape(3)
+        elif delta_xyz is not None:
+            target = cur_ee + np.asarray(delta_xyz, dtype=np.float64).reshape(3)
+        else:
+            return {"ok": False, "error": "Either xyz or delta_xyz must be provided"}
+
+        # Clamp to safe Cartesian workspace box in pelvis_level frame
+        ws = self.safety["palm_workspace"]
+        y_min = ws["y_left_min"] if side == "left" else ws["y_right_min"]
+        y_max = ws["y_left_max"] if side == "left" else ws["y_right_max"]
+        clamped = np.array(
+            [
+                np.clip(target[0], ws["x_min"], ws["x_max"]),
+                np.clip(target[1], y_min, y_max),
+                np.clip(target[2], ws["z_min"], ws["z_max"]),
+            ],
+            dtype=np.float64,
+        )
+
+        ik_res = self.kin.solve_arm_ik(
+            side=side,
+            target_xyz=clamped,
+            current_body_q29=q_seed,
+            base_quat_wxyz=rstate["base_quat"],
+            grasp_style=grasp_style,
+            target_rpy=rpy,
+            use_palm_center=use_palm_center,
+            allow_waist=allow_waist,
+        )
+        q_goal_ub = ik_res["upper_body_mj17"]
+        self._schedule_upper_body(
+            q_goal_ub,
+            duration_s,
+            f"MOVE_ARM {side} -> {np.round(clamped, 3).tolist()} ({grasp_style})",
+        )
+
+        st_after = self.get_full_status()
+        return {
+            "ok": ik_res["ok"],
+            "requested_xyz": np.round(target, 4).tolist(),
+            "clamped_xyz": np.round(clamped, 4).tolist(),
+            "ik_predicted_xyz": ik_res["achieved_xyz"],
+            "ik_pos_err_m": ik_res["pos_err_m"],
+            "ik_rot_err_rad": ik_res["rot_err_rad"],
+            "measured_fk_after": st_after["fk"],
+        }
+
+    def move_bimanual(
+        self,
+        left_xyz: List[float],
+        right_xyz: List[float],
+        grasp_style: str = "side",
+        left_rpy: Optional[List[float]] = None,
+        right_rpy: Optional[List[float]] = None,
+        use_palm_center: bool = True,
+        allow_waist: bool = False,
+        duration_s: float = 1.6,
+    ) -> Dict[str, Any]:
+        """Move BOTH left and right arms synchronously at 50 Hz (e.g. bimanual box squeezing & lifting)."""
+        if not self.engaged:
+            self.engage()
+        rstate = self.sonic.get_robot_state()
+        q_seed = rstate["body_q"].copy() if rstate["connected"] else np.zeros(29, dtype=np.float64)
+        with self._lock:
+            if self.upper_active:
+                q_seed[12:29] = self.ub_q_goal.copy()
+
+        ws = self.safety["palm_workspace"]
+        lt = np.asarray(left_xyz, dtype=np.float64).reshape(3)
+        rt = np.asarray(right_xyz, dtype=np.float64).reshape(3)
+        l_clamped = np.array([
+            np.clip(lt[0], ws["x_min"], ws["x_max"]),
+            np.clip(lt[1], ws["y_left_min"], ws["y_left_max"]),
+            np.clip(lt[2], ws["z_min"], ws["z_max"]),
+        ], dtype=np.float64)
+        r_clamped = np.array([
+            np.clip(rt[0], ws["x_min"], ws["x_max"]),
+            np.clip(rt[1], ws["y_right_min"], ws["y_right_max"]),
+            np.clip(rt[2], ws["z_min"], ws["z_max"]),
+        ], dtype=np.float64)
+
+        ik_res = self.kin.solve_bimanual_ik(
+            left_target_xyz=l_clamped,
+            right_target_xyz=r_clamped,
+            current_body_q29=q_seed,
+            base_quat_wxyz=rstate["base_quat"],
+            grasp_style=grasp_style,
+            left_rpy=left_rpy,
+            right_rpy=right_rpy,
+            use_palm_center=use_palm_center,
+            allow_waist=allow_waist,
+        )
+        self._schedule_upper_body(
+            ik_res["upper_body_mj17"],
+            duration_s,
+            f"MOVE_BIMANUAL L={np.round(l_clamped, 2).tolist()} R={np.round(r_clamped, 2).tolist()}",
+        )
+        st_after = self.get_full_status()
+        return {
+            "ok": ik_res["ok"],
+            "left_clamped_xyz": np.round(l_clamped, 4).tolist(),
+            "right_clamped_xyz": np.round(r_clamped, 4).tolist(),
+            "left_ik_xyz": ik_res["left_achieved_xyz"],
+            "right_ik_xyz": ik_res["right_achieved_xyz"],
+            "left_pos_err_m": ik_res["left_pos_err_m"],
+            "right_pos_err_m": ik_res["right_pos_err_m"],
+            "measured_fk_after": st_after["fk"],
+        }
+
+    def home_arms(self, release_override: bool = False, duration_s: float = 1.6) -> Dict[str, Any]:
+        if not self.engaged:
+            self.engage()
+        self._schedule_upper_body(DEFAULT_UPPER17_MUJOCO.copy(), duration_s, "HOME_ARMS")
+        if release_override:
+            with self._lock:
+                self.upper_active = False
+                self.action_banner = "IDLE (upper body released to planner)"
+        return self.get_full_status()
+
+    def hand_command(
+        self,
+        side: str,
+        preset: Optional[str] = None,
+        pos_1000: Optional[List[int]] = None,
+        speed: int = 350,
+    ) -> Dict[str, Any]:
+        with self._lock:
+            self.action_banner = f"HAND {side} -> {preset if preset else pos_1000}"
+        if preset:
+            st = self.hands.set_preset(side=side, preset=preset, speed_1000=speed)
+        elif pos_1000 is not None:
+            l_p = pos_1000 if side in ("left", "both") else None
+            r_p = pos_1000 if side in ("right", "both") else None
+            st = self.hands.set_positions_1000(left_1000=l_p, right_1000=r_p, speed_1000=speed)
+        else:
+            return {"ok": False, "error": "Provide preset or pos_1000"}
+        time.sleep(0.35)
+        st = self.hands.get_state()
+        with self._hand_lock:
+            self._cached_hand_state = st
+        return {"ok": True, "hands": st}
+
+    def grasp_tactile(self, side: str, style: str = "power", force_thresh: Optional[float] = None) -> Dict[str, Any]:
+        tg = self.cfg["tactile_grasp"]
+        thresh = (
+            float(force_thresh)
+            if force_thresh is not None
+            else float(tg["sim_force_thresh_N"] if self.mode == "sim" else tg["real_force_thresh_raw"])
+        )
+        with self._lock:
+            self.action_banner = f"GRASP_TACTILE {side} ({style}, thresh={thresh})"
+        extra_close = int(
+            tg.get("sim_extra_close_1000", 260)
+            if self.mode == "sim"
+            else tg.get("real_extra_close_1000", 80)
+        )
+        res = self.hands.grasp_tactile(
+            side=side,
+            style=style,
+            force_thresh=thresh,
+            max_close_1000=int(tg["max_close_1000"]),
+            extra_squeeze_1000=extra_close,
+        )
+        with self._lock:
+            self.action_banner = f"GRASP_TACTILE {side}: {'GRASPED' if res['grasped'] else 'NO_OBJECT'}"
+        return res
+
+    def shutdown(self) -> None:
+        self._running = False
+        self.cameras.close()
+        self.hands.close()
+        self.sonic.close()
+
+
+def make_http_handler(daemon: RuaControllerDaemon):
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, fmt: str, *args: Any) -> None:
+            pass  # Keep daemon stdout clean
+
+        def _send_json(self, obj: Dict[str, Any], code: int = 200) -> None:
+            raw = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_GET(self) -> None:
+            if self.path == "/status":
+                self._send_json(daemon.get_full_status())
+            elif self.path.startswith("/hud_frame.jpg"):
+                panel = daemon.render_current_hud_bgr()
+                _, buf = cv2.imencode(".jpg", panel, [int(cv2.IMWRITE_JPEG_QUALITY), 85])
+                raw = buf.tobytes()
+                self.send_response(200)
+                self.send_header("Content-Type", "image/jpeg")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+            else:
+                self._send_json({"ok": False, "error": f"Unknown endpoint {self.path}"}, 404)
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(length).decode("utf-8")) if length > 0 else {}
+            try:
+                if self.path == "/engage":
+                    self._send_json(daemon.engage())
+                elif self.path == "/stop":
+                    self._send_json(daemon.soft_stop())
+                elif self.path == "/observe":
+                    self._send_json(daemon.observe(save_path=body.get("save_path")))
+                elif self.path == "/pixel_to_3d":
+                    self._send_json(daemon.pixel_to_3d(u=float(body["u"]), v=float(body["v"])))
+                elif self.path == "/walk":
+                    self._send_json(
+                        daemon.walk(
+                            vx=float(body.get("vx", 0.0)),
+                            vy=float(body.get("vy", 0.0)),
+                            duration_s=float(body.get("duration_s", 1.0)),
+                        )
+                    )
+                elif self.path == "/turn":
+                    self._send_json(daemon.turn(delta_deg=float(body["deg"])))
+                elif self.path == "/squat":
+                    self._send_json(daemon.squat(height_m=body.get("height_m")))
+                elif self.path == "/look":
+                    self._send_json(
+                        daemon.look(
+                            waist_pitch_rad=float(body.get("waist_pitch", 0.0)),
+                            waist_yaw_rad=float(body.get("waist_yaw", 0.0)),
+                            duration_s=float(body.get("duration_s", 1.2)),
+                        )
+                    )
+                elif self.path == "/move_arm":
+                    self._send_json(
+                        daemon.move_arm(
+                            side=str(body["side"]),
+                            xyz=body.get("xyz"),
+                            delta_xyz=body.get("delta_xyz"),
+                            grasp_style=str(body.get("grasp_style", "side")),
+                            rpy=body.get("rpy"),
+                            use_palm_center=bool(body.get("use_palm_center", True)),
+                            allow_waist=bool(body.get("allow_waist", False)),
+                            duration_s=float(body.get("duration_s", 1.6)),
+                        )
+                    )
+                elif self.path == "/move_bimanual":
+                    self._send_json(
+                        daemon.move_bimanual(
+                            left_xyz=body["left_xyz"],
+                            right_xyz=body["right_xyz"],
+                            grasp_style=str(body.get("grasp_style", "side")),
+                            left_rpy=body.get("left_rpy"),
+                            right_rpy=body.get("right_rpy"),
+                            use_palm_center=bool(body.get("use_palm_center", True)),
+                            allow_waist=bool(body.get("allow_waist", False)),
+                            duration_s=float(body.get("duration_s", 1.6)),
+                        )
+                    )
+                elif self.path == "/home_arms":
+                    self._send_json(
+                        daemon.home_arms(
+                            release_override=bool(body.get("release_override", False)),
+                            duration_s=float(body.get("duration_s", 1.6)),
+                        )
+                    )
+                elif self.path == "/hand":
+                    self._send_json(
+                        daemon.hand_command(
+                            side=str(body["side"]),
+                            preset=body.get("preset"),
+                            pos_1000=body.get("pos_1000"),
+                            speed=int(body.get("speed", 350)),
+                        )
+                    )
+                elif self.path == "/grasp_tactile":
+                    self._send_json(
+                        daemon.grasp_tactile(
+                            side=str(body["side"]),
+                            style=str(body.get("style", "power")),
+                            force_thresh=body.get("force_thresh"),
+                        )
+                    )
+                else:
+                    self._send_json({"ok": False, "error": f"Unknown POST {self.path}"}, 404)
+            except Exception as exc:
+                self._send_json({"ok": False, "error": str(exc)}, 500)
+
+    return Handler
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="RUA 50Hz Control & Multi-View HUD Daemon")
+    parser.add_argument("--config", type=str, default=str(REPO_ROOT / "rua_test" / "config.yaml"))
+    parser.add_argument("--mode", type=str, choices=["sim", "real"], default=None)
+    parser.add_argument("--no-hud", action="store_true", help="Disable auto-popup OpenCV HUD window")
+    args = parser.parse_args()
+
+    with open(args.config, "r", encoding="utf-8") as f:
+        cfg = yaml.safe_load(f)
+
+    mode = args.mode or cfg.get("mode", "sim")
+    daemon = RuaControllerDaemon(cfg=cfg, mode=mode, enable_hud=not args.no_hud)
+
+    host = cfg["network"]["daemon_host"]
+    port = int(cfg["network"]["daemon_port"])
+    server = ThreadingHTTPServer((host, port), make_http_handler(daemon))
+    print(f"[RUA Daemon] Running in --mode {mode} | HTTP control API on http://{host}:{port}", flush=True)
+    print(f"[RUA Daemon] SONIC ZMQ PUB bound on tcp://*:{cfg['network']['sonic_cmd_port']} | SUB g1_debug on {cfg['network']['sonic_debug_port']}", flush=True)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("\n[RUA Daemon] Shutting down...")
+    finally:
+        server.server_close()
+        daemon.shutdown()
+
+
+if __name__ == "__main__":
+    main()
