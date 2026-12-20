@@ -558,7 +558,7 @@ class TestSimResetAndRecovery(unittest.TestCase):
         self.addCleanup(client.close)
 
         self.assertFalse(bridge.pop_reset_objects_request())
-        reply = client.reset_sim_objects()
+        reply = client.reset_sim_objects(wait=False)
         self.assertTrue(reply["ok"])
         self.assertTrue(reply["reset_objects"])
         self.assertTrue(bridge.pop_reset_objects_request())

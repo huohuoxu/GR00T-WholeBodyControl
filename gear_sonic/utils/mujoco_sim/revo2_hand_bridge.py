@@ -10,7 +10,7 @@ Channel ordering (0..5) is aligned 100% with the real BrainCo Stark RS-485/ROS2 
   [5] pinky_proximal_joint    (pinky      : 0 ~ 1.41000 rad <-> 0 ~ 1000)
 """
 
-from threading import Lock, Thread
+from threading import RLock, Thread
 from typing import Any, Dict, Optional
 import numpy as np
 import zmq
@@ -69,20 +69,86 @@ def external_touch_forces(model, data, sensor_bodies, forces):
     return {name: value if sensor_bodies[name] in touched else 0.0 for name, value in forces.items()}
 
 
+def contact_force_breakdown(model, data, side, target_body_name=None):
+    """Offline referee only. Sum contact-frame force magnitudes in newtons.
+
+    A contact between two fingers counts once in totals and once for each
+    participating hand body in by_body. Torques are excluded.
+    """
+    import mujoco
+
+    if side not in ("left", "right"):
+        raise ValueError("Expected left or right hand")
+    prefixes = tuple(f"{side}_{digit}_" for digit in ("thumb", "index", "middle", "ring", "pinky"))
+    robot_root = model.body_rootid[model.body("pelvis").id]
+
+    def categories():
+        return {key: dict(normal_N=0.0, tangential_N=0.0, count=0)
+                for key in ("target", "work_table", "self_robot", "other_external")}
+
+    totals, by_body = categories(), {}
+    f6 = np.empty(6)
+    for ci, pair in enumerate(model.geom_bodyid[data.contact.geom]):
+        names = [model.body(int(b)).name for b in pair]
+        hands = [i for i, name in enumerate(names)
+                 if name == f"{side}_base_link" or name.startswith(prefixes)]
+        if not hands:
+            continue
+        other = 1 - hands[0]
+        if names[other] == target_body_name:
+            category = "target"
+        elif names[other] == "work_table":
+            category = "work_table"
+        elif model.body_rootid[pair[other]] == robot_root:
+            category = "self_robot"
+        else:
+            category = "other_external"
+
+        mujoco.mj_contactForce(model, data, ci, f6)
+        normal = float(f6[0])
+        tangential = float(np.hypot(f6[1], f6[2]))
+        buckets = [totals[category]]
+        for i in hands:
+            if names[i] not in by_body:
+                by_body[names[i]] = categories()
+            buckets.append(by_body[names[i]][category])
+        for bucket in buckets:
+            bucket["normal_N"] += normal
+            bucket["tangential_N"] += tangential
+            bucket["count"] += 1
+    return {"totals": totals, "by_body": by_body}
+
+
 class Revo2HandZmqBridge:
     """Non-blocking background ZMQ REP server for Revo2 hand commands and tactile state."""
 
     def __init__(self, port: int = 5560, host: str = "127.0.0.1"):
         self.port = port
         self.host = host
-        self._lock = Lock()
+        self._lock = RLock()
         self._left_target = np.zeros(6, dtype=np.float64)
         self._right_target = np.zeros(6, dtype=np.float64)
+        self._episode_id = 1
+        self._sample_seq = 0
+        self._command_seq = 0
+        self._applied_command_seq = 0
+        self._left_applied = np.zeros(6, dtype=np.float64)
+        self._right_applied = np.zeros(6, dtype=np.float64)
         self._has_zmq_cmd = False
         self._elastic_band_override: Optional[bool] = None
         self._reset_objects_requested = False
         self._latest_state: Dict[str, Any] = {
             "sim_time": 0.0,
+            "episode_id": self._episode_id,
+            "sample_seq": self._sample_seq,
+            "command_seq": self._command_seq,
+            "applied_command_seq": self._applied_command_seq,
+            "left_q_requested": self._left_target.tolist(),
+            "right_q_requested": self._right_target.tolist(),
+            "left_q_applied": self._left_applied.tolist(),
+            "right_q_applied": self._right_applied.tolist(),
+            "left_dq_active": [0.0] * 6,
+            "right_dq_active": [0.0] * 6,
             "active_joint_labels": ["thumb_flex", "thumb_aux", "index", "middle", "ring", "pinky"],
             "upper_limits_rad": REVO2_UPPER_LIMITS.tolist(),
             "left_q_target": [0.0] * 6,
@@ -99,8 +165,21 @@ class Revo2HandZmqBridge:
         self._thread.start()
 
     def get_targets(self):
+        return self.get_targets_with_seq()[:3]
+
+    def get_targets_with_seq(self):
         with self._lock:
-            return self._left_target.copy(), self._right_target.copy(), self._has_zmq_cmd
+            return self._left_target.copy(), self._right_target.copy(), self._has_zmq_cmd, self._command_seq
+
+    def state_transaction(self):
+        """Group reset and sample updates so ZMQ readers see one complete snapshot."""
+        return self._lock
+
+    def mark_episode_reset(self):
+        """Called by the physics thread once the scene has been restored."""
+        with self._lock:
+            self._episode_id += 1
+            self._latest_state["episode_id"] = self._episode_id
 
     def pop_elastic_band_override(self) -> Optional[bool]:
         with self._lock:
@@ -123,11 +202,32 @@ class Revo2HandZmqBridge:
         right_q_all: Dict[str, float],
         touch_forces: Dict[str, float],
         external_forces: Optional[Dict[str, float]] = None,
+        *,
+        left_q_applied=None,
+        right_q_applied=None,
+        applied_command_seq=None,
+        left_dq_active=None,
+        right_dq_active=None,
     ):
         with self._lock:
             self._latest_state["sim_time"] = float(sim_time)
-            self._latest_state["left_q_target"] = self._left_target.tolist()
-            self._latest_state["right_q_target"] = self._right_target.tolist()
+            self._sample_seq += 1
+            state = self._latest_state
+            state["sample_seq"] = self._sample_seq
+            state["episode_id"] = self._episode_id
+            if left_q_applied is not None:
+                self._left_applied[:] = left_q_applied
+                state["left_q_target"] = state["left_q_applied"] = self._left_applied.tolist()
+            if right_q_applied is not None:
+                self._right_applied[:] = right_q_applied
+                state["right_q_target"] = state["right_q_applied"] = self._right_applied.tolist()
+            if applied_command_seq is not None:
+                self._applied_command_seq = int(applied_command_seq)
+                state["applied_command_seq"] = self._applied_command_seq
+            if left_dq_active is not None:
+                state["left_dq_active"] = list(map(float, left_dq_active))
+            if right_dq_active is not None:
+                state["right_dq_active"] = list(map(float, right_dq_active))
             self._latest_state["left_q_active"] = [float(x) for x in left_q_active]
             self._latest_state["right_q_active"] = [float(x) for x in right_q_active]
             self._latest_state["left_q_all"] = left_q_all
@@ -194,18 +294,22 @@ class Revo2HandZmqBridge:
                             self._convert_to_rad(arr, unit), 0.0, REVO2_UPPER_LIMITS
                         )
                         self._has_zmq_cmd = True
-                self._latest_state["left_q_target"] = self._left_target.tolist()
-                self._latest_state["right_q_target"] = self._right_target.tolist()
             elif cmd == "reset":
                 self._left_target[:] = 0.0
                 self._right_target[:] = 0.0
                 self._has_zmq_cmd = False
-                self._latest_state["left_q_target"] = [0.0] * 6
-                self._latest_state["right_q_target"] = [0.0] * 6
             elif cmd == "set_elastic_band":
                 self._elastic_band_override = bool(req.get("enable", False))
             elif cmd == "reset_objects":
                 self._reset_objects_requested = True
+                return {"ok": True, "reset_requested": True, "episode_id": self._episode_id,
+                        "state": dict(self._latest_state)}
+
+            if cmd in ("set_targets", "reset"):
+                self._command_seq += 1
+                self._latest_state["command_seq"] = self._command_seq
+                self._latest_state["left_q_requested"] = self._left_target.tolist()
+                self._latest_state["right_q_requested"] = self._right_target.tolist()
 
             return {"ok": True, "state": dict(self._latest_state)}
 

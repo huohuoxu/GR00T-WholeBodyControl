@@ -75,6 +75,9 @@ class UnifiedHandClient:
         self._direct_opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         self._sim: Optional[SimRevo2Backend] = None
         if self.mode == "sim":
+            self._last_episode = None
+            self._last_time = None
+            self._last_sample = 0
             self._controllers = {
                 side: SimHandPrimitiveController(side, **(sim_tactile_primitives or {}))
                 for side in ("left", "right")
@@ -109,7 +112,10 @@ class UnifiedHandClient:
         if self._sim is None:
             raise RuntimeError("Hand client closed")
         try:
-            return self._sim._request(payload)["state"]
+            response = self._sim._request(payload)
+            if payload.get("cmd") == "reset_objects" and not response.get("ok", True):
+                return response
+            return response["state"]
         except Exception:
             self._reconnect_sim()
             raise
@@ -121,9 +127,21 @@ class UnifiedHandClient:
             forces = raw.get("external_touch_forces_N", forces)
         return [float(forces.get(f"{side}_{name}_touch", 0)) for name in FINGER_NAMES_5]
 
+    def _check_sim_episode(self, raw) -> bool:
+        """Check under _io_lock, including just before arming a new command."""
+        episode = raw.get("episode_id")
+        changed = ((self._last_episode is not None and episode != self._last_episode)
+                   or (self._last_time is not None and raw["sim_time"] < self._last_time))
+        self._last_episode = episode
+        if changed:
+            for controller in self._controllers.values():
+                controller.disarm()
+            self._last_time = None
+            self._last_sample = 0
+        return changed
+
     def _sim_primitive_loop(self) -> None:
         period = 1 / self._controllers["left"].loop_hz
-        last_time = None
         while not self._stop.is_set():
             start = time.monotonic()
             try:
@@ -136,14 +154,18 @@ class UnifiedHandClient:
                         # A paused simulator must not accumulate slew steps
                         # or classify stiffness from copies of a single frame.
                         now = raw["sim_time"]
-                        if now != last_time:
+                        seq = raw.get("sample_seq", 0)
+                        if (not self._check_sim_episode(raw) and now != self._last_time
+                                and (seq <= 0 or seq > self._last_sample)):
                             targets = {
                                 s: c.step(now, raw[f"{s}_q_active"], self._forces(raw, s, external=True))
                                 for s, c in active.items()
                             }
+                            self._last_time = now
+                            if seq > 0:
+                                self._last_sample = seq
                             if not self._stop.is_set():
                                 self._sim_request(cmd="set_targets", unit="1000", **targets)
-                                last_time = now
             except RuntimeError as exc:
                 logging.warning("Sim primitive loop: %s", exc)
                 self._stop.wait(0.2)
@@ -151,6 +173,11 @@ class UnifiedHandClient:
 
     def _sim_state(self, raw) -> Dict[str, Any]:
         st = {"mode": "sim", "touch_unit": "N", "primitive_status": {}}
+        for key in ("sim_time", "episode_id", "sample_seq", "command_seq", "applied_command_seq",
+                    "left_q_applied", "right_q_applied", "left_q_requested", "right_q_requested",
+                    "left_dq_active", "right_dq_active"):
+            if key in raw:
+                st[key] = raw[key]
         for side, controller in self._controllers.items():
             forces = self._forces(raw, side)
             st[f"{side}_pos_1000"] = rad_to_stark1000(raw[f"{side}_q_active"]).tolist()
@@ -168,7 +195,9 @@ class UnifiedHandClient:
         if self.mode == "real":
             return self._http_json("/hand/state")
         with self._io_lock:
-            return self._sim_state(self._sim_request(cmd="get_state"))
+            raw = self._sim_request(cmd="get_state")
+            self._check_sim_episode(raw)
+            return self._sim_state(raw)
 
     def command(self, left_1000=None, right_1000=None, speed=350) -> Dict[str, Any]:
         return self.set_positions_1000(left_1000, right_1000, speed)
@@ -342,6 +371,7 @@ class UnifiedHandClient:
 
         with self._io_lock:
             raw = self._sim_request(cmd="get_state")
+            self._check_sim_episode(raw)
             for side, cmd in commands.items():
                 for s in (("left", "right") if side == "both" else (side,)):
                     self._controllers[s].sm.set_command(**cmd)
@@ -405,13 +435,32 @@ class UnifiedHandClient:
             with self._io_lock:
                 self._sim_request(cmd="set_elastic_band", enable=bool(enable))
 
-    def reset_sim_objects(self) -> Dict[str, Any]:
+    def reset_sim_objects(self, wait: bool = True, timeout_s: float = 2.0) -> Dict[str, Any]:
         if self.mode != "sim":
             raise RuntimeError("reset_sim_objects() is only supported in sim mode")
-        with self._io_lock:
+        with self._command_lock, self._io_lock:
+            for controller in self._controllers.values():
+                controller.disarm()
+            prev_ep = self._sim_request(cmd="get_state").get("episode_id", 0)
             resp = self._sim_request(cmd="reset_objects")
-        ok = bool(resp.get("ok", True))
-        return {"ok": ok, "mode": "sim", "reset_objects": ok}
+            cur_ep = resp.get("episode_id", prev_ep)
+            ok = bool(resp.get("ok", True))
+            if not wait:
+                return {"ok": ok, "mode": "sim", "reset_objects": ok, "episode_id": cur_ep}
+
+            deadline = time.monotonic() + timeout_s
+            while ok and cur_ep <= prev_ep and time.monotonic() < deadline:
+                raw = self._sim_request(cmd="get_state")
+                cur_ep = raw.get("episode_id", prev_ep)
+                if cur_ep <= prev_ep:
+                    time.sleep(min(0.005, max(0, deadline - time.monotonic())))
+            acked = ok and cur_ep > prev_ep
+            result = {"ok": acked, "mode": "sim", "reset_objects": acked,
+                      "episode_id": cur_ep, "prev_episode_id": prev_ep}
+            if not acked:
+                result["error"] = ("Timed out waiting for simulator episode reset" if ok
+                                   else resp.get("error", "Object reset failed"))
+            return result
 
     def close(self) -> None:
         self._stop.set()

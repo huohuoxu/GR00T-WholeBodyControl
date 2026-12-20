@@ -136,6 +136,7 @@ class RuaControllerDaemon(ManipulationSkills):
             "right_touch": [0, 0, 0, 0, 0],
         }
         self._hand_lock = threading.Lock()
+        self._hand_cache_epoch = 0
 
         self._running = True
         self._ctrl_thread = threading.Thread(target=self._control_loop_50hz, daemon=True)
@@ -162,9 +163,12 @@ class RuaControllerDaemon(ManipulationSkills):
     def _hand_poll_loop(self) -> None:
         while self._running:
             try:
+                epoch = self._hand_cache_epoch
                 st = self.hands.get_state()
                 with self._hand_lock:
-                    self._cached_hand_state = st
+                    # Discard a poll that was in flight when the cache was cleared.
+                    if epoch == self._hand_cache_epoch:
+                        self._cached_hand_state = st
             except Exception:
                 pass
             time.sleep(0.15)
@@ -742,6 +746,10 @@ class RuaControllerDaemon(ManipulationSkills):
         res = self._hand_call(self.hands.reset_sim_objects)
         if not res.get("ok", True) or not res.get("reset_objects", True):
             return {"ok": False, "reset_objects": False, "error": res.get("error", "Object reset failed")}
+        if hasattr(self, "_cached_hand_state"):
+            with self._hand_lock:
+                self._hand_cache_epoch = getattr(self, "_hand_cache_epoch", 0) + 1
+                self._cached_hand_state = {}
         self._record_hand_change("both", released=True)
         with self._observe_lock:
             self._last_observe = None

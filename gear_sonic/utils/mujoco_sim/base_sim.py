@@ -72,6 +72,9 @@ class DefaultEnv:
         self.unitree_bridge = None
         self.hand_type = self.config.get("HAND_TYPE", "dex3")
         self.revo2_bridge = None
+        self._last_left_applied = np.zeros(6)
+        self._last_right_applied = np.zeros(6)
+        self._last_applied_cmd_seq = 0
         self.onscreen = onscreen
 
         self.init_scene()
@@ -388,7 +391,7 @@ class DefaultEnv:
             right_tgt = np.zeros(self.num_hand_dof)
             has_zmq = False
             if self.revo2_bridge is not None:
-                left_tgt, right_tgt, has_zmq = self.revo2_bridge.get_targets()
+                left_tgt, right_tgt, has_zmq, cmd_seq = self.revo2_bridge.get_targets_with_seq()
             if not has_zmq and self.unitree_bridge is not None:
                 if self.unitree_bridge.left_hand_cmd_received:
                     left_tgt = np.clip(
@@ -408,6 +411,11 @@ class DefaultEnv:
                         0.0,
                         REVO2_UPPER_LIMITS,
                     )
+            if self.revo2_bridge is not None:
+                # Latch after SDK fallback. prepare_obs publishes these on the next tick.
+                self._last_left_applied = left_tgt.copy()
+                self._last_right_applied = right_tgt.copy()
+                self._last_applied_cmd_seq = cmd_seq
             return np.concatenate((left_tgt, right_tgt))
 
         left_hand_torques = np.zeros(self.num_hand_dof)
@@ -508,6 +516,11 @@ class DefaultEnv:
                 }
                 self.revo2_bridge.update_state(
                     sim_time=self.mj_data.time,
+                    left_q_applied=self._last_left_applied,
+                    right_q_applied=self._last_right_applied,
+                    applied_command_seq=self._last_applied_cmd_seq,
+                    left_dq_active=obs["left_hand_dq"],
+                    right_dq_active=obs["right_hand_dq"],
                     left_q_active=obs["left_hand_q"],
                     right_q_active=obs["right_hand_q"],
                     left_q_all=left_all,
@@ -542,14 +555,17 @@ class DefaultEnv:
             self.mj_data.qpos[qadr : qadr + nq] = self.mj_model.qpos0[qadr : qadr + nq]
             self.mj_data.qvel[dadr : dadr + nv] = 0.0
             count += 1
-        if count > 0:
-            mujoco.mj_forward(self.mj_model, self.mj_data)
+        mujoco.mj_forward(self.mj_model, self.mj_data)
         return count
 
     def sim_step(self):
         if self.revo2_bridge is not None and self.revo2_bridge.pop_reset_objects_request():
             self.reset_non_robot_objects()
-        self.obs = self.prepare_obs()
+            with self.revo2_bridge.state_transaction():
+                self.revo2_bridge.mark_episode_reset()
+                self.obs = self.prepare_obs()
+        else:
+            self.obs = self.prepare_obs()
         if self.unitree_bridge is not None:
             self.unitree_bridge.PublishLowState(self.obs)
             if self.unitree_bridge.joystick:
