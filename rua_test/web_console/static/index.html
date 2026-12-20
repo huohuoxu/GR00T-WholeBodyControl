@@ -1,0 +1,300 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>G1 · RUA Console</title>
+<style>
+:root{color-scheme:dark;--bg:#0a1016;--panel:#121c26;--line:#2a3949;--muted:#a2b4c6;--green:#67edbe;--blue:#8bccff;--amber:#ffc577}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:#f1f6fa;font:14px system-ui,sans-serif}
+header,.row,.title{display:flex;align-items:center;gap:10px}
+header{position:sticky;top:0;z-index:5;padding:12px 2vw;background:#101923;border-bottom:1px solid var(--line);flex-wrap:wrap}
+.logo{font-size:19px;font-weight:800;margin-right:10px;letter-spacing:-.5px}
+.logo span{border-radius:6px;color:#09201e;background:var(--green);padding:4px 7px;margin-right:9px}
+.grow{flex:1}
+.tag,kbd,.mono,pre,.label{font:13px ui-monospace,monospace;font-variant-numeric:tabular-nums}
+.tag{background:#1e2d3c;border-radius:5px;padding:6px 9px;white-space:nowrap}
+.good{color:var(--green)} .warn{color:var(--amber)} .muted,small{color:var(--muted)}
+button,select{border-radius:6px;background:#203042;color:inherit;border:1px solid #40546a;padding:10px 8px;font:600 14px system-ui;min-width:0;cursor:pointer}
+button:hover:not(:disabled),select:hover{background:#32495e;border-color:#a5c6e1}
+:focus-visible{outline:3px solid var(--amber)}
+button:disabled{opacity:.48;cursor:default}
+button:active{transform:translateY(1px)}
+button.primary{color:#052522;background:var(--green);border-color:var(--green)}
+button.primary:hover:not(:disabled){background:#a5ffde}
+#stop{background:#ff485b;color:#230007;border:1px solid #ff8996;font-weight:850;font-size:15px;padding:11px 16px}
+#stop:hover{background:#ff7883}
+kbd{font-size:11px;opacity:.85;border:1px solid currentColor;padding:1px 4px;border-radius:4px;margin-left:4px}
+main{display:grid;grid-template-columns:minmax(0,1fr) minmax(324px,27%);max-width:1830px;margin:auto;gap:16px;padding:16px 2vw 24px}
+section,aside,article{min-width:0}
+article,aside{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:14px}
+.title{justify-content:space-between;flex-wrap:wrap;margin-bottom:10px}
+h2,h3{margin:0;font-size:15px}
+h3,.label{color:var(--muted);font-size:12px;letter-spacing:1.2px;text-transform:uppercase}
+h3{margin:16px 0 9px}
+.views{display:grid;grid-template-columns:2.69fr 1fr;gap:9px}
+.wrists,.stack{display:grid;gap:9px}
+figure{position:relative;margin:0;border-radius:8px;overflow:hidden;background:#04070b;outline:1px solid var(--line)}
+#mainView{aspect-ratio:848/480;cursor:crosshair}
+figure img,canvas{display:block;width:100%;height:100%;position:absolute;inset:0}
+figcaption{position:absolute;top:9px;left:9px;background:#081017dc;border-radius:4px;padding:5px 8px;font:12px monospace;pointer-events:none}
+[hidden]{display:none!important}
+.target{padding:12px;min-height:78px;margin:10px 0;background:#142331;border-left:3px solid var(--blue);border-radius:5px}
+.target .row{flex-wrap:wrap}
+#coords{margin-top:7px;line-height:1.5}
+.hands,.two,.three,.nudges{display:grid;gap:8px;grid-template-columns:repeat(2,minmax(0,1fr))}
+.three,.nudges{grid-template-columns:repeat(3,minmax(0,1fr))}
+.hands{margin-bottom:10px}
+.forces{display:grid;grid-template-columns:repeat(5,1fr);gap:9px;margin-top:12px}
+.forces div{min-width:0}
+progress{width:100%;height:8px;display:block;margin:5px 0;accent-color:var(--green)}
+select{width:100%;margin-top:5px}
+hr{border:none;border-top:1px solid var(--line);margin:15px 0}
+.wide{width:100%}
+pre{white-space:pre-wrap;overflow:auto;max-height:124px;color:#c9e4ff;margin:0;line-height:1.5;overflow-wrap:anywhere}
+#logStatus{max-width:100%;overflow-wrap:anywhere}
+#previewBtn{padding:4px 9px;font-size:12px}
+input{accent-color:var(--green)}
+@media(max-width:1050px){main{grid-template-columns:minmax(0,1fr) 310px;gap:10px}.views{grid-template-columns:1fr}.wrists{grid-template-columns:1fr 1fr}.wrists figure{aspect-ratio:4/3}.hands{grid-template-columns:1fr}.logo{font-size:16px}header{gap:6px}}
+@media(max-width:740px){main{grid-template-columns:1fr}header{position:static}.hands{grid-template-columns:1fr}#stop{position:fixed;bottom:10px;right:10px;z-index:10}body{padding-bottom:60px}}
+</style>
+</head>
+<body>
+<header>
+  <div class="logo"><span>G1</span> RUA Console</div>
+  <strong class="tag" id="mode">—</strong><span class="tag" id="sonic">SONIC · —</span>
+  <span class="tag" id="engaged">—</span><span class="mono" id="tilt">Tilt —</span>
+  <div class="grow"></div>
+  <button id="engage" data-tool="engage">Engage</button>
+  <button id="soft">Soft Stop</button><button id="stop">ABORT E-STOP <kbd>Esc</kbd></button>
+</header>
+<main>
+<section>
+  <div class="title"><h2>Gemini 335 <small id="age"></small></h2>
+    <div class="row"><button id="previewBtn" disabled>Mask preview</button>
+      <label><input type="checkbox" id="depth"> Head depth</label></div>
+  </div>
+  <div class="views">
+    <figure id="mainView">
+      <img id="head" alt="Waiting for Gemini 335" data-view="head">
+      <canvas id="cross"></canvas><img id="preview" hidden alt="Selected segmentation">
+      <figcaption id="caption">HEAD · RGB</figcaption>
+    </figure>
+    <div class="wrists">
+      <figure><img data-view="left_wrist" alt="Waiting for left wrist"><figcaption>LEFT WRIST</figcaption></figure>
+      <figure><img data-view="right_wrist" alt="Waiting for right wrist"><figcaption>RIGHT WRIST</figcaption></figure>
+    </div>
+  </div>
+  <div class="target">
+    <div class="row"><strong id="target">Click the head image to locate a target</strong>
+      <span id="reach"></span><span id="recommend" class="good"></span></div>
+    <div id="coords" class="mono muted">Pelvis frame · X forward / Y left / Z up · meters</div>
+  </div>
+  <div class="hands" id="hands"></div>
+  <article><div class="title"><h2>Action log</h2><span class="mono" id="logStatus">Ready</span></div>
+    <pre id="log">Waiting for a command</pre>
+  </article>
+</section>
+<aside>
+  <div class="title"><h2>Locomotion</h2><span class="mono muted">10 cm / 15°</span></div>
+  <div class="three">
+    <button data-turn="15">Turn Left <kbd>Q</kbd></button><button data-walk="0.1,0">Walk Fwd <kbd>W</kbd></button><button data-turn="-15">Turn Right <kbd>E</kbd></button>
+    <button data-walk="0,0.1">Walk Left <kbd>A</kbd></button><button data-walk="-0.1,0">Walk Back <kbd>S</kbd></button><button data-walk="0,-0.1">Walk Right <kbd>D</kbd></button>
+  </div>
+  <div class="stack" style="margin-top:9px">
+    <button data-tool="walk_to_reach" data-target>Walk to Target</button>
+    <div class="two"><button data-tool="set_torso_height" data-height=".65">Squat (0.65 m)</button><button data-tool="set_torso_height">Stand</button></div>
+  </div>
+  <hr>
+  <div class="title"><h2>Manipulation</h2><small id="activeArm">Select a target or arm</small></div>
+  <div class="two">
+    <label>Arm<select id="arm"><option value="auto">Auto</option><option value="left">Left</option><option value="right">Right</option></select></label>
+    <label>Primitive<select id="primitive"><option value="auto">Auto</option><option value="p1">P1 Bottle</option><option value="p2">P2 Apple</option><option value="p3">P3 Block</option><option value="p4">P4 Card</option><option value="p5">P5 Hook</option><option value="p6">P6 Cup</option></select></label>
+  </div>
+  <div class="stack" style="margin-top:12px">
+    <div class="two"><button class="primary" data-tool="pick_object" data-target>Pick Target</button><button data-tool="place_on" data-target>Place at Target</button>
+      <button data-tool="wrist_align" data-target>Wrist Align</button><button data-tool="verify_grasp" data-arm>Verify Grasp</button>
+      <button data-tool="release" data-arm>Release (P0)</button><button data-tool="safe_recover" data-arm>Safe Recover</button></div>
+    <button data-tool="home_arms">Home Arms</button>
+  </div>
+  <h3>Nudge · 2 cm</h3>
+  <div id="nudges" class="nudges"></div>
+  <hr>
+  <div class="mono good" id="banner">Connecting…</div>
+  <p class="muted">Abort holds motion. Finger force may continue. For damping, press <kbd>o</kbd> in the SONIC terminal.</p>
+</aside>
+</main>
+<script>
+'use strict';
+const $=id=>document.getElementById(id);
+const sides=['left','right'], fingers=['Thumb','Index','Middle','Ring','Pinky'];
+const fmt=a=>a?.map(x=>x.toFixed(3)).join('  ') || '—';
+let obj=null, heldArm=null, ready=false, busy=false, ticket=0, previewTimer, fresh=false;
+const offsets={};
+const ctx=$('cross').getContext('2d');
+for(const side of sides){
+  const card=document.createElement('article');
+  card.innerHTML='<div class="title"><h2>'+side.toUpperCase()+' · Revo2</h2><span class="mono good" id="'+side+'Stage">—</span></div>'+
+    '<div class="mono" id="'+side+'Palm">Palm —</div><div class="forces">'+fingers.map((f,i)=>
+    '<div><small>'+f+'</small><progress value="0"></progress><span class="mono" id="'+side+i+'">—</span></div>').join('')+'</div>';
+  $('hands').append(card);
+}
+for(const sign of [1,-1])for(const axis of 'xyz'){
+  const b=document.createElement('button');
+  b.dataset.axis=axis;b.dataset.delta=sign*.02;b.dataset.arm='';
+  b.textContent=(sign>0?'+':'−')+axis.toUpperCase();$('nudges').append(b);
+}
+function stream(img){
+  img.src='/stream/'+img.dataset.view+'.mjpg';
+}
+for(const img of document.querySelectorAll('[data-view]')){
+  img.onerror=()=>setTimeout(()=>stream(img),1000);
+  stream(img);
+}
+function showPreview(on){
+  clearTimeout(previewTimer);
+  $('preview').hidden=!on;
+  $('previewBtn').textContent=on?'Back to live':'Mask preview';
+  $('caption').textContent=on?'MASK · SNAPSHOT':$('depth').checked?'HEAD · DEPTH':'HEAD · RGB';
+}
+$('previewBtn').onclick=()=>showPreview($('preview').hidden);
+$('depth').onchange=()=>{
+  showPreview(false);$('head').dataset.view=$('depth').checked?'depth':'head';stream($('head'));
+};
+function clearTarget(){
+  obj=null;showPreview(false);$('previewBtn').disabled=true;
+  ctx.clearRect(0,0,ctx.canvas.width,ctx.canvas.height);
+  $('target').textContent='Click the head image to locate a target';
+  $('coords').textContent='Pelvis frame · X forward / Y left / Z up · meters';
+  $('reach').textContent=$('recommend').textContent='';
+}
+function target(r,u,v){
+  obj=r.object_3d;
+  const reach=obj.reachability, arms=sides.filter(s=>reach['reachable_'+s]);
+  $('target').textContent='Pixel '+u+', '+v+' · '+r.backend_used;
+  $('reach').className=arms.length?'good':'warn';
+  $('reach').textContent=arms.length?'In reach · '+arms.join(' / '):'Out of reach';
+  $('recommend').textContent=obj.recommended_primitive.toUpperCase();
+  $('coords').textContent='Pelvis ['+fmt(obj.center_xyz_m)+'] m  ·  Size ['+fmt(obj.extent_xyz_m)+'] m  ·  Table Z '+(obj.table_z_m?.toFixed(3)??'—')+' m';
+  const [x,y,x2,y2]=r.bbox_xyxy;
+  ctx.strokeStyle='#67edbe';ctx.lineWidth=2;ctx.strokeRect(x,y,x2-x,y2-y);
+  ctx.strokeStyle='#ffdc5e';ctx.beginPath();ctx.moveTo(u-13,v);ctx.lineTo(u+13,v);ctx.moveTo(u,v-13);ctx.lineTo(u,v+13);ctx.stroke();
+  if(r.jpeg_b64){
+    $('preview').src='data:image/jpeg;base64,'+r.jpeg_b64;$('previewBtn').disabled=false;
+    showPreview(true);previewTimer=setTimeout(()=>showPreview(false),3000);
+  }
+}
+function arm(){
+  return $('arm').value==='auto' ? heldArm || obj?.reachability.preferred_arm : $('arm').value;
+}
+function buttons(){
+  $('activeArm').textContent=arm()?'Active · '+arm():'Select a target or arm';
+  for(const b of document.querySelectorAll('[data-tool],[data-turn],[data-walk],[data-axis]')){
+    b.disabled=busy || (b.id!=='engage' && !ready) || (b.hasAttribute('data-target') && (!obj||!fresh)) ||
+      (b.hasAttribute('data-arm') && !arm());
+  }
+}
+$('arm').onchange=buttons;
+async function poll(){
+  let s={};
+  try{s=await (await fetch('/api/status')).json()}catch{}
+  ready=!!(s.ok && s.sonic_connected && s.engaged);fresh=s.ok && s.camera_age_s<1 && s.has_depth;
+  if(!fresh && obj)clearTarget();
+  $('mode').textContent=s.mode?.toUpperCase() || '—';
+  $('sonic').textContent=s.sonic_connected?'● SONIC ONLINE':'○ SONIC OFFLINE';
+  $('sonic').className='tag '+(s.sonic_connected?'good':'warn');
+  $('engaged').textContent=s.engaged?'ENGAGED':'DISENGAGED';
+  $('tilt').textContent='Tilt '+(s.base_tilt_deg?.toFixed(1)??'—')+'°';
+  $('age').textContent=fresh?Math.round(s.camera_age_s*1000)+' ms':'RGB-D unavailable or stale';
+  $('banner').textContent=s.action_banner || s.error || 'Daemon offline';
+  const hands=s.hands || {};
+  for(const side of sides){
+    const hand=hands.primitive_status?.[side];
+    $(side+'Stage').textContent=hand?.stage || '—';
+    $(side+'Palm').textContent='XYZ m  '+fmt(s.fk?.[side+'_palm_xyz']);
+    const raw=hands[side+'_touch'], values=raw || hands[side+'_touch_net'] || hand?.net_normal;
+    const newtons=raw && hands.touch_unit==='N';
+    fingers.forEach((_,i)=>{
+      const el=$(side+i), p=el.previousElementSibling;
+      p.max=newtons?2:400;p.value=values?.[i]??0;
+      el.textContent=values?.[i] == null?'—':values[i].toFixed(newtons?2:0)+(newtons?' N':'');
+    });
+  }
+  buttons();setTimeout(poll,400);
+}
+async function send(path,payload={},done){
+  const urgent=path==='/api/abort' || payload.tool==='soft_stop';
+  if(busy && !urgent)return;
+  const id=++ticket;busy=true;buttons();
+  $('logStatus').textContent=(payload.tool || path)+' …';
+  try{
+    const response=await fetch(path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});
+    const reply=await response.json();
+    if(id!==ticket)return;
+    $('logStatus').textContent=reply.tool+' · '+(reply.ok?'OK':reply.error_code);
+    $('logStatus').className=reply.ok?'mono good':'mono warn';
+    $('log').textContent=JSON.stringify(reply,(k,v)=>k==='jpeg_b64'?undefined:v,2);
+    $('log').scrollTop=0;
+    if(reply.ok && done)done(reply.result);
+  }catch(e){
+    if(id===ticket){$('logStatus').textContent='Connection error';$('log').textContent=e+' · Check robot state before retrying';}
+  }finally{if(id===ticket){busy=false;buttons()}}
+}
+$('mainView').onclick=e=>{
+  const img=$('head');
+  if(busy || !fresh || !img.naturalWidth)return;
+  const rect=img.getBoundingClientRect();
+  const u=Math.floor((e.clientX-rect.left)*img.naturalWidth/rect.width);
+  const v=Math.floor((e.clientY-rect.top)*img.naturalHeight/rect.height);
+  clearTarget();ctx.canvas.width=img.naturalWidth;ctx.canvas.height=img.naturalHeight;
+  $('target').textContent='Locating pixel '+u+', '+v+' …';
+  send('/api/click_3d',{u,v},r=>target(r,u,v)).then(()=>{if(!obj)clearTarget()});
+};
+$('stop').onclick=()=>{clearTarget();send('/api/abort')};
+$('soft').onclick=()=>{clearTarget();send('/api/action',{tool:'soft_stop'})};
+function action(b){
+  const d=b.dataset,side=arm(),xyz=obj?.center_xyz_m, primitive=$('primitive').value;
+  let tool=d.tool,args={};
+  if(d.turn){tool='turn';args={deg:+d.turn}}
+  if(d.walk){tool='walk_to';const [dx_m,dy_m]=d.walk.split(',').map(Number);args={dx_m,dy_m}}
+  if(d.height)args.height_m=+d.height;
+  if(d.axis){tool='nudge_hand';args={side,['d'+d.axis]:+d.delta}}
+  if(tool==='walk_to_reach')args={target_xyz_pelvis:xyz,preferred_arm:$('arm').value};
+  if(tool==='pick_object'){
+    args={side,target_xyz_or_obj3d:obj,primitive,enable_wrist_align:true};
+    heldArm=side;delete offsets[side];
+  }
+  if(tool==='place_on'){
+    // Apply the previous pick's grasp-pocket offset to the clicked support point.
+    const offset=offsets[side];
+    args={side,target_xyz:offset?xyz.map((x,i)=>x+offset[i]):xyz};
+  }
+  if(tool==='wrist_align')args={side,target_xyz_pelvis:xyz};
+  if(['place_on','wrist_align'].includes(tool) && obj.table_z_m!=null)args.table_z=obj.table_z_m;
+  if(['verify_grasp','release','safe_recover'].includes(tool))args={side};
+  if(tool==='verify_grasp' && primitive!=='auto')args.primitive=primitive;
+  if(['walk_to','turn','walk_to_reach','set_torso_height','engage','pick_object','place_on'].includes(tool))clearTarget();
+  send('/api/action',{tool,arguments:args},result=>{
+    if(tool==='pick_object' && args.target_xyz_or_obj3d.table_z_m!=null){
+      const [x,y,z]=result.stages.find(s=>s.stage==='lift').result.clamped_xyz;
+      const dz=result.plan.lift_xyz[2]-result.plan.grasp_xyz[2];
+      offsets[side]=[x-xyz[0],y-xyz[1],z-dz-args.target_xyz_or_obj3d.table_z_m+.015];
+    }
+    if(['place_on','release','safe_recover'].includes(tool)){
+      delete offsets[side];
+      if(heldArm===side)heldArm=null;
+    }
+  });
+}
+for(const b of document.querySelectorAll('[data-tool],[data-turn],[data-walk],[data-axis]'))b.onclick=()=>action(b);
+document.addEventListener('keydown',e=>{
+  if(e.repeat || e.ctrlKey || e.altKey || e.metaKey)return;
+  if(e.key==='Escape')return $('stop').click();
+  if(e.target.tagName==='SELECT')return;
+  for(const k of document.querySelectorAll('aside kbd'))if(k.textContent===e.key.toUpperCase())k.parentElement.click();
+});
+buttons();poll();
+</script>
+</body>
+</html>

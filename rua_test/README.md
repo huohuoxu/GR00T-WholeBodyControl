@@ -2,6 +2,69 @@
 
 本目录（`rua_test/`）在不修改 SONIC C++ 源码的前提下，基于 `g1_deploy_onnx_ref --input-type zmq_manager` 构建了 **Sim / Real 同构的大模型视觉-深度-触觉闭环控机接口**，同时 **100% 保留你在原 SONIC 终端按字母 `o` 秒进阻尼急停的最高硬件安全权限**。
 
+## 快速开始 · Phase 1–6
+
+| 阶段 | 能力 |
+| --- | --- |
+| 1 | Orbbec Gemini 335 35° 支架、848×480 对齐 RGB-D、双腕 640×480、FK 标定 |
+| 2 | 仿真与真机共用 Revo2 P0–P6 触觉原语和力控保持 |
+| 3 | SAM 2.1 Tiny、CPU RANSAC 桌面拟合与深度分割回退 |
+| 4 | 多物体桌面场景、6D 掌心 IK、走近、抓放与推拉 |
+| 5 | Wrist Servo 腕部对准、FK 补偿、触觉验抓、显式恢复与异步中断 |
+| 6 | G1RuaRobot、OpenAI / MCP JSON Schema、离线 Skydive 三视图控制台 |
+
+### 仿真与真机启动
+
+在仓库根目录激活 `sonic` 环境。仿真终端 1 运行以下命令。
+
+```bash
+rua_test/scripts/start_sim_rua_stack.sh --with-web-console
+```
+
+默认启动 `edu_u8_rua_bench`、无 OpenCV 弹窗的仿真守护进程和 Web 控制台。可选 `--wbc-version edu_u8_rua_sim` 进入纸箱场景，或 `--no-web-console` 关闭网页服务。脚本默认使用 `/home/xuk/miniconda3/envs/sonic/bin/python`，可通过环境变量 `PYTHON` 覆盖。Ctrl+C 会清理脚本启动的进程组。
+
+**另开独立前台终端**，按下文第二节终端 2 的完整命令启动 `g1_deploy_onnx_ref --input-type zmq_manager`。确保操作员能在该终端按 `o` 进入阻尼，浏览器获得键盘焦点时按键不会传给 SONIC。等待仿真出图、SONIC 就绪后再 Engage。停止仿真前先在 SONIC 终端按 `o`。
+
+真机请先阅读第一、三节。机载端运行 `G1_deploy/g1_onboard_server.py`，核对 `config.yaml` 中的机载地址，PC 按第三节使用真机网卡独立启动 SONIC。确认吊架和现场条件后运行 `python rua_test/rua_daemon.py --mode real --no-hud`，再单独启动下方 Web 服务。真机与仿真共用 SDK 接口，请先核对模式。
+
+### Python SDK 和工具定义
+
+```python
+from rua_test.agent_api import G1RuaRobot, dispatch_tool_call, get_openai_tools, get_mcp_tools
+
+robot = G1RuaRobot(daemon_url="http://127.0.0.1:18765", timeout_s=60.0)
+print(robot.get_robot_state()["state_summary"])
+openai_tools = get_openai_tools()  # Chat Completions function tools
+mcp_tools = get_mcp_tools()        # MCP tools/list 中的 tools
+obs = dispatch_tool_call(robot, "observe", {})
+if obs["ok"]:
+    reply = robot.locate_3d(point_uv=[424, 185], observe_id=obs["result"]["observe_id"])
+    print(reply["ok"], reply["error_code"], reply["recovery_hint"])
+    if reply["ok"]:
+        print(reply["result"]["object_3d"])
+```
+
+示例像素取自纸箱场景。传入 `observe_id` 自动复用该次观测。工具参数以 `TOOL_SCHEMAS[名称]["parameters"]` 为准，`dispatch_tool_call` 接受字典或 JSON 字符串。每次调用返回 `ok / tool / error_code / error / recovery_hint / result / state_summary`。成功时提示为 `NONE`。失败时保留原始阶段记录，状态未知字段为 null。先检查状态和周围净空再恢复，通信超时后不要盲目重发动作。
+
+`walk_to(dx_m, dy_m, speed_mps=.2)` 是一次相对位移，时长上限 3 秒。走近后须重新定位。SDK 的 `verify_grasp` 默认原地检查，显式指定 `test_lift_m` 才会试提。运行下列脚本会在新启动的多物体仿真中自动 Engage、定位蓝瓶、走近、重新定位蓝瓶和紫盘、抓取、验抓并放到托盘。脚本拒绝真机模式。
+
+```bash
+python -m rua_test.agent_api.demo_rua_episode
+```
+
+### Skydive 离线 Web 控制台
+
+启动脚本默认已开启 [本地控制台](http://127.0.0.1:18800)。已有守护进程时可单独运行以下命令，无需前端构建、CDN 或额外 Python 包。服务没有身份验证，请保持本机回环绑定。
+
+```bash
+python -m rua_test.web_console.server --host 127.0.0.1 --port 18800 --daemon-url http://127.0.0.1:18765
+```
+
+- 点击头部图像通过 `POST /api/click_3d` 发送原生像素 `{"u":424,"v":185}`。守护进程用最新 RGB-D 定位，保存分割预览并返回 `result.jpeg_b64`、`bbox_xyxy` 与 `object_3d`。保持机器人和目标静止。预览 3 秒后恢复直播，可随时回看。可达标签只表示工作空间范围。
+- 选择手臂和原语后，按需 Walk to Target，站稳后重新点选再 Pick Target。网页抓取启用腕部对准。验抓后点选放置位置再 Place at Target。Auto 优先沿用抓取手。同一页面成功抓取且检测到桌面时，放置会补偿掌心相对物体和桌面的偏移，并多留 15 mm。否则直接使用所选中心作为松手掌心位置。P0、Safe Recover 会松手，请先确保可以安全释放。
+- W/S/A/D 每次前后左右移动 10 cm，Q/E 左右转 15°。Esc 或红色 ABORT E-STOP 直接请求 `POST /api/abort`，保持姿态，手指力控可能继续。**硬件阻尼仍需在独立 SONIC 终端按 o**。
+- `GET /api/status` 返回实时状态及 `base_tilt_deg`。`POST /api/action` 接收如 `{"tool":"verify_grasp","arguments":{"side":"left"}}` 的 JSON。四个视图 `head`、`left_wrist`、`right_wrist`、`depth` 对应守护进程 `/cam/<view>.jpg` 与控制台 `/stream/<view>.mjpg`。深度 JPEG 为伪彩色预览。推流上限 24 fps，独立画面更新率取决于上游相机。
+
 ### 头部 RGB-D 与像素坐标
 
 仿真和实机均使用 35° 俯角支架上的 **Orbbec Gemini 335**，头部默认 848×480，双腕各 640×480。请按 `observe` 左上角头图的原始像素刻度调用 `pixel_to_3d`。右上角深度图与头图对齐，单位为毫米，0 表示无效深度。
@@ -221,7 +284,7 @@ python rua_test/rua_cli.py push_along --side right --axis 1 0 0 --distance .08 -
 
 ### 腕部对准、验抓与中断
 
-`pick_object` 默认启用 FK 补偿。实测抓取点偏差超过 12 mm 时，`approach.fk_trim` 记录一次补偿，每轴最多 35 mm。补偿叠加到原指令上，后续抬升保留调整后的抓取偏移。腕部对准默认关闭，开启后只有对准成功才会闭手。以下命令为独立示例，已抓取时不要重复对准。
+`pick_object` 默认启用 FK 补偿。实测抓取点偏差超过 12 mm 时，`approach.fk_trim` 记录一次补偿，每轴最多 35 mm。补偿叠加到原指令上，后续抬升保留调整后的抓取偏移。腕部对准默认关闭。单独调用 `wrist_align` 严格要求残差不超过 `tol_px`。开启抓取内对准时，若仅因耗尽步数未收敛且最终残差 ≤ 60 px，记录 `aligned=false, best_effort=true`，继续闭手并以触觉保持和提起后验抓为准。缺帧、工作空间限制等错误仍会阻止闭手。以下命令为独立示例，已抓取时不要重复对准。
 
 ```bash
 python rua_test/rua_cli.py pick_object --side left --xyz .455 .105 .022 --primitive p1 --table-z -.073 --enable-fk-trim --enable-wrist-align --target-color blue

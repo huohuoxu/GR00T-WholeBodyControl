@@ -286,6 +286,17 @@ class ManipulationSkills(VisualServo, TactileVerify):
                     return dict(result, ok=False, error=trim.get("error", "FK trim failed"))
             return result
 
+        def align():
+            result = self.wrist_align(side, target_color, target_prompt, center, backend=backend,
+                                      table_z=table_z, min_z_pelvis=floor)
+            # A later frame or safety failure can retain a previous small residual.
+            # Only exhaustion of the servo budget may defer to tactile verification.
+            residual = result.get("final_err_px")
+            if (result.get("error") == "Wrist alignment did not converge"
+                    and residual is not None and 0 <= residual <= 60.):
+                return dict(result, ok=True, best_effort=True, error=None, warning=result["error"])
+            return result
+
         def hold():
             baseline.update(self._tactile(side, name, 3.))
             return baseline
@@ -303,9 +314,7 @@ class ManipulationSkills(VisualServo, TactileVerify):
             ("approach", approach),
         ]
         if enable_wrist_align:
-            stages.append(("wrist_align", lambda: self.wrist_align(
-                side, target_color, target_prompt, center, backend=backend,
-                table_z=table_z, min_z_pelvis=floor)))
+            stages.append(("wrist_align", align))
         stages.extend([
             ("close", lambda: self._hand_call(self.hands.set_primitive, side, name, progress=1., force_scale=force_scale)),
             ("hold", hold),

@@ -198,6 +198,27 @@ class UnifiedCameraClient:
                     self._frames = _decode_snapshot({"ok": False, "error": str(exc)})
                 time.sleep(0.25)
 
+    def get_view(self, view: str) -> Optional[np.ndarray]:
+        """Read one native view. Producers replace whole arrays on each update."""
+        key = {"head": "ego_view_bgr", "depth": "ego_depth_mm",
+               "left_wrist": "left_wrist_bgr", "right_wrist": "right_wrist_bgr"}[view]
+        with self._lock:
+            frame = self._frames.get(key)
+        if frame is None:
+            return None
+        if view == "depth":
+            return self.depth_heatmap(frame)
+        image = frame.view()
+        image.flags.writeable = False
+        return image
+
+    @staticmethod
+    def depth_heatmap(depth_mm):
+        norm = np.clip((depth_mm.astype(np.float32) - 250.) / 1600., 0., 1.)
+        image = cv2.applyColorMap(((1. - norm) * 255).astype(np.uint8), cv2.COLORMAP_TURBO)
+        image[depth_mm == 0] = (20, 20, 20)
+        return image
+
     def get_latest(self) -> Dict[str, Any]:
         with self._lock:
             frames = deepcopy(self._frames)
@@ -244,9 +265,7 @@ class UnifiedCameraClient:
 
         ego = _head_panel(ego, f"HEAD CAMERA RGB (ego_view {W}x{H})") if ego is not None else _placeholder("HEAD RGB")
         if dep_mm is not None:
-            dep_norm = np.clip((dep_mm.astype(np.float32) - 250.0) / 1600.0, 0.0, 1.0)
-            dep_vis = cv2.applyColorMap(((1.0 - dep_norm) * 255).astype(np.uint8), cv2.COLORMAP_TURBO)
-            dep_vis[dep_mm == 0] = (20, 20, 20)
+            dep_vis = UnifiedCameraClient.depth_heatmap(dep_mm)
             c_mm = int(dep_mm[H // 2, W // 2])
             dep_panel = _head_panel(dep_vis, f"HEAD DEPTH Z16 (center={c_mm}mm)")
         else:

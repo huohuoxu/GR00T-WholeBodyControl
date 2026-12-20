@@ -398,7 +398,7 @@ class RuaControllerDaemon(ManipulationSkills):
             self.ub_q_start = self.ub_q_cur.copy()
             self.ub_v_cur[:] = 0.
             self.action_banner = "ABORTED (holding IDLE)"
-            state = dict(engaged=self.engaged, sonic_connected=rstate["connected"],
+            state = dict(mode=self.mode, engaged=self.engaged, sonic_connected=rstate["connected"],
                          loco_mode=self.loco_mode, upper_body_q_rad=self.ub_q_cur.tolist(),
                          upper_body_override_active=self.upper_active)
         return dict(ok=True, aborted=True, state=state,
@@ -859,11 +859,18 @@ def make_http_handler(daemon: RuaControllerDaemon):
                     self._send_json(daemon.hands.list_primitives())
                 except Exception as exc:
                     self._send_json({"ok": False, "error": str(exc)}, 502)
-            elif self.path.startswith("/hud_frame.jpg"):
-                panel = daemon.render_current_hud_bgr()
-                _, buf = cv2.imencode(".jpg", panel, [int(cv2.IMWRITE_JPEG_QUALITY), 85])
+            elif self.path.startswith("/hud_frame.jpg") or self.path in (
+                    "/cam/head.jpg", "/cam/depth.jpg", "/cam/left_wrist.jpg", "/cam/right_wrist.jpg"):
+                if self.path.startswith("/cam/"):
+                    frame = daemon.cameras.get_view(self.path[5:-4])
+                    if frame is None:
+                        return self._send_json(dict(ok=False, error="Camera unavailable"), 503)
+                else:
+                    frame = daemon.render_current_hud_bgr()
+                _, buf = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), 85])
                 raw = buf.tobytes()
                 self.send_response(200)
+                self.send_header("Cache-Control", "no-store")
                 self.send_header("Content-Type", "image/jpeg")
                 self.send_header("Content-Length", str(len(raw)))
                 self.end_headers()
