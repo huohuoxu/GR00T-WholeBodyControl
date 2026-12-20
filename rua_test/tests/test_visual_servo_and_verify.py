@@ -171,6 +171,14 @@ class TestFeedback(unittest.TestCase):
         self.assertTrue(rep_touch.get("tactile_contact_short_circuit"))
         self.assertEqual(rep_touch["steps_taken"], 0)
 
+        # Out-of-frame 3D prior with color hint falls back to visible color mask (never raises Prompt outside wrist image)
+        d._cached_hand_state = dict(touch_unit="N", left_touch=[0.0]*5, left_touch_net=[0.0]*5)
+        centered = np.zeros((480, 640, 3), np.uint8)
+        centered[105:142, 320:360, 0] = 255
+        d.cameras.get_latest.return_value = dict(left_wrist_bgr=centered)
+        rep_oof = d.wrist_align("left", target_color="blue", target_xyz_pelvis=[.95, -.25, -.15], max_steps=3)
+        self.assertTrue(rep_oof["ok"] and rep_oof["aligned"], rep_oof)
+
     def test_walk_to_reach_reserves_forward_margin(self):
         d = self.d
         d.walk = Mock(return_value=dict(ok=True))

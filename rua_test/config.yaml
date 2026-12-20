@@ -55,7 +55,7 @@ safety:
 sim_tactile_primitives:
   loop_hz: 50
   sim_force_to_norm: 20.0       # 0.6 N -> 12 onboard normal units
-  overdrive_per_100mA: 20.0     # 340 mA -> +68 Stark units at kp=4
+  overdrive_per_100mA: 65.0     # 340 mA -> +221 Stark units at kp=4 for firm 1g lift (95 mA soft -> +62)
   max_close_1000: 960           # Allows unloaded fingers to reach the 930 watchdog threshold
   close_rate_1000_s: 850        # Four-finger slew at enclose_speed 420
   hold_rate_1000_s: 500         # Force-channel slew while holding

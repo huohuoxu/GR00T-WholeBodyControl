@@ -145,16 +145,23 @@ class VisualServo:
             projected = None
             try:
                 if target is not None:
-                    projected, depth = _project(target, origin, rotation, focal)
+                    try:
+                        projected, depth = _project(target, origin, rotation, focal)
+                    except ValueError:
+                        if not color:
+                            raise
+                        projected = None
                 seed = _pixel(point) if point is not None else None
                 if projected is not None:
-                    # The center can be just beyond the border while the
-                    # object remains visible. A color match is still required.
                     clipped = np.clip(projected, [0, 0], [639, 479])
-                    if not color or np.linalg.norm(projected - clipped) > tol_px:
+                    if np.linalg.norm(projected - clipped) <= 1e-6:
                         seed = _pixel(projected)
+                    elif color:
+                        # 3D center projected beyond the wrist border while the
+                        # object itself (e.g., tall bottle) remains in view.
+                        seed = None
                     else:
-                        seed = _pixel(clipped)
+                        seed = _pixel(projected)
                 if not color and seed is None:
                     raise ValueError("Provide a wrist color, prompt or 3D target")
                 mask = None
@@ -183,9 +190,19 @@ class VisualServo:
                 touches_lo, touches_hi = (pixels.min() == 0), (pixels.max() == span_max)
                 if touches_lo and touches_hi:
                     full_span += 1
-                if touches_lo or touches_hi:
                     unobservable.append(axis)
                     uv[axis] = projected[axis] if projected is not None else anchor[axis]
+                elif touches_lo or touches_hi:
+                    # Single-border clipping (e.g., tall bottle extending past one edge):
+                    # if the 3D prior lies inside the frame, trust it; if no prior exists,
+                    # hold the anchor on that axis; if the 3D prior is itself past the
+                    # border, keep the mask centroid so the hand still moves toward it.
+                    if projected is None:
+                        unobservable.append(axis)
+                        uv[axis] = anchor[axis]
+                    elif 0 <= projected[axis] <= span_max:
+                        unobservable.append(axis)
+                        uv[axis] = projected[axis]
             if full_span == 2 or (len(unobservable) == 2 and projected is None):
                 return dict(report, error="Wrist target spans both image axes")
             err = uv - anchor

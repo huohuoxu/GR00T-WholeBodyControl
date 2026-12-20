@@ -31,8 +31,14 @@ def run(robot, backend="auto"):
         call("engage")
         time.sleep(1.5)
         bottle = locate("blue")
-        call("walk_to_reach", target_xyz_pelvis=bottle["center_xyz_m"], preferred_arm="left")
-        bottle, tray = locate("blue"), locate("purple")
+        # Visual closed-loop walk until the bottle is comfortably inside left-arm reach.
+        for _ in range(3):
+            reach = bottle.get("reachability") or {}
+            if bottle["center_xyz_m"][0] <= 0.46 and reach.get("reachable_left", True):
+                break
+            call("walk_to_reach", target_xyz_pelvis=bottle["center_xyz_m"], preferred_arm="left")
+            bottle = locate("blue")
+        tray = locate("purple")
         if not (.14 < bottle["extent_xyz_m"][2] < .23 and tray["extent_xyz_m"][2] < .05):
             raise RuntimeError("Unexpected bottle or tray geometry")
         pick = call("pick_object", side="left", target_xyz_or_obj3d=bottle, primitive="p1",
