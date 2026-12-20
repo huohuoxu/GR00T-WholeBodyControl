@@ -188,7 +188,7 @@ class Stage2(unittest.TestCase):
                                            enable_fk_trim=False)
                 self.assertEqual(result.get("failed_stage"), failure, result)
                 self.assertEqual(result["ok"], failure is None)
-                self.assertEqual(skill.move_arm.call_count, {"pre_shape": 2, "wrist_align": 3, None: 4}[failure])
+                self.assertEqual(skill.move_arm.call_count, {"pre_shape": 2, "wrist_align": 3, None: 5}[failure])
                 cmds = skill.hands.set_primitive.call_args_list[1:]
                 self.assertEqual([cmd.kwargs["progress"] for cmd in cmds], [.22] if failure else [.22, 1.])
                 for cmd in cmds:

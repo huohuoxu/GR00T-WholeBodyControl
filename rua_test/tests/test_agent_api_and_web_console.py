@@ -451,7 +451,7 @@ class TestBestEffort(unittest.TestCase):
                 stages = {s["stage"]: s["result"] for s in result["stages"]}
                 self.assertIn("pre_shape", stages)
                 self.assertEqual("close" in stages, close)
-                self.assertEqual(result["failed_stage"], "verify_hold" if close else "wrist_align")
+                self.assertEqual(result["failed_stage"], "verify_trial" if close else "wrist_align")
                 stage = stages["wrist_align"]
                 self.assertFalse(stage["aligned"])
                 self.assertEqual(stage.get("best_effort", False), close)

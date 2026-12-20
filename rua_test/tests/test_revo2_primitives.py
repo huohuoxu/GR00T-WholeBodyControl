@@ -62,6 +62,19 @@ class TestPrimitives(unittest.TestCase):
         self.assertEqual(step(sm, 1.50)["positions"][:2], [240, 860])
         self.assertEqual(step(sm, 5)["stage"], "ENCLOSE")
 
+    def test_pregrasp_aux_lock(self):
+        for machine in (HandPrimitiveStateMachine, orin.HandPrimitiveStateMachine):
+            sm = machine("left")
+            sm.set_command("p1", .22, idle_pose="pregrasp")
+            stages = set()
+            for tick in range(60):
+                if tick == 10:
+                    sm.set_command("p1", 1., idle_pose="pregrasp")
+                cmd = step(sm, tick / 50, normal=20 if tick >= 30 else 0)
+                stages.add(cmd["stage"])
+                self.assertEqual(cmd["positions"][1], 860)
+            self.assertEqual(stages, {"PRE_SHAPE", "ENCLOSE", "FORCE_HOLD"})
+
     def test_pd_hold_and_clamp(self):
         sim = SimHandPrimitiveController("right", max_close_1000=900)
         sim.sm.set_command("p1", 1, force_scale=0.5)

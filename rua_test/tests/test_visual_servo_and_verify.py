@@ -111,11 +111,11 @@ class TestFeedback(unittest.TestCase):
             result = d.pick_object("left", target, "p1", table_z=-.073, enable_wrist_align=True,
                                    enable_fk_trim=True, target_color="blue")
         log = {s["stage"]: s["result"] for s in result["stages"]}
-        self.assertEqual(result.get("failed_stage"), "verify_hold", result)
+        self.assertEqual(result.get("failed_stage"), "verify_trial", result)
         self.assertTrue(log["approach"]["fk_trim"]["ok"])
         self.assertTrue(log["wrist_align"]["aligned"])
-        self.assertTrue(log["lift"]["ok"])
-        self.assertEqual(log["verify_hold"]["verdict"], "SLIPPED")
+        self.assertTrue(log["trial_lift"]["ok"])
+        self.assertEqual(log["verify_trial"]["verdict"], "SLIPPED")
         self.assertEqual(result["grasp_phase"], "LIFTED_UNCERTAIN")
         self.assertTrue(result["execution_granted"])
         self.assertEqual((result["action_id"], result["epoch"]), (1, 1))
@@ -143,7 +143,7 @@ class TestFeedback(unittest.TestCase):
         d.move_arm = Mock(side_effect=[dict(ok=True)] * 3 + [RuntimeError("lift interrupted")])
         args = dict(side="left", target_xyz_or_obj3d=[.38, .16, .03], enable_fk_trim=False)
         result = d.pick_object(**args)
-        self.assertEqual(result["failed_stage"], "lift")
+        self.assertEqual(result["failed_stage"], "trial_lift")
         self.assertEqual(result["grasp_phase"], "LIFTED_UNCERTAIN")
         d.hands.reset_mock()
         d.move_arm.reset_mock()

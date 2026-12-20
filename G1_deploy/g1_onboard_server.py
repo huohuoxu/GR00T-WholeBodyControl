@@ -153,6 +153,7 @@ PRIMITIVE_SPECS: Dict[str, Dict[str, Any]] = {
         "min_hold_delay_s": 0.46,
         "min_hold_delay_pregrasp_s": 0.28,
         "force_channels": [0, 2, 3, 4, 5],
+        "opposing_channels": [2, 3, 4, 5],
         "pos_lock_channels": [1],
         "contact_thresh": 12.0,
         "min_contact_fingers": 2,
@@ -173,6 +174,7 @@ PRIMITIVE_SPECS: Dict[str, Dict[str, Any]] = {
         "thumb_delay_s": 0.16,
         "min_hold_delay_s": 0.22,
         "force_channels": [0, 2, 3, 4, 5],
+        "opposing_channels": [2, 3, 4, 5],
         "pos_lock_channels": [1],
         "contact_thresh": 10.0,
         "min_contact_fingers": 2,
@@ -193,6 +195,7 @@ PRIMITIVE_SPECS: Dict[str, Dict[str, Any]] = {
         "thumb_delay_s": 0.06,
         "min_hold_delay_s": 0.14,
         "force_channels": [0, 2, 3],
+        "opposing_channels": [2, 3],
         "pos_lock_channels": [1, 4, 5],
         "contact_thresh": 10.0,
         "min_contact_fingers": 2,
@@ -213,6 +216,7 @@ PRIMITIVE_SPECS: Dict[str, Dict[str, Any]] = {
         "thumb_delay_s": 0.24,
         "min_hold_delay_s": 0.30,
         "force_channels": [0],
+        "opposing_channels": [],
         "pos_lock_channels": [1, 2, 3, 4, 5],
         "contact_thresh": 10.0,
         "min_contact_fingers": 1,
@@ -233,6 +237,7 @@ PRIMITIVE_SPECS: Dict[str, Dict[str, Any]] = {
         "thumb_delay_s": 0.0,
         "min_hold_delay_s": 0.16,
         "force_channels": [2, 3, 4, 5],
+        "opposing_channels": [2, 3, 4, 5],
         "pos_lock_channels": [0, 1],
         "contact_thresh": 12.0,
         "min_contact_fingers": 2,
@@ -253,6 +258,7 @@ PRIMITIVE_SPECS: Dict[str, Dict[str, Any]] = {
         "thumb_delay_s": 0.15,
         "min_hold_delay_s": 0.20,
         "force_channels": [0, 2, 3, 4, 5],
+        "opposing_channels": [2, 3, 4, 5],
         "pos_lock_channels": [1],
         "contact_thresh": 8.0,
         "min_contact_fingers": 2,
@@ -514,6 +520,19 @@ class HandPrimitiveStateMachine:
 
         return _clamp_6dof(pos), _clamp_speeds(spds)
 
+    @staticmethod
+    def _has_valid_opposed_contact(primitive, contacted_chs, stalled_chs) -> bool:
+        # A motor stall can corroborate touch, never replace it on both sides.
+        contacts = set(contacted_chs)
+        active = contacts.union(stalled_chs)
+        opposing = set(PRIMITIVE_SPECS[primitive]["opposing_channels"])
+        if primitive == "lateral_key":
+            return 0 in contacts
+        if primitive == "hook_carry":
+            return len(active & opposing) >= 2 and bool(contacts & opposing)
+        return (0 in active and bool(active & opposing)
+                and bool(contacts & (opposing | {0})))
+
     def _enter_force_hold(
         self,
         spec: Dict[str, Any],
@@ -747,10 +766,20 @@ class HandPrimitiveStateMachine:
                         "force_channels": force_chs,
                     }
 
+        # Evaluate the same current-frame evidence during closure and probing.
+        force_chs = list(spec["force_channels"])
+        contact_th = float(spec["contact_thresh"])
+        contacted_chs = [ch for ch in force_chs if net_normal[CH_TO_SENSOR[ch]] >= contact_th]
+        stalled_chs = [
+            ch for ch in force_chs
+            if ch < len(motor_states) and _motor_state_name(motor_states[ch]) == "Stall"
+            and pos_1000[ch] < (470 if ch == 0 else 860)
+        ]
+        has_real_object = self._has_valid_opposed_contact(self.primitive, contacted_chs, stalled_chs)
+
         # 5. P6 soft_adaptive Online Stiffness Probe (up to 10 ticks = 0.20s after initial contact)
         if self.stage == "PROBE":
             self._probe_ticks += 1
-            force_chs = list(spec["force_channels"])
             probe_pos = list(spec["enclose_pos"])
             probe_spd = [95] * 6
             probe_spd[1] = 400
@@ -766,7 +795,15 @@ class HandPrimitiveStateMachine:
 
             max_nf = max((net_normal[CH_TO_SENSOR[ch]] for ch in force_chs if ch in CH_TO_SENSOR), default=0.0)
             elapsed_probe = now_s - (self._probe_start_t or now_s)
-            if self._probe_ticks >= 10 or elapsed_probe >= 0.20 or max_nf >= 48.0:
+            complete = self._probe_ticks >= 10 or elapsed_probe >= 0.20 or max_nf >= 48.0
+            if complete and not has_real_object:
+                # Fall through to normal guarded closure, discarding probe targets.
+                self.stage = "ENCLOSE"
+                self._probe_start_t = None
+                self._probe_ticks = 0
+                self._probe_start_pos.clear()
+                self._probe_start_force.clear()
+            elif complete:
                 slopes: List[float] = []
                 for ch, p0 in self._probe_start_pos.items():
                     s_idx = CH_TO_SENSOR.get(ch)
@@ -806,18 +843,19 @@ class HandPrimitiveStateMachine:
                     "force_channels": force_chs,
                 }
 
-            self._last_active_pos = list(probe_pos)
-            self.last_cmd_positions = list(probe_pos)
-            self.last_cmd_currents = [0] * 6
-            return {
-                "mode": "position",
-                "stage": "PROBE",
-                "positions": probe_pos,
-                "speeds": probe_spd,
-                "currents": {},
-                "pos_lock_channels": [0, 1, 2, 3, 4, 5],
-                "force_channels": [],
-            }
+            else:
+                self._last_active_pos = list(probe_pos)
+                self.last_cmd_positions = list(probe_pos)
+                self.last_cmd_currents = [0] * 6
+                return {
+                    "mode": "position",
+                    "stage": "PROBE",
+                    "positions": probe_pos,
+                    "speeds": probe_spd,
+                    "currents": {},
+                    "pos_lock_channels": [0, 1, 2, 3, 4, 5],
+                    "force_channels": [],
+                }
 
         # 6. GUARDED ENCLOSE (Time-Staged Position Control + Proximity Deceleration + Tactile Contact Gate)
         self.stage = "ENCLOSE"
@@ -832,26 +870,13 @@ class HandPrimitiveStateMachine:
                 spd_tgt[ch] = max(80, int(round(spd_tgt[ch] * 0.55)))
 
         # 6b. Per-finger early tactile soft-lock during ENCLOSE (prevents first-touching finger pushing object!)
-        force_chs = list(spec["force_channels"])
-        contact_th = float(spec["contact_thresh"])
         overdrive = int(spec.get("enclose_overdrive", 35))
-        contacted_chs: List[int] = []
-        stalled_chs: List[int] = []
-        max_force_nf = 0.0
-        for ch in force_chs:
-            s_idx = CH_TO_SENSOR.get(ch)
-            nf = net_normal[s_idx] if s_idx is not None else 0.0
-            max_force_nf = max(max_force_nf, nf)
-            if nf >= contact_th:
-                contacted_chs.append(ch)
-                cap = 500 if ch == 0 else 1000
-                lock_val = min(cap, int(pos_1000[ch]) + overdrive)
-                prev_lock = self._enclose_lock_pos.get(ch, 1000)
-                self._enclose_lock_pos[ch] = min(prev_lock, lock_val)
-                pos_tgt[ch] = min(pos_tgt[ch], self._enclose_lock_pos[ch])
-            endstop_guard = 470 if ch == 0 else 860
-            if ch < len(motor_states) and _motor_state_name(motor_states[ch]) == "Stall" and pos_1000[ch] < endstop_guard:
-                stalled_chs.append(ch)
+        for ch in contacted_chs:
+            cap = 500 if ch == 0 else 1000
+            lock_val = min(cap, int(pos_1000[ch]) + overdrive)
+            prev_lock = self._enclose_lock_pos.get(ch, 1000)
+            self._enclose_lock_pos[ch] = min(prev_lock, lock_val)
+            pos_tgt[ch] = min(pos_tgt[ch], self._enclose_lock_pos[ch])
 
         # 6c. Transition ENCLOSE -> PROBE (P6) or FORCE_HOLD ONLY when real physical object is confirmed!
         min_hold_delay = float(
@@ -859,13 +884,6 @@ class HandPrimitiveStateMachine:
             if self.idle_pose == "pregrasp"
             else spec["min_hold_delay_s"]
         )
-        min_contacts = int(spec["min_contact_fingers"])
-        has_real_object = (
-            len(contacted_chs) >= min_contacts
-            or (len(contacted_chs) >= 1 and max_force_nf >= contact_th * 2.2)
-            or (len(stalled_chs) >= max(2, min_contacts))
-        )
-
         if self.use_force_hold and force_chs and self.progress >= 0.45 and el >= min_hold_delay and has_real_object:
             if spec.get("adaptive_stiffness"):
                 self.stage = "PROBE"
@@ -873,8 +891,7 @@ class HandPrimitiveStateMachine:
                 self._probe_ticks = 0
                 self._probe_start_pos = {}
                 self._probe_start_force = {}
-                seed_chs = contacted_chs if contacted_chs else stalled_chs
-                for ch in seed_chs:
+                for ch in contacted_chs:
                     s_idx = CH_TO_SENSOR.get(ch)
                     self._probe_start_pos[ch] = float(pos_1000[ch])
                     self._probe_start_force[ch] = float(net_normal[s_idx]) if s_idx is not None else 0.0

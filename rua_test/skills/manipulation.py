@@ -14,7 +14,7 @@ from rua_test.core.sonic_zmq_bridge import wrap_angle
 
 from .perception_3d import _recommend
 from .visual_servo import VisualServo
-from .tactile_verify import TactileVerify, _grasped, _opposed, _verdict
+from .tactile_verify import TactileVerify, _episode_changed, _evidence, _fresh, _grasped, _opposed, _verdict
 
 COMMANDS = ("walk_to_reach", "nudge_hand", "pick_object", "place_on", "pull_along", "push_along",
             "wrist_align", "verify_grasp", "safe_recover")
@@ -258,12 +258,17 @@ class ManipulationSkills(VisualServo, TactileVerify):
         window = []
         while True:
             sample = self._contact_sample(side, primitive)
-            window = (window + [sample])[-3:]
-            sustained = [all(values) for values in zip(*(s["contacts"] for s in window))]
-            if len(window) == 3 and all(map(_grasped, window)) and _opposed(primitive, sustained):
-                return dict(sample, ok=True)
+            previous = window[-1] if window else None
+            if _episode_changed(previous, sample):
+                return dict(ok=False, error="Episode reset during grasp verification")
+            if _fresh(previous, sample):
+                window = (window + [sample])[-3:]
+                sustained = [all(values) for values in zip(*map(_evidence, window))]
+                if (len(window) == 3 and all(map(_grasped, window))
+                        and _opposed(sample["primitive"], sustained)):
+                    return dict(sample, ok=True, samples=len(window))
             if time.monotonic() >= deadline:
-                return _verdict(side, window[0], sample, sustained, False,
+                return _verdict(side, window[0], window[-1], sustained, False,
                                 any(any(s["contacts"]) for s in window), len(window), stable=False)
             self._wait(.05)
 
@@ -341,7 +346,9 @@ class ManipulationSkills(VisualServo, TactileVerify):
         if not np.array_equal(center, clamp_palm(side, center, self.safety)):
             raise ValueError("Object outside workspace. Walk and locate again.")
         pre, grasp, lift = (np.array(plan[k]) for k in ("pre_grasp_xyz", "grasp_xyz", "lift_xyz"))
-        if np.linalg.norm(pre - grasp) < .06 or lift[2] <= grasp[2]:
+        trial = .030 if lift_m > .045 else 0.
+        remaining = lift[2] - grasp[2] - trial
+        if np.linalg.norm(pre - grasp) < .06 or remaining <= 0:
             raise ValueError("Insufficient approach or lift clearance")
         opts = dict(palm_mode=plan["palm_mode"], allow_waist=True)
         tabletop = plan["preshape_idle_pose"] == "pregrasp"
@@ -408,14 +415,25 @@ class ManipulationSkills(VisualServo, TactileVerify):
 
         def hold():
             baseline.update(self._tactile(side, name, 3.))
-            return baseline
+            return baseline.copy()
 
-        def lift_hand():
+        def lift_hand(distance):
             self._begin_lift(side)
             # Preserve any lateral and vertical corrections throughout lift.
             corrected, _ = self._commanded_palm(side)
-            return self.move_arm(side, xyz=corrected + (lift - grasp), linear=True,
+            return self.move_arm(side, xyz=corrected + [0., 0., distance], linear=True,
                                  min_z_pelvis=floor, **opts)
+
+        def verify():
+            return self.verify_grasp(side, name, 0., self.cfg["grasp_verify"]["hold_check_s"],
+                                     _baseline=baseline)
+
+        def verify_trial():
+            result = verify()
+            if result["ok"]:
+                # Require fresh samples after the second motion as well.
+                baseline.update(result)
+            return result
 
         def open_hand():
             result = self._open_hand(side, allow_force=force_open)
@@ -434,13 +452,10 @@ class ManipulationSkills(VisualServo, TactileVerify):
         stages.append(("approach", approach))
         if enable_wrist_align:
             stages.append(("wrist_align", align))
-        stages.extend([
-            ("close", close),
-            ("hold", hold),
-            ("lift", lift_hand),
-            ("verify_hold", lambda: self.verify_grasp(side, name, 0., self.cfg["grasp_verify"]["hold_check_s"],
-                                                       _baseline=baseline)),
-        ])
+        stages.extend([("close", close), ("hold", hold)])
+        if trial:
+            stages.extend([("trial_lift", lambda: lift_hand(trial)), ("verify_trial", verify_trial)])
+        stages.extend([("lift", lambda: lift_hand(remaining)), ("verify_hold", verify)])
         with self._arm_lock():
             if _action_id is None:
                 self._next_action_id += 1

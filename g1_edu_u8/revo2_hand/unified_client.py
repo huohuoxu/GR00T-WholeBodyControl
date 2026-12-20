@@ -158,7 +158,16 @@ class UnifiedHandClient:
                         if (not self._check_sim_episode(raw) and now != self._last_time
                                 and (seq <= 0 or seq > self._last_sample)):
                             targets = {
-                                s: c.step(now, raw[f"{s}_q_active"], self._forces(raw, s, external=True))
+                                s: c.step(
+                                    now,
+                                    raw[f"{s}_q_active"],
+                                    self._forces(raw, s, external=True),
+                                    dq_active=raw.get(f"{s}_dq_active"),
+                                    applied_target_1000=(
+                                        rad_to_stark1000(raw[f"{s}_q_applied"]).tolist()
+                                        if f"{s}_q_applied" in raw else None
+                                    ),
+                                )
                                 for s, c in active.items()
                             }
                             self._last_time = now
@@ -186,6 +195,8 @@ class UnifiedHandClient:
                 round(x * controller.sim_force_to_norm, 1) for x in self._forces(raw, side, external=True)
             ]
             st[f"{side}_states"] = list(controller.states)
+            if f"{side}_q_applied" in raw:
+                st[f"{side}_applied_target_1000"] = rad_to_stark1000(raw[f"{side}_q_applied"]).tolist()
             # No measured motor current in MuJoCo. Report the virtual current request.
             st[f"{side}_currents"] = list(controller.sm.last_cmd_currents)
             st["primitive_status"][side] = controller.sm.status_dict()

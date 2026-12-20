@@ -20,17 +20,42 @@ def _sides(side):
     return ("left", "right") if side == "both" else (side,)
 
 
-def _opposed(name, contacts):
+def _fresh(previous, sample):
+    """Require every available source clock to advance, never a poll counter."""
+    if previous is None:
+        return True
+    for key in ("sample_seq", "sim_time"):
+        before, current = previous.get(key), sample.get(key)
+        if before is not None and (current is None or not current > before):
+            return False
+    return True
+
+
+def _episode_changed(previous, sample):
+    return previous is not None and previous.get("episode_id") != sample.get("episode_id")
+
+
+def _evidence(sample):
+    # Keep raw contacts intact. Only the thumb may substitute a blocked
+    # proximal link, including when the load shifts between thumb links.
+    contacts = sample["contacts"].copy()
+    if sample["primitive"] not in ("lateral_key", "hook_carry"):
+        contacts[0] |= 0 in sample.get("blocked_channels", ())
+    return contacts
+
+
+def _opposed(name, contacts, blocked=None):
     if name == "hook_carry":
         return sum(contacts[1:]) >= 2
     if name == "lateral_key":
         return contacts[0] and contacts[1]
-    return contacts[0] and any(contacts[1:])
+    thumb = contacts[0] or (blocked is not None and 0 in blocked)
+    return thumb and any(contacts[1:3] if name == "precision_tripod" else contacts[1:])
 
 
 def _grasped(sample):
     return (sample["holding"] and sample["not_empty_air"]
-            and _opposed(sample["primitive"], sample["contacts"]))
+            and _opposed(sample["primitive"], sample["contacts"], sample.get("blocked_channels")))
 
 
 def _verdict(side, first, sample, sustained, lost, any_touch, count, lift=None, stable=True):
@@ -131,11 +156,18 @@ class TactileVerify:
         if len(forces) != 5 or not np.isfinite(forces).all() or (len(pos) and len(pos) != 6):
             raise ValueError("Invalid Revo2 telemetry")
         contacts = [bool(x >= threshold) for x in forces]
-        below = len(pos) == 6 and bool(max(pos[2:6]) < self.cfg["grasp_verify"]["empty_air_limit"])
+        limit = self.cfg["grasp_verify"]["empty_air_limit"]
+        states = state.get(side + "_states", [])
+        blocked = [ch for ch in (0, 2, 3, 4, 5)
+                   if len(pos) == 6 and ch < len(states) and states[ch] == "Stall"
+                   and pos[ch] < (470 if ch == 0 else limit)]
+        below = len(pos) == 6 and bool(max(pos[2:6]) < limit)
         # Older primitive snapshots supply net_normal only.
         not_empty = below or (any(contacts) and (external is not None or len(pos) == 0))
         holding = active == name and name != "open" and status["stage"] == "FORCE_HOLD"
-        return dict(status=status, primitive=name, stage=status["stage"], touch_net=list(touch),
+        return dict(mode=state.get("mode"), sample_seq=state.get("sample_seq"),
+                    sim_time=state.get("sim_time"), episode_id=state.get("episode_id"),
+                    blocked_channels=blocked, status=status, primitive=name, stage=status["stage"], touch_net=list(touch),
                     pos_1000=list(pos), external_touch_forces_N=external,
                     slip_events=status.get("slip_events", 0),
                     stiffness_class=status.get("stiffness_class", "unknown"),
@@ -167,27 +199,40 @@ class TactileVerify:
     def _verify_contacts(self, side, first, hold_check_s, resample, lift=None):
         cfg = self.cfg["grasp_verify"]
         name = first["primitive"]
-        sustained = first["contacts"].copy()
+        sustained = _evidence(first)
         started = _grasped(first)
-        sample = self._contact_sample(side, name) if resample else first
+        last = first
         lost = False
-        any_touch = any(sustained)
+        any_touch = any(first["contacts"])
         deadline = time.monotonic() + hold_check_s
-        count = 0
+        count = 0 if resample else 1
+        # A pre-lift baseline is not a post-lift observation.
         while True:
+            remaining = deadline - time.monotonic()
+            if resample:
+                resample = False
+            elif remaining <= 0:
+                break
+            else:
+                interval = min(cfg["sample_s"], remaining)
+                if last.get("mode") == "real":
+                    interval = max(.05, interval)
+                self._wait(interval)
+            sample = self._contact_sample(side, name)
+            if _episode_changed(last, sample):
+                return dict(ok=False, error="Episode reset during grasp verification", samples=count)
+            if not _fresh(last, sample):
+                continue
+            last = sample
             count += 1
-            contacts = sample["contacts"]
-            any_touch |= any(contacts)
-            sustained = [a and b for a, b in zip(sustained, contacts)]
+            any_touch |= any(sample["contacts"])
+            sustained = [a and b for a, b in zip(sustained, _evidence(sample))]
             if started and (not _grasped(sample)
                             or sample["slip_events"] > first["slip_events"]):
                 lost = True
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                break
-            self._wait(min(cfg["sample_s"], remaining))
-            sample = self._contact_sample(side, name)
-        return _verdict(side, first, sample, sustained, lost, any_touch, count, lift)
+        clocked = last.get("sample_seq") is not None or last.get("sim_time") is not None
+        return _verdict(side, first, last, sustained, lost, any_touch, count, lift,
+                        stable=count >= (3 if clocked else 1))
 
     def safe_recover(self, side, retract_z_m=.10, retract_x_m=-.06, go_home=False,
                      action_id=None, epoch=None, allow_open=None, force_open=False):

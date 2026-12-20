@@ -311,7 +311,8 @@ class TestDaemon(unittest.TestCase):
         self.assertEqual(reach["steps_taken"], 0)
         pick = self.cli(f"pick_object --side left --primitive p1 --xyz {bottle_xyz} --table-z -.073")
         self.assertEqual([s["stage"] for s in pick["stages"]],
-                         ["open", "raise", "pre_grasp", "pre_shape", "approach", "close", "hold", "lift", "verify_hold"])
+                         ["open", "raise", "pre_grasp", "pre_shape", "approach", "close", "hold",
+                          "trial_lift", "verify_trial", "lift", "verify_hold"])
         self.assertEqual(pick["stages"][-1]["result"]["status"]["stage"], "FORCE_HOLD")
         self.assertGreater(len(self.paths[2]), 1)
         self.check_hand_approach(pick["plan"])
