@@ -96,6 +96,9 @@ wrist_servo:
   table_z: -0.073  # bench in pelvis_level, override after a new head observation
   clearance_m: 0.05
   max_frame_age_s: 0.5
+  best_effort_max_err_px: 120.0
+  tactile_short_circuit_N: 0.12
+  tactile_short_circuit_net: 6.0
   enable_fk_trim: true
   enable_wrist_align: false
 

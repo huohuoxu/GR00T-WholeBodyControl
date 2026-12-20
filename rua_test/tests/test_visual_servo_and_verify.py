@@ -140,6 +140,37 @@ class TestFeedback(unittest.TestCase):
         self.assertEqual(result["failed_stage"], "wrist_align", result)
         d.hands.set_primitive.assert_called_once_with("left", "open", progress=0.)
 
+    def test_wrist_single_border_clip_and_tactile_short_circuit(self):
+        d = self.d
+        self.q[12:] = self.kin.solve_arm_ik("left", [.38, .18, .1], HOME,
+                                          allow_waist=True)["upper_body_mj17"]
+        # Bottle clipped on right border (u=639) while vertically centered on pocket (v~123)
+        clipped = np.zeros((480, 640, 3), np.uint8)
+        clipped[105:142, 260:640, 0] = 255
+        d.cameras.get_latest.return_value = dict(left_wrist_bgr=clipped)
+        d.nudge_hand = Mock(return_value=dict(ok=True))
+        d._hand_lock = threading.Lock()
+        d._cached_hand_state = dict(touch_unit="N", left_touch=[0.0]*5, left_touch_net=[0.0]*5)
+        rep_clip = d.wrist_align("left", target_color="blue", max_steps=3)
+        self.assertTrue(rep_clip["ok"] and rep_clip["aligned"], rep_clip)
+        self.assertEqual(rep_clip["steps_taken"], 0)
+        self.assertIn(0, rep_clip["observations"][0]["clipped_axes"])
+
+        # Tactile short-circuit when fingertips already feel the object
+        offcenter = np.zeros((480, 640, 3), np.uint8)
+        offcenter[300:360, 480:560, 0] = 255
+        d.cameras.get_latest.return_value = dict(left_wrist_bgr=offcenter)
+        d._cached_hand_state = dict(
+            touch_unit="N",
+            left_touch=[0.18, 0.0, 0.0, 0.0, 0.25],
+            left_touch_net=[8.0, 0, 0, 0, 12.0],
+            primitive_status=dict(left=dict(stage="IDLE", primitive="open")),
+        )
+        rep_touch = d.wrist_align("left", target_color="blue", max_steps=3)
+        self.assertTrue(rep_touch["ok"] and rep_touch["aligned"], rep_touch)
+        self.assertTrue(rep_touch.get("tactile_contact_short_circuit"))
+        self.assertEqual(rep_touch["steps_taken"], 0)
+
     def test_walk_to_reach_reserves_forward_margin(self):
         d = self.d
         d.walk = Mock(return_value=dict(ok=True))

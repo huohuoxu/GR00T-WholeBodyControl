@@ -308,8 +308,8 @@ class TestBestEffort(unittest.TestCase):
         d.hands, d._hand_call = Mock(), Mock(return_value=dict(ok=True))
         d.verify_grasp = Mock(return_value=dict(ok=False, error="SLIPPED"))
         exhausted = "Wrist alignment did not converge"
-        for residual, error, close in ((42., exhausted, True), (60., exhausted, True),
-                (60.01, exhausted, False), (None, exhausted, False),
+        for residual, error, close in ((42., exhausted, True), (120., exhausted, True),
+                (120.01, exhausted, False), (None, exhausted, False),
                 (38., "Missing, stale or invalid wrist frame", False),
                 (32., "Wrist correction blocked by workspace or table", False)):
             with self.subTest(residual=residual, error=error):

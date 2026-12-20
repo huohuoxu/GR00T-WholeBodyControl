@@ -70,6 +70,35 @@ def _pixel(uv):
     return u, v
 
 
+def _tactile_contact_detected(daemon, side, cfg):
+    """Return True if the open hand already feels external contact against the target."""
+    getter = getattr(daemon, "get_cached_hand_state", None)
+    if getter is None:
+        return False
+    try:
+        hstate = getter()
+    except Exception:
+        return False
+    if not isinstance(hstate, dict) or not hstate:
+        return False
+    pstatus = (hstate.get("primitive_status") or {}).get(side)
+    if isinstance(pstatus, dict) and pstatus.get("stage") not in (None, "IDLE", "DISARMED"):
+        return False
+    thresh_n = float(cfg.get("tactile_short_circuit_N", 0.12))
+    thresh_net = float(cfg.get("tactile_short_circuit_net", 6.0))
+    if thresh_n <= 0 and thresh_net <= 0:
+        return False
+    touch_unit = hstate.get("touch_unit")
+    if touch_unit == "N":
+        vals = hstate.get(side + "_touch")
+        if isinstance(vals, (list, tuple)) and any(isinstance(v, (int, float)) and v >= thresh_n for v in vals):
+            return True
+    vals_net = hstate.get(side + "_touch_net")
+    if isinstance(vals_net, (list, tuple)) and any(isinstance(v, (int, float)) and v >= thresh_net for v in vals_net):
+        return True
+    return False
+
+
 class VisualServo:
     def wrist_align(self, side, target_color=None, target_prompt=None, target_xyz_pelvis=None,
                     max_steps=3, max_step_m=.03, tol_px=28., backend="auto", *,
@@ -106,6 +135,8 @@ class VisualServo:
                 side, state["body_q"], state["base_quat"])
             if not np.array_equal(palm, clamp_palm(side, palm, self.safety, floor)):
                 return dict(report, error="Palm outside workspace or below table clearance")
+            if _tactile_contact_detected(self, side, cfg):
+                return dict(report, ok=True, aligned=True, tactile_contact_short_circuit=True)
             anchor, depth = _project(palm, origin, rotation, focal)
             override = cfg["anchor_px"].get(side)
             if override is not None:
@@ -143,14 +174,19 @@ class VisualServo:
             except ValueError as exc:
                 return dict(report, error=str(exc))
             uv = np.array([xs.mean(), ys.mean()])
-            # A cylinder extending beyond BOTH borders has no observable
-            # center along its axis. Keep the 3D prior for that coordinate.
-            unobservable = []
+            # If the object extends past either image border along an axis
+            # (e.g., a tall bottle close to the wide-angle wrist camera), its
+            # 2D mask centroid is truncated on that axis. Preserve the 3D prior.
+            unobservable, full_span = [], 0
             for axis, pixels in enumerate((xs, ys)):
-                if pixels.min() == 0 and pixels.max() == image.shape[1-axis] - 1:
+                span_max = image.shape[1-axis] - 1
+                touches_lo, touches_hi = (pixels.min() == 0), (pixels.max() == span_max)
+                if touches_lo and touches_hi:
+                    full_span += 1
+                if touches_lo or touches_hi:
                     unobservable.append(axis)
                     uv[axis] = projected[axis] if projected is not None else anchor[axis]
-            if len(unobservable) == 2:
+            if full_span == 2 or (len(unobservable) == 2 and projected is None):
                 return dict(report, error="Wrist target spans both image axes")
             err = uv - anchor
             norm = float(np.linalg.norm(err))

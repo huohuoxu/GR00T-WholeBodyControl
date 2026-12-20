@@ -292,8 +292,9 @@ class ManipulationSkills(VisualServo, TactileVerify):
             # A later frame or safety failure can retain a previous small residual.
             # Only exhaustion of the servo budget may defer to tactile verification.
             residual = result.get("final_err_px")
+            max_best_effort = float(cfg.get("best_effort_max_err_px", 120.0))
             if (result.get("error") == "Wrist alignment did not converge"
-                    and residual is not None and 0 <= residual <= 60.):
+                    and residual is not None and 0 <= residual <= max_best_effort):
                 return dict(result, ok=True, best_effort=True, error=None, warning=result["error"])
             return result
 
