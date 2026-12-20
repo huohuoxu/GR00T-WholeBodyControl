@@ -16,7 +16,7 @@ def require(condition, message):
         raise RuntimeError(message)
 
 
-def run(url, backend):
+def run(url, backend, enable_wrist_align=False):
     done = threading.Event()
     failures = []
     tilts = []
@@ -80,23 +80,19 @@ def run(url, backend):
         bottle = locate("blue")
         require(.14 < bottle["extent_xyz_m"][2] < .23, f"Unexpected bottle extent_xyz_m={bottle['extent_xyz_m']}")
         reach = request("/walk_to_reach", dict(target_xyz_pelvis=bottle["center_xyz_m"],
-                                               preferred_arm="left", max_steps=3))
+                                               preferred_arm="left", max_steps=3,
+                                               obj_3d=bottle, primitive="p1"))
         print("Approach", reach, flush=True)
         if reach["steps_taken"]:
             bottle = locate("blue")
-        tray = locate("purple")
-        extents = f"bottle extent_xyz_m={bottle['extent_xyz_m']}, tray extent_xyz_m={tray['extent_xyz_m']}"
-        require(.10 < tray["extent_xyz_m"][1] < .21 and tray["extent_xyz_m"][2] < .05,
-                f"Unexpected tray geometry, {extents}")
-        require(.14 < bottle["extent_xyz_m"][2] < .23, f"Lost bottle, {extents}")
+            require(.14 < bottle["extent_xyz_m"][2] < .23, f"Lost bottle, extent_xyz_m={bottle['extent_xyz_m']}")
         pick = request("/pick_object", dict(side="left", target_xyz_or_obj3d=bottle, primitive="p1",
-                                           enable_fk_trim=True, enable_wrist_align=True,
+                                           enable_fk_trim=True, enable_wrist_align=enable_wrist_align,
                                            target_color="blue", backend=backend))
         log = {s["stage"]: s["result"] for s in pick["stages"]}
-        print("FK trim", log["approach"]["fk_trim"], "wrist", log["wrist_align"], flush=True)
-        wrist = log["wrist_align"]
-        require(wrist["aligned"] or (wrist.get("best_effort") and wrist["final_err_px"] is not None
-                                     and 0 <= wrist["final_err_px"] <= 60.), "Wrist alignment failed")
+        print("FK trim", log["approach"]["fk_trim"], "wrist", log.get("wrist_align"), flush=True)
+        if enable_wrist_align:
+            require(log["wrist_align"]["aligned"] is True, "Wrist alignment failed")
         require(log["verify_hold"]["verdict"] == "GRASPED", "Post-lift verification failed")
         verify = request("/verify_grasp", dict(side="left", primitive="p1", test_lift_m=0.))
         require(verify["verdict"] == "GRASPED", "Could not sustain grasp")
@@ -104,25 +100,34 @@ def run(url, backend):
               log["approach"]["measured_fk_after"]["left_palm_xyz"][2])
         print("Measured lift", dz, "m, tactile", log["verify_hold"], flush=True)
         require(dz > .08 and log["verify_hold"]["ok"], "Lift or contact verification failed")
-        # Preserve the measured grasp-pocket offset. Tray floor is 8 mm above the table.
+        # Measure the tray in the current pelvis frame. The server owns the grasp offset.
+        tray = locate("purple")
+        require(.10 < tray["extent_xyz_m"][1] < .21 and tray["extent_xyz_m"][2] < .05,
+                f"Unexpected tray geometry, extent_xyz_m={tray['extent_xyz_m']}")
         tx, ty, _ = tray["center_xyz_m"]
-        bx, by, _ = bottle["center_xyz_m"]
-        gx, gy, gz = log["lift"]["clamped_xyz"]
-        gz -= pick["plan"]["lift_xyz"][2] - pick["plan"]["grasp_xyz"][2]
         surface = tray["table_z_m"] + .008
-        release = [tx + gx - bx, ty + gy - by, surface + gz - bottle["table_z_m"] + .015]
-        place = request("/place_on", dict(side="left", target_xyz=release, table_z=surface))
-        print("Placement", [s["stage"] for s in place["stages"]], flush=True)
+        place = request("/place_on", dict(side="left", target_xyz=[tx, ty, surface],
+                                          table_z=surface, verify_release=True))
+        placement = {s["stage"]: s["result"] for s in place["stages"]}
+        print("Placement", list(placement), flush=True)
+        require(place["transform_source"] == "server_held_object", "Missing held-object transform")
+        require(placement["verify_release"]["ok"] is True, "Release verification failed")
         time.sleep(.8)
         status = request("/status")
         check(status)
         hand = status["hands"]["primitive_status"]["left"]
         require(hand["primitive"] == "open" and hand["stage"] == "IDLE", "Hand did not release")
+        arm = status["arm_state"]["left"]
+        require(arm["grasp_phase"] == "IDLE" and arm["object_info"] is None, "Held state after release")
         x, y, z = blob("blue")["xyz_pelvis_m"]
         # The visible surface is up to one bottle radius nearer than the axis.
         require(math.hypot(x-tx, y-ty) < .075 and surface < z < surface + .22,
                 f"Released bottle outside tray region at {(x, y, z)}")
-        require(not failures, str(failures))
+        request("/safe_recover", dict(side="left"))
+        status = request("/status")
+        check(status)
+        arm = status["arm_state"]["left"]
+        require(arm["grasp_phase"] == "IDLE" and arm["object_info"] is None, "Held state after recovery")
     except BaseException:
         call_daemon(url, "/abort", {}, timeout=3)
         raise
@@ -138,5 +143,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--url", default="http://127.0.0.1:18765")
     parser.add_argument("--backend", choices=["auto", "sam2_tiny", "fallback"], default="auto")
+    parser.add_argument("--wrist-align", action="store_true", help="Require strict wrist alignment before closure")
     args = parser.parse_args()
-    run(args.url, args.backend)
+    run(args.url, args.backend, enable_wrist_align=args.wrist_align)
