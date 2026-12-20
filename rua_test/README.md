@@ -110,3 +110,25 @@ python rua_test/rua_cli.py move_arm --side right --xyz 0.36 -0.17 0.04 --style s
 python rua_test/rua_cli.py grasp_tactile --side right --style power
 python rua_test/rua_cli.py move_arm --side right --delta-xyz 0.0 0.0 0.14
 ```
+
+### P0–P6 分阶段触觉抓取
+
+```bash
+# 列出原语和别名，右手预成形、包络抓取、逆序松手
+python rua_test/rua_cli.py primitives
+python rua_test/rua_cli.py primitive --side right --name p1 --progress 0.05 --wait-s 0.6
+python rua_test/rua_cli.py primitive --side right --name p1 --progress 1.0 --wait-s 1.5
+python rua_test/rua_cli.py primitive --side right --name p0 --wait-s 0.6
+```
+
+启动时双手均为 `DISARMED`。预成形需要单独发送 `0.02 < progress <= 0.25`，直接发送 `1.0` 会进入包络阶段。
+`--wait-s` 最多等待 5 秒后刷新触觉和阶段，返回时控制仍在继续。用 `status` 查看 `hands.primitive_status`。
+`hand` 和 `grasp_tactile` 接管指定手时会退出原语控制。
+
+HTTP 接口为 `GET /hand/primitives` 和 `POST /hand/primitive`。双手可在同一请求中分别指定原语，
+例如 `{"left":{"primitive":"p5","progress":1},"right":{"primitive":"p0","progress":0}}`。
+CLI 默认进度为 1，HTTP 请求省略进度时沿用 Orin 默认值 0。
+
+仿真中 `left_touch` / `right_touch` 为原始牛顿值，`*_touch_net` 为过滤自身接触后换算的法向力，
+`*_currents` 为虚拟电流指令。修改 `sim_tactile_primitives` 后重启 RUA，更新触觉过滤代码后也需重启仿真器。
+离线验证可在仓库根目录运行 `python -m unittest discover -s rua_test/tests -v`。

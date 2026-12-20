@@ -46,6 +46,14 @@ safety:
   min_arm_move_duration_s: 0.8
   max_joint_vel_rad_s: 1.2
 
+sim_tactile_primitives:
+  loop_hz: 50
+  sim_force_to_norm: 20.0       # 0.6 N -> 12 onboard normal units
+  overdrive_per_100mA: 20.0     # 340 mA -> +68 Stark units at kp=4
+  max_close_1000: 960           # Allows unloaded fingers to reach the 930 watchdog threshold
+  close_rate_1000_s: 850        # Four-finger slew at enclose_speed 420
+  hold_rate_1000_s: 500         # Force-channel slew while holding
+
 tactile_grasp:
   sim_force_thresh_N: 1.2       # Newtons on MuJoCo fingertip <touch> sensor (ensures firm opposed thumb+finger preload)
   real_force_thresh_raw: 45.0   # Capacitive normal_force1 units on real Revo2Touch

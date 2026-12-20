@@ -96,6 +96,16 @@ def main() -> None:
     p_hand.add_argument("--pos", type=int, nargs=6, default=None, help="Explicit 6-DOF [thumb_flex thumb_aux index middle ring pinky] 0..1000")
     p_hand.add_argument("--speed", type=int, default=350)
 
+    sub.add_parser("primitives", help="List Revo2 P0–P6 tactile primitives and aliases")
+    primitive = sub.add_parser("primitive", help="Update a staged tactile grasp or release with P0")
+    primitive.add_argument("--side", choices=["left", "right", "both"], required=True)
+    primitive.add_argument("--name", required=True, help="P0–P6, canonical name or alias")
+    primitive.add_argument("--progress", type=float, default=1.0, help="0 releases, 0.22 shapes, 1 closes")
+    primitive.add_argument("--use-force-hold", action=argparse.BooleanOptionalAction, default=True)
+    primitive.add_argument("--force-scale", type=float, default=1.0)
+    primitive.add_argument("--idle-pose", choices=["open", "pregrasp"], default="open")
+    primitive.add_argument("--wait-s", type=float, default=0, help="Refresh tactile snapshot after up to 5 s")
+
     p_grasp = sub.add_parser("grasp_tactile", help="Close Revo2 fingers until fingertip tactile sensors confirm contact")
     p_grasp.add_argument("--side", type=str, choices=["left", "right"], required=True)
     p_grasp.add_argument("--style", type=str, choices=["power", "pinch"], default="power")
@@ -155,6 +165,14 @@ def main() -> None:
         res = call_daemon(args.url, "/home_arms", {"release_override": args.release, "duration_s": args.duration})
     elif args.cmd == "hand":
         res = call_daemon(args.url, "/hand", {"side": args.side, "preset": args.preset, "pos_1000": args.pos, "speed": args.speed})
+    elif args.cmd == "primitives":
+        res = call_daemon(args.url, "/hand/primitives")
+    elif args.cmd == "primitive":
+        res = call_daemon(args.url, "/hand/primitive", {
+            "side": args.side, "primitive": args.name, "progress": args.progress,
+            "use_force_hold": args.use_force_hold, "force_scale": args.force_scale,
+            "idle_pose": args.idle_pose, "wait_s": args.wait_s,
+        })
     elif args.cmd == "grasp_tactile":
         res = call_daemon(args.url, "/grasp_tactile", {"side": args.side, "style": args.style, "force_thresh": args.thresh})
     else:

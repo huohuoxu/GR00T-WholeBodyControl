@@ -30,7 +30,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from rua_test.core.camera_client import UnifiedCameraClient
-from rua_test.core.hand_client import UnifiedHandClient
+from rua_test.core.hand_client import UnifiedHandClient, primitive_snapshot
 from rua_test.core.kinematics_ik import G1KinematicsIK
 from rua_test.core.sonic_zmq_bridge import DEFAULT_UPPER17_MUJOCO, SonicZmqBridge, wrap_angle
 
@@ -64,6 +64,7 @@ class RuaControllerDaemon:
         )
         self.hands = UnifiedHandClient(
             mode=mode,
+            sim_tactile_primitives=cfg.get("sim_tactile_primitives"),
             sim_host=net["sim_hand_host"],
             sim_port=int(net["sim_hand_port"]),
             real_host=net["real_onboard_host"],
@@ -723,6 +724,32 @@ class RuaControllerDaemon:
             self._cached_hand_state = st
         return {"ok": True, "hands": st}
 
+    def hand_primitive(self, body: dict) -> dict:
+        wait = float(body.get("wait_s", 0))
+        if not math.isfinite(wait) or wait < 0:
+            raise ValueError("wait_s must be finite and non-negative")
+        options = dict(
+            use_force_hold=bool(body.get("use_force_hold", True)),
+            idle_pose=str(body.get("idle_pose", "open")),
+            force_scale=float(body.get("force_scale", 1.0)),
+        )
+        if "left" in body or "right" in body:
+            result = self.hands.set_primitives_batch(body.get("left"), body.get("right"), **options)
+        else:
+            result = self.hands.set_primitive(
+                side=str(body.get("side", "both")),
+                primitive=str(body.get("primitive", "open")),
+                progress=float(body.get("progress", 0.0)),
+                **options,
+            )
+        if wait:
+            time.sleep(min(wait, 5.0))
+            state = self.hands.get_state()
+            with self._hand_lock:
+                self._cached_hand_state = state
+            result.update(primitive_snapshot(state))
+        return result
+
     def grasp_tactile(self, side: str, style: str = "power", force_thresh: Optional[float] = None) -> Dict[str, Any]:
         tg = self.cfg["tactile_grasp"]
         thresh = (
@@ -771,6 +798,11 @@ def make_http_handler(daemon: RuaControllerDaemon):
         def do_GET(self) -> None:
             if self.path == "/status":
                 self._send_json(daemon.get_full_status())
+            elif self.path == "/hand/primitives":
+                try:
+                    self._send_json(daemon.hands.list_primitives())
+                except Exception as exc:
+                    self._send_json({"ok": False, "error": str(exc)}, 502)
             elif self.path.startswith("/hud_frame.jpg"):
                 panel = daemon.render_current_hud_bgr()
                 _, buf = cv2.imencode(".jpg", panel, [int(cv2.IMWRITE_JPEG_QUALITY), 85])
@@ -857,6 +889,8 @@ def make_http_handler(daemon: RuaControllerDaemon):
                             speed=int(body.get("speed", 350)),
                         )
                     )
+                elif self.path in ("/hand/primitive", "/hand/primitives_batch"):
+                    self._send_json(daemon.hand_primitive(body))
                 elif self.path == "/grasp_tactile":
                     self._send_json(
                         daemon.grasp_tactile(
@@ -867,6 +901,8 @@ def make_http_handler(daemon: RuaControllerDaemon):
                     )
                 else:
                     self._send_json({"ok": False, "error": f"Unknown POST {self.path}"}, 404)
+            except (ValueError, TypeError) as exc:
+                self._send_json({"ok": False, "error": str(exc)}, 400)
             except Exception as exc:
                 self._send_json({"ok": False, "error": str(exc)}, 500)
 

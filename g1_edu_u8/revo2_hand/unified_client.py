@@ -7,18 +7,20 @@ Channel order (6-DOF normalized 0..1000, aligned with real Stark SDK):
 
 from __future__ import annotations
 
+from functools import wraps
 import json
+import logging
 import threading
 import time
+import urllib.error
 import urllib.request
 from typing import Any, Dict, List, Optional, Sequence
 
 import numpy as np
 
-from g1_edu_u8.revo2_hand.constants import stark1000_to_rad
-from g1_edu_u8.revo2_hand.sim_backend import SimRevo2Backend
-
-FINGER_NAMES_5 = ["thumb", "index", "middle", "ring", "pinky"]
+from .constants import FINGER_NAMES as FINGER_NAMES_5, rad_to_stark1000
+from .primitives import SimHandPrimitiveController, list_primitives_payload, resolve_primitive_name
+from .sim_backend import SimRevo2Backend
 
 # Safe collision-free hand presets in Stark [0..1000] units
 HAND_PRESETS_1000: Dict[str, List[int]] = {
@@ -31,6 +33,22 @@ HAND_PRESETS_1000: Dict[str, List[int]] = {
 }
 
 
+def primitive_snapshot(state: dict) -> dict:
+    """Fields shared by single and batch Orin command responses."""
+    keys = ("primitive_status", "left_touch_net", "right_touch_net", "left_pos_1000",
+            "right_pos_1000", "left_currents", "right_currents")
+    return {k: state[k] for k in keys}
+
+
+def _serialized_command(method):
+    """Prevent rearming during multi-step manual gestures. Polling remains independent."""
+    @wraps(method)
+    def run(self, *args, **kwargs):
+        with self._command_lock:
+            return method(self, *args, **kwargs)
+    return run
+
+
 class UnifiedHandClient:
     """Unified Revo2 hand & 10-finger tactile interface for Sim and Real."""
 
@@ -41,7 +59,13 @@ class UnifiedHandClient:
         sim_port: int = 5560,
         real_host: str = "192.168.123.164",
         real_port: int = 8765,
+        sim_tactile_primitives: Optional[Dict[str, Any]] = None,
     ):
+        if mode not in ("sim", "real"):
+            raise ValueError("Expected sim or real hand mode")
+        self._command_lock = threading.RLock()
+        self._stop = threading.Event()
+        self._thread: Optional[threading.Thread] = None
         self.mode = mode
         self._sim_host = sim_host
         self._sim_port = sim_port
@@ -51,6 +75,10 @@ class UnifiedHandClient:
         self._direct_opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         self._sim: Optional[SimRevo2Backend] = None
         if self.mode == "sim":
+            self._controllers = {
+                side: SimHandPrimitiveController(side, **(sim_tactile_primitives or {}))
+                for side in ("left", "right")
+            }
             self._sim = SimRevo2Backend(host=sim_host, port=sim_port, timeout_ms=1200)
 
     def _reconnect_sim(self) -> None:
@@ -68,58 +96,108 @@ class UnifiedHandClient:
         else:
             body = json.dumps(payload).encode("utf-8")
             req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"}, method="POST")
-        with self._direct_opener.open(req, timeout=timeout) as resp:
-            return json.loads(resp.read().decode("utf-8"))
+        try:
+            with self._direct_opener.open(req, timeout=timeout) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            if exc.code == 400:
+                raise ValueError(json.load(exc)["error"]) from exc
+            raise
+
+    def _sim_request(self, **payload) -> Dict[str, Any]:
+        """Caller holds _io_lock across each complete read/compute/write cycle."""
+        if self._sim is None:
+            raise RuntimeError("Hand client closed")
+        try:
+            return self._sim._request(payload)["state"]
+        except Exception:
+            self._reconnect_sim()
+            raise
+
+    @staticmethod
+    def _forces(raw, side, external=False):
+        forces = raw["touch_forces_N"]
+        if external:
+            forces = raw.get("external_touch_forces_N", forces)
+        return [float(forces.get(f"{side}_{name}_touch", 0)) for name in FINGER_NAMES_5]
+
+    def _sim_primitive_loop(self) -> None:
+        period = 1 / self._controllers["left"].loop_hz
+        last_time = None
+        while not self._stop.is_set():
+            start = time.monotonic()
+            try:
+                with self._io_lock:
+                    if self._stop.is_set():
+                        return
+                    active = {s: c for s, c in self._controllers.items() if c.sm.armed}
+                    if active:
+                        raw = self._sim_request(cmd="get_state")
+                        # A paused simulator must not accumulate slew steps
+                        # or classify stiffness from copies of a single frame.
+                        now = raw["sim_time"]
+                        if now != last_time:
+                            targets = {
+                                s: c.step(now, raw[f"{s}_q_active"], self._forces(raw, s, external=True))
+                                for s, c in active.items()
+                            }
+                            if not self._stop.is_set():
+                                self._sim_request(cmd="set_targets", unit="1000", **targets)
+                                last_time = now
+            except RuntimeError as exc:
+                logging.warning("Sim primitive loop: %s", exc)
+                self._stop.wait(0.2)
+            self._stop.wait(max(0, period - (time.monotonic() - start)))
+
+    def _sim_state(self, raw) -> Dict[str, Any]:
+        st = {"mode": "sim", "touch_unit": "N", "primitive_status": {}}
+        for side, controller in self._controllers.items():
+            forces = self._forces(raw, side)
+            st[f"{side}_pos_1000"] = rad_to_stark1000(raw[f"{side}_q_active"]).tolist()
+            st[f"{side}_touch"] = [round(x, 3) for x in forces]
+            st[f"{side}_touch_net"] = [
+                round(x * controller.sim_force_to_norm, 1) for x in self._forces(raw, side, external=True)
+            ]
+            st[f"{side}_states"] = list(controller.states)
+            # No measured motor current in MuJoCo. Report the virtual current request.
+            st[f"{side}_currents"] = list(controller.sm.last_cmd_currents)
+            st["primitive_status"][side] = controller.sm.status_dict()
+        return st
 
     def get_state(self) -> Dict[str, Any]:
-        """Return normalized hand state with left/right 6-DOF [0..1000] and 5-finger tactile arrays."""
-        if self.mode == "sim":
-            with self._io_lock:
-                assert self._sim is not None
-                try:
-                    st = self._sim.get_state()
-                except Exception:
-                    self._reconnect_sim()
-                    raise
-            tf = st.get("touch_forces", {})
-            left_touch = [float(tf.get(f"left_{f}_touch", 0.0)) for f in FINGER_NAMES_5]
-            right_touch = [float(tf.get(f"right_{f}_touch", 0.0)) for f in FINGER_NAMES_5]
-            return {
-                "mode": "sim",
-                "touch_unit": "N",
-                "left_pos_1000": [int(x) for x in st["left_pos_1000"]],
-                "right_pos_1000": [int(x) for x in st["right_pos_1000"]],
-                "left_touch": [round(x, 3) for x in left_touch],
-                "right_touch": [round(x, 3) for x in right_touch],
-            }
-        else:
+        if self.mode == "real":
             return self._http_json("/hand/state")
+        with self._io_lock:
+            return self._sim_state(self._sim_request(cmd="get_state"))
 
+    def command(self, left_1000=None, right_1000=None, speed=350) -> Dict[str, Any]:
+        return self.set_positions_1000(left_1000, right_1000, speed)
+
+    @_serialized_command
     def set_positions_1000(
         self,
         left_1000: Optional[Sequence[int]] = None,
         right_1000: Optional[Sequence[int]] = None,
         speed_1000: int = 350,
     ) -> Dict[str, Any]:
-        l_arr = [int(np.clip(x, 0, 1000)) for x in left_1000] if left_1000 is not None else None
-        r_arr = [int(np.clip(x, 0, 1000)) for x in right_1000] if right_1000 is not None else None
-        if self.mode == "sim":
-            l_rad = stark1000_to_rad(np.asarray(l_arr)) if l_arr is not None else None
-            r_rad = stark1000_to_rad(np.asarray(r_arr)) if r_arr is not None else None
-            with self._io_lock:
-                assert self._sim is not None
-                try:
-                    self._sim.set_targets_rad(left_rad=l_rad, right_rad=r_rad)
-                except Exception:
-                    self._reconnect_sim()
-                    raise
+        targets = {}
+        for side, values in (("left", left_1000), ("right", right_1000)):
+            if values is not None:
+                if len(values) != 6:
+                    raise ValueError("Expected six hand positions")
+                targets[side] = [int(np.clip(x, 0, 1000)) for x in values]
+        if not targets:
             return self.get_state()
-        else:
-            return self._http_json(
-                "/hand/command",
-                {"left_1000": l_arr, "right_1000": r_arr, "speed": int(speed_1000)},
-            )
+        if self.mode == "real":
+            return self._http_json("/hand/command", {
+                "left_1000": targets.get("left"), "right_1000": targets.get("right"), "speed": int(speed_1000),
+            })
+        with self._io_lock:
+            for side in targets:
+                self._controllers[side].disarm()
+            return self._sim_state(self._sim_request(cmd="set_targets", unit="1000", **targets))
 
+    @_serialized_command
     def set_preset(self, side: str, preset: str, speed_1000: int = 350) -> Dict[str, Any]:
         """Execute a named preset safely (including two-stage collision-free fist)."""
         if preset not in HAND_PRESETS_1000:
@@ -141,6 +219,7 @@ class UnifiedHandClient:
         else:
             return _apply(HAND_PRESETS_1000[preset])
 
+    @_serialized_command
     def grasp_tactile(
         self,
         side: str,
@@ -156,8 +235,16 @@ class UnifiedHandClient:
         3. Lock each finger (+ gentle `extra_squeeze_1000` firm hold) once tactile force >= `force_thresh`.
         4. Report which fingers contacted the object and whether a stable grasp was achieved.
         """
-        assert side in ("left", "right"), "grasp_tactile requires side='left' or 'right'"
+        if side not in ("left", "right"):
+            raise ValueError("grasp_tactile requires side='left' or 'right'")
+        if self.mode == "sim":
+            with self._io_lock:
+                self._controllers[side].disarm()
         st0 = self.get_state()
+        if self.mode == "real":
+            # Orin disarms on /hand/command. Hold the measured pose before
+            # polling contact, even if the grasp needs no further closure.
+            st0 = self.command(**{f"{side}_1000": st0[f"{side}_pos_1000"]})
         cur = list(st0["left_pos_1000"] if side == "left" else st0["right_pos_1000"])
 
         # Step 1: Ensure thumb opposition (`thumb_aux` >= 750) before closing fingers around object
@@ -240,56 +327,68 @@ class UnifiedHandClient:
         }
 
     def list_primitives(self) -> Dict[str, Any]:
-        """List available Orin 50 Hz tactile grasp primitives (real mode only)."""
-        if self.mode != "real":
-            raise RuntimeError("list_primitives() is only supported in real mode")
-        return self._http_json("/hand/primitives")
+        if self.mode == "real":
+            return self._http_json("/hand/primitives")
+        return list_primitives_payload()
 
+    def _sim_commands(self, commands: Dict[str, dict], batch: bool) -> Dict[str, Any]:
+        # Validate both entries before arming either hand.
+        for side, cmd in commands.items():
+            if side not in ("left", "right", "both"):
+                raise ValueError(f"Invalid side '{side}', expected left|right|both")
+            cmd["primitive"] = resolve_primitive_name(cmd["primitive"])
+            cmd["progress"] = float(cmd["progress"])
+            cmd["force_scale"] = float(cmd["force_scale"])
+
+        with self._io_lock:
+            raw = self._sim_request(cmd="get_state")
+            for side, cmd in commands.items():
+                for s in (("left", "right") if side == "both" else (side,)):
+                    self._controllers[s].sm.set_command(**cmd)
+            state = self._sim_state(raw)
+            if self._thread is None:
+                self._thread = threading.Thread(
+                    target=self._sim_primitive_loop, daemon=True, name="Revo2Primitives"
+                )
+                self._thread.start()
+
+        snapshot = primitive_snapshot(state)
+        result = {}
+        for side in commands:
+            status = state["primitive_status"]["left" if side == "both" else side]
+            result[side] = {
+                "ok": True, "side": side, "primitive": status["primitive"],
+                "progress": status["progress"], "use_force_hold": status["use_force_hold"], **snapshot,
+            }
+        if batch:
+            return {"ok": True, "left": result.get("left"), "right": result.get("right"), **snapshot}
+        return next(iter(result.values()))
+
+    @_serialized_command
     def set_primitive(
-        self,
-        side: str = "both",
-        primitive: str = "open",
-        progress: float = 0.0,
-        use_force_hold: bool = True,
-        idle_pose: str = "open",
-        force_scale: float = 1.0,
+        self, side: str = "both", primitive: str = "open", progress: float = 0.0,
+        use_force_hold: bool = True, idle_pose: str = "open", force_scale: float = 1.0,
     ) -> Dict[str, Any]:
-        """Trigger/update an Orin 50 Hz staged tactile grasp primitive (real mode only)."""
-        if self.mode != "real":
-            raise RuntimeError("set_primitive() is only supported in real mode")
-        return self._http_json(
-            "/hand/primitive",
-            {
-                "side": side,
-                "primitive": primitive,
-                "progress": float(progress),
-                "use_force_hold": bool(use_force_hold),
-                "idle_pose": idle_pose,
-                "force_scale": float(force_scale),
-            },
-        )
+        cmd = dict(primitive=primitive, progress=float(progress), use_force_hold=bool(use_force_hold),
+                   idle_pose=idle_pose, force_scale=float(force_scale))
+        if self.mode == "real":
+            return self._http_json("/hand/primitive", {"side": side, **cmd})
+        return self._sim_commands({side: cmd}, batch=False)
 
+    @_serialized_command
     def set_primitives_batch(
-        self,
-        left: Optional[Dict[str, Any]] = None,
-        right: Optional[Dict[str, Any]] = None,
-        use_force_hold: bool = True,
-        idle_pose: str = "open",
-        force_scale: float = 1.0,
+        self, left: Optional[dict] = None, right: Optional[dict] = None,
+        use_force_hold: bool = True, idle_pose: str = "open", force_scale: float = 1.0,
     ) -> Dict[str, Any]:
-        """Update left & right Orin tactile grasp primitives in a single HTTP request (real mode only)."""
-        if self.mode != "real":
-            raise RuntimeError("set_primitives_batch() is only supported in real mode")
-        payload: Dict[str, Any] = {
-            "use_force_hold": bool(use_force_hold),
-            "idle_pose": idle_pose,
-            "force_scale": float(force_scale),
-        }
-        if left is not None:
-            payload["left"] = left
-        if right is not None:
-            payload["right"] = right
-        return self._http_json("/hand/primitive", payload)
+        options = dict(use_force_hold=bool(use_force_hold), idle_pose=idle_pose, force_scale=float(force_scale))
+        hands = {s: cmd for s, cmd in (("left", left), ("right", right)) if cmd is not None}
+        if not hands or not all(isinstance(cmd, dict) for cmd in hands.values()):
+            raise ValueError("Expected a left or right primitive command")
+        if self.mode == "real":
+            return self._http_json("/hand/primitive", {**options, **hands})
+        defaults = dict(primitive="open", progress=0.0, **options)
+        commands = {s: {k: cmd.get(k, v) for k, v in defaults.items()} for s, cmd in hands.items()}
+        return self._sim_commands(commands, batch=True)
 
     def calibrate_touch(self, side: str = "both", open_first: bool = True) -> Dict[str, Any]:
         """Run hardware tactile zero-drift reset+calibrate on G1 Orin (real mode only; keep fingers unloaded)."""
@@ -304,14 +403,13 @@ class UnifiedHandClient:
     def set_sim_elastic_band(self, enable: bool) -> None:
         if self.mode == "sim":
             with self._io_lock:
-                assert self._sim is not None
-                try:
-                    self._sim._request({"cmd": "set_elastic_band", "enable": bool(enable)})
-                except Exception:
-                    self._reconnect_sim()
-                    raise
+                self._sim_request(cmd="set_elastic_band", enable=bool(enable))
 
     def close(self) -> None:
+        self._stop.set()
         with self._io_lock:
             if self._sim is not None:
                 self._sim.close()
+                self._sim = None
+        if self._thread is not None:
+            self._thread.join(timeout=1.5)

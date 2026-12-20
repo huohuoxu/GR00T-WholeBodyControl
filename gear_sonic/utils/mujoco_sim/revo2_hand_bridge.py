@@ -54,6 +54,21 @@ REVO2_TOUCH_SENSORS = [
 ]
 
 
+def external_touch_forces(model, data, sensor_bodies, forces):
+    """Gate touch readings by contact with a body outside the robot.
+
+    A closed hand can press its own fingertips together. MuJoCo touch
+    sensors include these forces and report contacts on welded links too.
+    """
+    if not any(forces.values()):
+        return forces
+    bodies = model.geom_bodyid[data.contact.geom]
+    roots = model.body_rootid[bodies]
+    external = bodies[roots[:, 0] != roots[:, 1]]
+    touched = set(model.body_weldid[external].flat)
+    return {name: value if sensor_bodies[name] in touched else 0.0 for name, value in forces.items()}
+
+
 class Revo2HandZmqBridge:
     """Non-blocking background ZMQ REP server for Revo2 hand commands and tactile state."""
 
@@ -100,6 +115,7 @@ class Revo2HandZmqBridge:
         left_q_all: Dict[str, float],
         right_q_all: Dict[str, float],
         touch_forces: Dict[str, float],
+        external_forces: Optional[Dict[str, float]] = None,
     ):
         with self._lock:
             self._latest_state["sim_time"] = float(sim_time)
@@ -110,6 +126,9 @@ class Revo2HandZmqBridge:
             self._latest_state["left_q_all"] = left_q_all
             self._latest_state["right_q_all"] = right_q_all
             self._latest_state["touch_forces_N"] = touch_forces
+            self._latest_state["external_touch_forces_N"] = (
+                touch_forces if external_forces is None else external_forces
+            )
 
     def _serve_loop(self):
         self._ctx = zmq.Context()

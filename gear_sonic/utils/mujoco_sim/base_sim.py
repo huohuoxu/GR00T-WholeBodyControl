@@ -28,6 +28,7 @@ from gear_sonic.utils.mujoco_sim.revo2_hand_bridge import (
     REVO2_TOUCH_SENSORS,
     REVO2_UPPER_LIMITS,
     Revo2HandZmqBridge,
+    external_touch_forces,
 )
 from gear_sonic.utils.mujoco_sim.sim_utils import get_subtree_body_names
 from gear_sonic.utils.mujoco_sim.unitree_sdk2py_bridge import ElasticBand, UnitreeSdk2Bridge
@@ -289,10 +290,14 @@ class DefaultEnv:
                 for s in REVO2_ALL_SUFFIXES
             ]
             self.revo2_touch_sensor_adrs = {}
+            self.revo2_touch_bodies = {}
             for sname in REVO2_TOUCH_SENSORS:
                 sid = mujoco.mj_name2id(self.mj_model, mujoco.mjtObj.mjOBJ_SENSOR, sname)
                 if sid != -1:
                     self.revo2_touch_sensor_adrs[sname] = int(self.mj_model.sensor_adr[sid])
+                    site = self.mj_model.sensor_objid[sid]
+                    body = self.mj_model.site_bodyid[site]
+                    self.revo2_touch_bodies[sname] = self.mj_model.body_weldid[body]
 
         assert len(self.body_joint_index) == self.robot.NUM_JOINTS
         assert len(self.left_hand_index) == self.robot.NUM_HAND_JOINTS
@@ -508,6 +513,9 @@ class DefaultEnv:
                     left_q_all=left_all,
                     right_q_all=right_all,
                     touch_forces=touch_forces,
+                    external_forces=external_touch_forces(
+                        self.mj_model, self.mj_data, self.revo2_touch_bodies, touch_forces
+                    ),
                 )
         obs["time"] = self.mj_data.time
         return obs
