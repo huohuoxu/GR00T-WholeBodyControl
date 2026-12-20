@@ -11,6 +11,9 @@ Coordinate Frame Convention (`pelvis_level` — default for all RUA commands):
 
 from __future__ import annotations
 
+import copy
+from contextlib import contextmanager
+from contextvars import ContextVar
 import math
 from pathlib import Path
 import threading
@@ -21,6 +24,9 @@ import numpy as np
 import yaml
 from scipy.optimize import least_squares
 from scipy.spatial.transform import Rotation
+
+from g1_edu_u8.revo2_hand.constants import FINGER_NAMES, stark1000_to_rad
+from gear_sonic.utils.mujoco_sim.revo2_hand_bridge import REVO2_ACTIVE_SUFFIXES
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_MJCF_PATH = REPO_ROOT / "gear_sonic/data/robot_model/model_data/g1/g1_29dof_rev_1_0_revo2.xml"
@@ -111,6 +117,118 @@ class G1KinematicsIK:
         self.head_cam_id = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_CAMERA, "head_camera")
         self.left_wrist_cam_id = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_CAMERA, "left_wrist_camera")
         self.right_wrist_cam_id = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_CAMERA, "right_wrist_camera")
+        self._hands = {}
+        self._distance_model = None
+        self._approach = ContextVar("hand_clearance", default=None)
+
+    def _hand_geometry(self, side):
+        if side not in ("left", "right"):
+            raise ValueError("Expected left or right hand")
+        if side not in self._hands:
+            m = self.model
+            active = [m.joint(f"{side}_{suffix}").id for suffix in REVO2_ACTIVE_SUFFIXES]
+            mimic = [(m.jnt_qposadr[a], m.jnt_qposadr[b], m.eq_data[i, :5])
+                     for i, (a, b) in enumerate(zip(m.eq_obj1id, m.eq_obj2id))
+                     if m.eq_type[i] == mujoco.mjtEq.mjEQ_JOINT and b in active]
+            if len(mimic) != 5:
+                raise ValueError("Expected five Revo2 distal joint equalities")
+            prefixes = tuple(f"{side}_{finger}_" for finger in FINGER_NAMES)
+            meshes = []
+            for g, bid in enumerate(m.geom_bodyid):
+                name = m.body(bid).name
+                if not (name == f"{side}_base_link" or name.startswith(prefixes)):
+                    continue
+                if not (m.geom_contype[g] or m.geom_conaffinity[g]):
+                    continue
+                if m.geom_type[g] != mujoco.mjtGeom.mjGEOM_MESH:
+                    raise ValueError(f"Unsupported Revo2 collision geometry on {name}")
+                mesh = m.geom_dataid[g]
+                start = m.mesh_vertadr[mesh]
+                vertices = m.mesh_vert[start:start + m.mesh_vertnum[mesh]].astype(float)
+                meshes.append((g, name, vertices))
+            self._hands[side] = m.jnt_qposadr[active], mimic, meshes
+        return self._hands[side]
+
+    def _object_probe(self, obj):
+        """Use a private model copy for distance queries only. Sizes follow MJCF."""
+        types = {"sphere": (mujoco.mjtGeom.mjGEOM_SPHERE, 1),
+                 "cylinder": (mujoco.mjtGeom.mjGEOM_CYLINDER, 2),
+                 "box": (mujoco.mjtGeom.mjGEOM_BOX, 3)}
+        kind, n = types[obj["type"]]
+        size = np.asarray(obj["size"], float).reshape(n)
+        center = np.asarray(obj["center_xyz_m"], float).reshape(3)
+        if not np.isfinite(np.r_[center, size]).all() or np.any(size <= 0):
+            raise ValueError("Invalid target geometry")
+        if self._distance_model is None:
+            self._distance_model = copy.copy(self.model)
+            self._distance_data = mujoco.MjData(self._distance_model)
+        m, d = self._distance_model, self._distance_data
+        # Reuse a non-hand geom slot. Only mj_geomDistance sees this proxy.
+        g = m.body_geomadr[m.body("pelvis").id]
+        m.geom_type[g], m.geom_dataid[g] = kind, -1
+        m.geom_size[g] = 0
+        m.geom_size[g, :n] = size
+        m.geom_rbound[g] = np.linalg.norm(size)
+        d.geom_xpos[g] = center
+        d.geom_xmat[g] = np.eye(3).ravel()
+        return g
+
+    def hand_geom_clearance(self, side, body_q29, base_quat_wxyz, hand_q6_1000,
+                            table_z_pelvis=None, obj_geom=None):
+        """Signed mesh clearances in pelvis_level to a plane and an axis-aligned solid."""
+        with self._mj_lock:
+            m, d = self.model, self.data
+            active, mimic, meshes = self._hand_geometry(side)
+            q = np.asarray(body_q29, float).reshape(29)
+            hand = np.asarray(hand_q6_1000, float).reshape(6)
+            if not np.isfinite(np.r_[q, hand, base_quat_wxyz]).all() or (
+                    table_z_pelvis is not None and not math.isfinite(table_z_pelvis)):
+                raise ValueError("Non-finite clearance input")
+            d.qpos[:3] = 0
+            d.qpos[3:7] = remove_yaw_from_quat_wxyz(base_quat_wxyz)
+            d.qpos[self.body_qpos_adrs] = q
+            d.qpos[active] = stark1000_to_rad(hand)
+            for distal, proximal, coefficients in mimic:
+                delta = d.qpos[proximal] - m.qpos0[proximal]
+                d.qpos[distal] = m.qpos0[distal] + np.polynomial.polynomial.polyval(delta, coefficients)
+            mujoco.mj_kinematics(m, d)
+            if obj_geom is not None:
+                probe = self._object_probe(obj_geom)
+                query = self._distance_data
+            table = target = lowest = closest = None
+            for g, name, vertices in meshes:
+                mujoco.mj_local2Global(d, d.geom_xpos[g], d.geom_xmat[g], m.geom_pos[g],
+                                       m.geom_quat[g], m.geom_bodyid[g], 0)
+                if table_z_pelvis is not None:
+                    z = vertices @ d.geom_xmat[g, 6:9]
+                    gap = float(z.min() + d.geom_xpos[g, 2] - table_z_pelvis)
+                    if table is None or gap < table:
+                        table, lowest = gap, name
+                if obj_geom is not None:
+                    query.geom_xpos[g] = d.geom_xpos[g]
+                    query.geom_xmat[g] = d.geom_xmat[g]
+                    gap = mujoco.mj_geomDistance(self._distance_model, query, g, probe, 1e6, None)
+                    if target is None or gap < target:
+                        target, closest = gap, name
+            return dict(min_table_clearance_m=table, lowest_body=lowest,
+                        min_obj_clearance_m=target, closest_body=closest)
+
+    def sweep_hand_clearance(self, side, q_start_29, q_goal_29, base_quat_wxyz, hand_q6_1000,
+                             table_z_pelvis=None, obj_geom=None, steps=21):
+        """Sample both endpoints and limit the largest joint increment to 0.02 rad."""
+        delta = np.max(np.abs(np.subtract(q_goal_29, q_start_29)))
+        count = max(2, steps, 1 + math.ceil(delta / .02))
+        worst = dict(samples=count, min_table_clearance_m=None, min_obj_clearance_m=None,
+                     lowest_body=None, closest_body=None, table_sample_index=None, obj_sample_index=None)
+        for i, q in enumerate(np.linspace(q_start_29, q_goal_29, count)):
+            sample = self.hand_geom_clearance(side, q, base_quat_wxyz, hand_q6_1000,
+                                              table_z_pelvis, obj_geom)
+            for kind, body in (("table", "lowest_body"), ("obj", "closest_body")):
+                key = f"min_{kind}_clearance_m"
+                if sample[key] is not None and (worst[key] is None or sample[key] < worst[key]):
+                    worst[key], worst[body] = sample[key], sample[body]
+                    worst[kind + "_sample_index"] = i
+        return worst
 
     def sync_state(self, body_q29: Sequence[float], base_quat_wxyz: Sequence[float] = (1.0, 0.0, 0.0, 0.0)) -> None:
         """Set pelvis at origin with yaw zeroed (gravity-leveled pelvis frame) and update FK."""
@@ -256,10 +374,16 @@ class G1KinematicsIK:
         orientation_weight=.35, max_iters=120, *, palm_mode=None, target_rot=None,
         min_z_pelvis=None, cancel=None,
     ):
-        """Target a grasp pocket. Rotations use the wrist frame (+X fingers, +Z thumb)."""
+        """Target a grasp pocket. Rotations use the wrist frame (+X fingers, +Z thumb).
+
+        Explicitly oriented envelope and angled plans reserve space above
+        the tabletop for the other hand when using the shared waist.
+        """
         rot = approach_rotation(side, palm_mode or grasp_style, target_rpy, target_rot)
+        tabletop = target_rot is not None and palm_mode in ("side_envelope", "top_angled")
         return self._solve({side: (target_xyz, rot)}, current_body_q29, base_quat_wxyz,
-                           use_palm_center, allow_waist, orientation_weight, max_iters, min_z_pelvis, cancel)
+                           use_palm_center, allow_waist, orientation_weight, max_iters, min_z_pelvis,
+                           cancel, tabletop=tabletop)
 
     def solve_bimanual_ik(
         self, left_target_xyz, right_target_xyz, current_body_q29,
@@ -276,7 +400,8 @@ class G1KinematicsIK:
         return self._solve(targets, current_body_q29, base_quat_wxyz, use_palm_center,
                            allow_waist, orientation_weight, max_iters, min_z_pelvis, cancel)
 
-    def _solve(self, targets, seed, quat, palm, waist, orientation_weight, iterations, floor, cancel):
+    def _solve(self, targets, seed, quat, palm, waist, orientation_weight, iterations, floor, cancel,
+               tabletop=False):
         q = np.asarray(seed, float).reshape(29).copy()
         if (not np.isfinite(q).all() or not np.isfinite(quat).all()
                 or not math.isfinite(orientation_weight) or orientation_weight <= 0):
@@ -303,6 +428,10 @@ class G1KinematicsIK:
             idle_wrist = self.right_wrist_bid if idle == "right" else self.left_wrist_bid
             active.extend(range(idle_start, idle_start + 4))
             idle_low, idle_high = palm_bounds(idle, self.safety)
+            if tabletop:
+                # The resting hand otherwise intersects the table and can
+                # displace the working wrist by over 15 mm via the waist.
+                idle_low[2] = max(idle_low[2], .16)
 
         lo, hi = self.body_jnt_min + .01, self.body_jnt_max - .01
         lo[12], hi[12], lo[14], hi[14] = -.45, .45, -.25, .36
@@ -383,10 +512,28 @@ class G1KinematicsIK:
                 return f"{side} palm outside workspace or below clearance"
         return None
 
+    @contextmanager
+    def guard_hand_approach(self, side, hand, table_z, obj_geom):
+        """Check the daemon's actual IK segments, including any FK trim retries."""
+        token = self._approach.set((side, hand, table_z, obj_geom))
+        try:
+            yield
+        finally:
+            self._approach.reset(token)
+
     def check_path(self, seed, quat, goal, sides, floor=None):
         """Check the joint-space arc at <= 0.02 rad intervals before dispatch."""
         q = np.asarray(seed, float).copy()
         start = q[12:].copy()
+        guard = self._approach.get()
+        if guard is not None and guard[0] in sides:
+            side, hand, table_z, obj = guard
+            swept = self.sweep_hand_clearance(side, q, np.r_[q[:12], goal], quat, hand,
+                                              table_z, obj, steps=101)
+            if table_z is not None and swept["min_table_clearance_m"] < .004:
+                return f"Unsafe table clearance at {swept['lowest_body']} ({swept['min_table_clearance_m']:.6f} m)"
+            if obj is not None and swept["min_obj_clearance_m"] < 0:
+                return f"Target penetration at {swept['closest_body']} ({swept['min_obj_clearance_m']:.6f} m)"
         count = max(2, math.ceil(np.max(np.abs(goal - start)) / .02))
         with self._mj_lock:
             self.sync_state(q, quat)

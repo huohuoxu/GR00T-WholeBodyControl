@@ -240,7 +240,13 @@ class TestFeedback(unittest.TestCase):
         result = d.pick_object("left", [.38, .16, .1], "p1", table_z=-.073,
                                enable_wrist_align=True, target_color="blue")
         self.assertEqual(result["failed_stage"], "wrist_align", result)
-        d.hands.set_primitive.assert_called_once_with("left", "open", progress=0.)
+        self.assertEqual(
+            d.hands.set_primitive.call_args_list,
+            [
+                ((("left", "open"), {"progress": 0.})),
+                ((("left", "cylinder_power"), {"progress": 0.22, "idle_pose": "pregrasp"})),
+            ],
+        )
 
     def test_wrist_single_border_clip_and_tactile_short_circuit(self):
         d = self.d
@@ -343,12 +349,12 @@ class TestFeedback(unittest.TestCase):
         d = self.d
         d._palm = Mock(side_effect=[d._palm("left"), (np.array([.49, .123, .022]), np.eye(3))])
         d._open_hand = Mock(return_value=dict(ok=True))
-        d.hands.set_primitive.return_value = dict(ok=False, error="Stop after approach")
+        d.hands.set_primitive.side_effect = [dict(ok=True), dict(ok=False, error="Stop after approach")]
         d._schedule_upper_body = Mock(wraps=d._schedule_upper_body)
         solve = d.kin.solve_arm_ik
 
         def reject_trim(*args, **kwargs):
-            if kwargs["palm_mode"] == "custom_rot":
+            if kwargs["palm_mode"] == "custom_rot" and kwargs.get("target_rot") is not None:
                 return dict(ok=False, error="Unreachable position or orientation", upper_body_mj17=HOME[12:])
             return solve(*args, **kwargs)
 
@@ -356,7 +362,7 @@ class TestFeedback(unittest.TestCase):
             result = d.pick_object("left", [.527, .105, .022], "p1", table_z=-.073, enable_fk_trim=True)
         self.assertEqual(result.get("failed_stage"), "close", result)
         self.assertEqual(d._schedule_upper_body.call_count, 3)
-        trim = result["stages"][3]["result"]["fk_trim"]
+        trim = next(s["result"]["fk_trim"] for s in result["stages"] if s["stage"] == "approach")
         self.assertTrue(trim["ok"])
         self.assertFalse(trim["applied"])
         self.assertIn("Unreachable", trim["reason"])

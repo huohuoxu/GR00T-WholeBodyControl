@@ -430,6 +430,7 @@ class TestBestEffort(unittest.TestCase):
         d.cfg = config()
         d.safety = d.cfg["safety"]
         d._state = Mock()
+        d._cancel = threading.Event()
         d._palm = d._commanded_palm = Mock(return_value=(np.array(XYZ), None))
         d.move_arm = d._open_hand = d._tactile = Mock(return_value=dict(ok=True))
         d.hands, d._hand_call = Mock(), Mock(return_value=dict(ok=True))
@@ -447,9 +448,11 @@ class TestBestEffort(unittest.TestCase):
                 d.wrist_align = Mock(return_value=strict)
                 result = d.pick_object("left", XYZ, "p1", enable_wrist_align=True, enable_fk_trim=False)
                 self.assertFalse(strict["ok"])
-                self.assertEqual(d._hand_call.called, close)
+                stages = {s["stage"]: s["result"] for s in result["stages"]}
+                self.assertIn("pre_shape", stages)
+                self.assertEqual("close" in stages, close)
                 self.assertEqual(result["failed_stage"], "verify_hold" if close else "wrist_align")
-                stage = result["stages"][4]["result"]
+                stage = stages["wrist_align"]
                 self.assertFalse(stage["aligned"])
                 self.assertEqual(stage.get("best_effort", False), close)
                 if close:

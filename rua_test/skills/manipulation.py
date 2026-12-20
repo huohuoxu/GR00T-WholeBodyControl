@@ -3,14 +3,16 @@ from __future__ import annotations
 
 import math
 import time
+from contextlib import nullcontext
 
 import numpy as np
 import yaml
 
-from g1_edu_u8.revo2_hand.primitives import resolve_primitive_name
-from rua_test.core.kinematics_ik import REPO_ROOT, clamp_palm, palm_bounds
+from g1_edu_u8.revo2_hand.primitives import PRIMITIVE_SPECS, resolve_primitive_name
+from rua_test.core.kinematics_ik import REPO_ROOT, approach_rotation, clamp_palm, palm_bounds, rpy_to_rotmat
 from rua_test.core.sonic_zmq_bridge import wrap_angle
 
+from .perception_3d import _recommend
 from .visual_servo import VisualServo
 from .tactile_verify import TactileVerify, _grasped, _opposed, _verdict
 
@@ -32,26 +34,54 @@ def compute_pregrasp_pose(side, obj_3d, primitive="auto", cfg=None, *, lift_m=.1
     if obj.get("frame", "pelvis_level") != "pelvis_level":
         raise ValueError("Expected pelvis_level coordinates")
     center = _xyz(obj.get("center_xyz_m", obj_3d))
+    extent = obj.get("extent_xyz_m")
+    if extent is not None:
+        extent = _xyz(extent)
+        if np.any(extent <= 0):
+            raise ValueError("Expected positive object dimensions")
     if primitive == "auto":
-        primitive = obj.get("recommended_primitive") or "p6"
+        primitive = obj.get("recommended_primitive") or (_recommend(extent)[0] if extent is not None else "p6")
     name = resolve_primitive_name(primitive)
     if name == "open" or not math.isfinite(lift_m) or lift_m <= 0:
         raise ValueError("Expected a grasp primitive and positive lift_m")
     sign = 1 if side == "left" else -1
     grasp = center.copy()
+    # Offsets are measured from the object to the palm pocket. The pre-offset
+    # starts at that pocket. Keep the same opposition as the shared controller.
+    rot = None
+    shape = "box"
+    close = PRIMITIVE_SPECS[name]["enclose_pos"]
     if name in ("spherical_apple", "precision_tripod"):
-        mode, offset, clearance = "top_angled", [-.035, 0, .10], .038
-        grasp[2] += .021 if name == "spherical_apple" else .015
+        apple = name == "spherical_apple"
+        mode, offset, clearance = "top_angled", [-.015, 0, .10], .059
+        rot = rpy_to_rotmat(*np.deg2rad([sign * 90, 30, -sign * 20 if apple else 0]))
+        if apple:
+            shape = "sphere"
+            grasp += [-.006, sign * .009, .027]
+            close = [200, 880, 350, 340, 250, 140]
+        else:
+            grasp += [-.009, sign * .012, .042]
+            close = [300, 840, 380, 380, 180, 180]
     elif name == "hook_carry":
         mode, offset, clearance = "front_hook", [-.09, 0, .045], .055
-        # The distal links must pass above the bar and stop short of the drawer face.
         grasp += [-.052, 0, .032]
     else:
         mode, offset, clearance = "side_envelope", [-.065, sign * .07, 0], .05
-        # The nominal pocket is only 26 mm off the palm. Leave the open
-        # fingers outside the near tangent until they curl around the object.
-        grasp[1] += sign * (.018 if name != "lateral_key" else .008)
-        grasp[0] -= .008
+        if name == "lateral_key":
+            grasp += [-.008, sign * .008, 0]
+        else:
+            shape = "cylinder"
+            # Interpolate the two measured side pockets (28 and 31 mm radius).
+            radius = max(extent[:2]) / 2 if extent is not None else (.031 if name == "soft_adaptive" else .028)
+            u = float(np.clip((radius - .028) / .003, 0, 1))
+            grasp += [-.016 - .004 * u, sign * (.026 + .001 * u), .003 * u]
+            close = [320, 860, 480, 480, 480, 480]
+    geom = None
+    if extent is not None:
+        half = extent / 2
+        size = {"box": half.tolist(), "sphere": [float(max(half))],
+                "cylinder": [float(max(half[:2])), float(half[2])]}[shape]
+        geom = dict(type=shape, center_xyz_m=center.tolist(), size=size)
     if table_z is None:
         table_z = obj.get("table_z_m")
     floor = None if table_z is None else float(table_z) + clearance
@@ -59,8 +89,18 @@ def compute_pregrasp_pose(side, obj_3d, primitive="auto", cfg=None, *, lift_m=.1
     grasp = clamp_palm(side, grasp, safety, floor)
     pre = clamp_palm(side, grasp + offset, safety, floor)
     lift = clamp_palm(side, grasp + [0, 0, lift_m], safety, floor)
+    rot = approach_rotation(side, mode, rot=rot)
+    # MJCF wrist -> base_link mounting quaternions (0.5, -sign*0.5, 0.5, -sign*0.5).
+    mount = np.array([[0, 0, 1], [-sign, 0, 0], [0, -sign, 0]])
+    relative = (rot @ mount).T @ (center - grasp)
+    preshape = list(PRIMITIVE_SPECS[name]["preshape_pos"])
+    idle = "open" if name in ("hook_carry", "lateral_key") else "pregrasp"
     return dict(pre_grasp_xyz=pre.tolist(), grasp_xyz=grasp.tolist(), lift_xyz=lift.tolist(),
-                palm_mode=mode, resolved_primitive=name, min_z_pelvis=floor)
+                palm_mode=mode, resolved_primitive=name, min_z_pelvis=floor, target_rot=rot.tolist(),
+                pre_offset_m=(pre - grasp).tolist(), desired_obj_in_palm_m=relative.tolist(),
+                preshape_primitive=name, preshape_progress=.22, preshape_idle_pose=idle,
+                preshape_pos_1000=preshape, expected_aux_1000=preshape[1],
+                close_pos_1000=list(close), obj_geom=geom)
 
 
 class ManipulationSkills(VisualServo, TactileVerify):
@@ -255,6 +295,33 @@ class ManipulationSkills(VisualServo, TactileVerify):
                 return dict(ok=False, failed_stage=name, error=result.get("error", name), stages=log)
         return dict(ok=True, stages=log)
 
+    def _pre_shape(self, side, plan):
+        allowed, reason = self._check_release_allowed(side)
+        if not allowed:
+            return dict(ok=False, error=reason)
+        result = self._hand_call(self.hands.set_primitive, side, plan["preshape_primitive"],
+                                 progress=plan["preshape_progress"], idle_pose=plan["preshape_idle_pose"])
+        if not result.get("ok"):
+            return result
+        key = side + "_pos_1000"
+        # Both production transports include an initial position snapshot.
+        # Acknowledgement-only adapters get the fixture's full settling time.
+        if result.get(key) is None:
+            self._wait(.8)
+            return dict(result, aux_verified=False)
+        deadline = time.monotonic() + 1.2
+        while True:
+            state = self._hand_call(self.hands.get_state)
+            positions = np.asarray(state.get(key), float)
+            if positions.shape != (6,) or not np.isfinite(positions).all():
+                return dict(ok=False, error="Lost pre-shape position feedback")
+            aux = float(positions[1])
+            if abs(aux - plan["expected_aux_1000"]) <= 80:
+                return dict(result, aux_verified=True, measured_aux_1000=aux)
+            if time.monotonic() >= deadline:
+                return dict(ok=False, error="Thumb opposition timed out", measured_aux_1000=aux)
+            self._wait(.05)
+
     def pick_object(self, side, target_xyz_or_obj3d, primitive="auto", lift_m=.14, force_scale=1., table_z=None,
                     enable_fk_trim=None, enable_wrist_align=None, target_color=None, target_prompt=None,
                     backend="auto", force_open=False, *, _action_id=None):
@@ -277,6 +344,12 @@ class ManipulationSkills(VisualServo, TactileVerify):
         if np.linalg.norm(pre - grasp) < .06 or lift[2] <= grasp[2]:
             raise ValueError("Insufficient approach or lift clearance")
         opts = dict(palm_mode=plan["palm_mode"], allow_waist=True)
+        tabletop = plan["preshape_idle_pose"] == "pregrasp"
+        if tabletop:
+            other = self._get_arm_state("right" if side == "left" else "left")
+            if other["grasp_phase"] != "IDLE":
+                return dict(ok=False, failed_stage="raise", error="Tabletop pick requires a free opposite arm")
+            opts["target_rot"] = plan["target_rot"]
         floor = plan["min_z_pelvis"]
         # Raise on the robot side of the edge before extending over the table.
         start, _ = self._palm(side)
@@ -293,13 +366,26 @@ class ManipulationSkills(VisualServo, TactileVerify):
 
         def close():
             self._set_arm_state(side, grasp_phase="CLOSING")
-            result = self._hand_call(self.hands.set_primitive, side, name, progress=1., force_scale=force_scale)
+            result = self._hand_call(self.hands.set_primitive, side, name, progress=1., force_scale=force_scale,
+                                     idle_pose=plan["preshape_idle_pose"])
             if result.get("ok"):
                 self._set_arm_state(side, grasp_phase="CLOSED_ON_SUPPORT", support_confirmed=True)
             return result
 
+        def guarded(action):
+            def run():
+                guard = nullcontext()
+                if tabletop and (table_z is not None or plan["obj_geom"] is not None):
+                    guard = self.kin.guard_hand_approach(side, plan["preshape_pos_1000"], table_z,
+                                                         plan["obj_geom"])
+                with guard:
+                    return action()
+            return run
+
+        @guarded
         def approach():
-            result = self.move_arm(side, xyz=grasp, linear=True, min_z_pelvis=floor, **opts)
+            result = self.move_arm(side, xyz=grasp, linear=plan["obj_geom"] is None,
+                                   min_z_pelvis=floor, **opts)
             if result["ok"] and enable_fk_trim:
                 trim = self._fk_trim(side, grasp, floor)
                 result["fk_trim"] = trim
@@ -307,6 +393,7 @@ class ManipulationSkills(VisualServo, TactileVerify):
                     return dict(result, ok=False, error=trim.get("error", "FK trim failed"))
             return result
 
+        @guarded
         def align():
             result = self.wrist_align(side, target_color, target_prompt, center, backend=backend,
                                       table_z=table_z, min_z_pelvis=floor)
@@ -341,8 +428,10 @@ class ManipulationSkills(VisualServo, TactileVerify):
             ("open", open_hand),
             ("raise", lambda: self.move_arm(side, xyz=ready, min_z_pelvis=initial_floor, **opts)),
             ("pre_grasp", lambda: self.move_arm(side, xyz=pre, linear=True, min_z_pelvis=floor, **opts)),
-            ("approach", approach),
         ]
+        if tabletop:
+            stages.append(("pre_shape", lambda: self._pre_shape(side, plan)))
+        stages.append(("approach", approach))
         if enable_wrist_align:
             stages.append(("wrist_align", align))
         stages.extend([

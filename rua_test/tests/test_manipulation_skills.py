@@ -85,7 +85,8 @@ class TestBenchmark(unittest.TestCase):
                     d.joint(m.body(other).jntadr[0]).qpos[0] += 1.
             plan = compute_pregrasp_pose(side, target, code, table_z=-.073)
             for point in np.linspace(plan["pre_grasp_xyz"], plan["grasp_xyz"], 12):
-                ik = k.solve_arm_ik(side, point, HOME, allow_waist=True, palm_mode=plan["palm_mode"])
+                ik = k.solve_arm_ik(side, point, HOME, allow_waist=True,
+                                    palm_mode=plan["palm_mode"], target_rot=plan["target_rot"])
                 self.assertTrue(ik["ok"], (name, ik))
                 d.qpos[k.body_qpos_adrs[12:]] = ik["upper_body_mj17"]
                 mj.mj_forward(m, d)
@@ -310,15 +311,15 @@ class TestDaemon(unittest.TestCase):
         self.assertEqual(reach["steps_taken"], 0)
         pick = self.cli(f"pick_object --side left --primitive p1 --xyz {bottle_xyz} --table-z -.073")
         self.assertEqual([s["stage"] for s in pick["stages"]],
-                         ["open", "raise", "pre_grasp", "approach", "close", "hold", "lift", "verify_hold"])
+                         ["open", "raise", "pre_grasp", "pre_shape", "approach", "close", "hold", "lift", "verify_hold"])
         self.assertEqual(pick["stages"][-1]["result"]["status"]["stage"], "FORCE_HOLD")
         self.assertGreater(len(self.paths[2]), 1)
-        self.check_open_hand_approach()
-        release_x = .615 - SETTLED_X - .008
+        self.check_hand_approach(pick["plan"])
+        release_x = .615 - SETTLED_X - pick["plan"]["desired_obj_in_palm_m"][2]
         place = self.cli(f"place_on --side left --xyz {release_x} -.042 .045 --table-z -.065")
         self.assertEqual([s["stage"] for s in place["stages"]], ["above", "lower", "release", "retract"])
         self.assertEqual([c.args[1] for c in self.daemon.hands.set_primitive.call_args_list],
-                         ["open", "cylinder_power", "open"])
+                         ["open", "cylinder_power", "cylinder_power", "open"])
         nudge = self.cli("nudge_hand --side left --dx -1")
         self.assertAlmostEqual(nudge["clamped_xyz"][0], release_x - .08, places=3)
         for name, axis in (("pull_along", "-1"), ("push_along", "1")):
@@ -326,12 +327,17 @@ class TestDaemon(unittest.TestCase):
             self.assertGreaterEqual(move["waypoint_count"], 3)
             self.assertAlmostEqual(move["distance_m"], .06)
 
-    def check_open_hand_approach(self):
+    def check_hand_approach(self, plan):
         k = G1KinematicsIK(SCENE)
-        m, d = k.model, mj.MjData(k.model)
+        m, d = k.model, k.data
         d.qpos[0] = SETTLED_X
         start = HOME[12:]
-        for goal in np.vstack(self.paths[:3]):
+        for i, goal in enumerate(np.vstack(self.paths[:3])):
+            if i == len(self.paths[0]) + len(self.paths[1]):
+                # Only the approach uses the opposed P1 thumb.
+                k.hand_geom_clearance("left", np.r_[HOME[:12], start], [1, 0, 0, 0],
+                                      plan["preshape_pos_1000"])
+                d.qpos[:3] = [SETTLED_X, 0, m.qpos0[2]]
             for sample in np.linspace(start, goal, 12):
                 d.qpos[k.body_qpos_adrs[12:]] = sample
                 mj.mj_forward(m, d)

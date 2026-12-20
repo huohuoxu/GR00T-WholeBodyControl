@@ -22,11 +22,12 @@ KP = np.array([400] * 3 + [180, 180, 160, 140, 70, 60, 60] * 2)
 KD = np.array([3] * 3 + [4, 4, 3, 3, 1.5, 1.5, 1.5] * 2)
 
 
-def _references(ik, side, grasp, pre_offset, palm_mode, lift_m):
+def _references(ik, side, grasp, pre_offset, palm_mode, lift_m, target_rot=None):
     seed = np.r_[np.zeros(12), DEFAULT_UPPER17_MUJOCO]
     poses = []
     for xyz in (grasp + pre_offset, grasp, grasp + [0, 0, lift_m]):
-        result = ik.solve_arm_ik(side, xyz, seed, palm_mode=palm_mode, allow_waist=True)
+        result = ik.solve_arm_ik(side, xyz, seed, palm_mode=palm_mode, allow_waist=True,
+                                 target_rot=target_rot)
         if not result["ok"] or not np.allclose(result["clamped_xyz"], xyz):
             raise ValueError(f"Cannot reach {xyz}: {result['error'] or 'outside workspace'}")
         seed[12:] = result["upper_body_mj17"]
@@ -55,7 +56,8 @@ def _summarize_forces(frames):
 
 def run_benchmark(*, target_body_name="target_bottle", side="left", primitive="p1",
                   offset_mm=None, pre_offset_mm=None, palm_mode="side_envelope",
-                  idle_pose="pregrasp", lift_m=.14, offline_hand_trajectory=None):
+                  idle_pose="pregrasp", lift_m=.14, offline_hand_trajectory=None,
+                  target_rot=None):
     """Run the audit's isolated upper-body experiment, with offsets in pelvis axes.
 
     By default P1 commands aux=860 via its pregrasp pose. For open-loop replay
@@ -85,7 +87,8 @@ def run_benchmark(*, target_body_name="target_bottle", side="left", primitive="p
     # Keep all scene objects at their XML poses. Place the standing robot relative to the target.
     root = np.array([initial[0] - .38, initial[1] - sign * .16, PELVIS_Z])
     grasp = initial - root + np.asarray(offset_mm) / 1000
-    pre, close, lift = _references(ik, side, grasp, np.asarray(pre_offset_mm) / 1000, palm_mode, lift_m)
+    pre, close, lift = _references(ik, side, grasp, np.asarray(pre_offset_mm) / 1000,
+                                   palm_mode, lift_m, target_rot)
     phases = [
         ("pre_shape", pre, pre, .8),
         ("approach", pre, close, 1.6),
