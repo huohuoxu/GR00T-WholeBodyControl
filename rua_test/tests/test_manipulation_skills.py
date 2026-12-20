@@ -322,7 +322,7 @@ class TestDaemon(unittest.TestCase):
         self.assertEqual([c.args[1] for c in self.daemon.hands.set_primitive.call_args_list],
                          ["open", "cylinder_power", "cylinder_power", "open"])
         nudge = self.cli("nudge_hand --side left --dx -1")
-        self.assertAlmostEqual(nudge["clamped_xyz"][0], release_x - .08, places=3)
+        self.assertAlmostEqual(nudge["clamped_xyz"][0], place["computed_release_xyz"][0] - .08, places=3)
         for name, axis in (("pull_along", "-1"), ("push_along", "1")):
             move = self.cli(f"{name} --side left --axis {axis} 0 0 --distance .06")
             self.assertGreaterEqual(move["waypoint_count"], 3)

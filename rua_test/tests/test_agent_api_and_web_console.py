@@ -164,12 +164,13 @@ class TestTools(unittest.TestCase):
             self.assertTrue(run(self.robot)["ok"])
         self.assertEqual([m[0] for m in d.method_calls if m[0] != "get_full_status"],
                          ["engage", "observe", "locate_3d", "walk_to_reach", "observe", "locate_3d",
-                          "observe", "locate_3d", "pick_object", "verify_grasp", "place_on"])
+                          "pick_object", "verify_grasp", "observe", "locate_3d", "place_on"])
         for i, call in enumerate(d.locate_3d.call_args_list, 1):
             self.assertEqual(call.kwargs["observe_id"], i)
             self.assertTrue(call.kwargs["use_last_observe"])
         self.assertEqual(d.pick_object.call_args.kwargs["target_xyz_or_obj3d"]["center_xyz_m"], XYZ)
-        np.testing.assert_allclose(d.place_on.call_args.kwargs["target_xyz"], [.42, -.02, .053])
+        np.testing.assert_allclose(d.place_on.call_args.kwargs["target_xyz"], [.42, -.04, -.062])
+        self.assertTrue(d.place_on.call_args.kwargs["verify_release"])
 
     def test_demo_rejects_real(self):
         self.daemon.get_full_status.return_value["mode"] = "real"

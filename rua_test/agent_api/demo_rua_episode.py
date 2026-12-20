@@ -36,23 +36,22 @@ def run(robot, backend="auto"):
             reach = bottle.get("reachability") or {}
             if bottle["center_xyz_m"][0] <= 0.46 and reach.get("reachable_left", True):
                 break
-            call("walk_to_reach", target_xyz_pelvis=bottle["center_xyz_m"], preferred_arm="left")
+            call("walk_to_reach", target_xyz_pelvis=bottle["center_xyz_m"], preferred_arm="left",
+                 obj_3d=bottle, primitive="p1")
             bottle = locate("blue")
-        tray = locate("purple")
-        if not (.14 < bottle["extent_xyz_m"][2] < .23 and tray["extent_xyz_m"][2] < .05):
-            raise RuntimeError("Unexpected bottle or tray geometry")
-        pick = call("pick_object", side="left", target_xyz_or_obj3d=bottle, primitive="p1",
-                    enable_wrist_align=True, target_color="blue", backend=backend)
+        if not (.14 < bottle["extent_xyz_m"][2] < .23):
+            raise RuntimeError("Unexpected bottle geometry")
+        call("pick_object", side="left", target_xyz_or_obj3d=bottle, primitive="p1",
+             enable_wrist_align=False, target_color="blue", backend=backend)
         call("verify_grasp", side="left", primitive="p1", test_lift_m=0.)
-        # Carry the palm offset through placement, including trim and wrist nudges.
-        lift = next(s["result"] for s in pick["stages"] if s["stage"] == "lift")
-        gx, gy, gz = lift["clamped_xyz"]
-        gz -= pick["plan"]["lift_xyz"][2] - pick["plan"]["grasp_xyz"][2]
-        bx, by, _ = bottle["center_xyz_m"]
+        # Re-locate the tray after picking so pelvis drift/yaw during pick does not stale it.
+        tray = locate("purple")
+        if tray["extent_xyz_m"][2] >= .05:
+            raise RuntimeError("Unexpected tray geometry")
         tx, ty, _ = tray["center_xyz_m"]
         surface = tray["table_z_m"] + .008
         return call("place_on", side="left", table_z=surface,
-                    target_xyz=[tx + gx - bx, ty + gy - by, surface + gz - bottle["table_z_m"] + .015])
+                    target_xyz=[tx, ty, surface], verify_release=True)
     except BaseException:
         robot.abort()
         raise

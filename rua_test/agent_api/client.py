@@ -188,10 +188,14 @@ class G1RuaRobot:
                           target_color=target_color, target_prompt=target_prompt, backend=backend)
 
     def place_on(self, side, target_xyz, table_z=None, hover_m=.10, release_clearance_m=.05,
-                 force_open=False):
-        """Lower to the release palm XYZ, open and retract."""
+                 force_open=False, *, verify_release=False):
+        """Place at a support surface XYZ, optionally checking release before retracting.
+
+        Without a known object bottom, target_xyz specifies the release palm XYZ.
+        """
         return self._call("place_on", side=side, target_xyz=target_xyz, table_z=table_z,
-                          hover_m=hover_m, release_clearance_m=release_clearance_m, force_open=force_open)
+                          hover_m=hover_m, release_clearance_m=release_clearance_m, force_open=force_open,
+                          verify_release=verify_release)
 
     def pull_along(self, side, axis_xyz, distance_m, duration_s=1.5):
         """Pull along a signed direction vector while preserving grasp orientation."""

@@ -38,6 +38,7 @@ _FIELDS = {
     "action_id": dict(type="integer", minimum=0),
     "epoch": dict(type="integer", minimum=0),
     "force_open": dict(type="boolean"),
+    "verify_release": dict(type="boolean"),
     "max_steps": dict(type="integer", minimum=0),
     "speed_mps": dict(type="number", exclusiveMinimum=0, maximum=.35),
     "height_m": dict(type="number", minimum=.50, maximum=.78),

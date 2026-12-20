@@ -135,7 +135,6 @@ const $=id=>document.getElementById(id);
 const sides=['left','right'], fingers=['Thumb','Index','Middle','Ring','Pinky'];
 const fmt=a=>a?.map(x=>x.toFixed(3)).join('  ') || '—';
 let obj=null, heldArm=null, ready=false, isSim=false, busy=false, ticket=0, previewTimer, fresh=false;
-const offsets={};
 const ctx=$('cross').getContext('2d');
 for(const side of sides){
   const card=document.createElement('article');
@@ -276,30 +275,17 @@ function action(b){
   if(tool==='pick_object'){
     args={side,target_xyz_or_obj3d:obj,primitive,enable_wrist_align:$('useWrist').checked};
   }
-  if(tool==='place_on'){
-    // Apply the previous pick's grasp-pocket offset to the clicked support point.
-    const offset=offsets[side];
-    args={side,target_xyz:offset?xyz.map((x,i)=>x+offset[i]):xyz};
-  }
+  if(tool==='place_on')args={side,target_xyz:xyz};
   if(tool==='wrist_align')args={side,target_xyz_pelvis:xyz};
   if(['place_on','wrist_align'].includes(tool) && obj.table_z_m!=null)args.table_z=obj.table_z_m;
   if(['verify_grasp','release','safe_recover'].includes(tool))args={side};
   if(tool==='verify_grasp' && primitive!=='auto')args.primitive=primitive;
   if(['walk_to','turn','walk_to_reach','set_torso_height','engage','pick_object','place_on','reset_sim_objects'].includes(tool))clearTarget();
-  send('/api/action',{tool,arguments:args},result=>{
+  send('/api/action',{tool,arguments:args},()=>{
     if(tool==='pick_object'){
       heldArm=side;
-      delete offsets[side];
-      if(args.target_xyz_or_obj3d.table_z_m!=null){
-        const [x,y,z]=result.stages.find(s=>s.stage==='lift').result.clamped_xyz;
-        const dz=result.plan.lift_xyz[2]-result.plan.grasp_xyz[2];
-        const center=result.relocalize?.updated_center_xyz ?? xyz;
-        const table=result.relocalize?.updated_table_z_m ?? args.target_xyz_or_obj3d.table_z_m;
-        offsets[side]=[x-center[0],y-center[1],z-dz-table+.015];
-      }
     }
     if(['place_on','release','safe_recover','reset_sim_objects'].includes(tool)){
-      delete offsets[side];
       if(tool==='reset_sim_objects' || heldArm===side)heldArm=null;
     }
   },reply=>{
@@ -312,7 +298,6 @@ function action(b){
       return;
     }
     if(!['IDLE','PRE_GRASP','CLOSING','CLOSED_ON_SUPPORT'].includes(grasp_phase))return;
-    delete offsets[side];
     if(heldArm===side)heldArm=null;
     buttons();
     if($('autoRecover').checked && action_id!=null && epoch!=null &&

@@ -30,6 +30,13 @@ def _xyz(value):
     return p
 
 
+def _palm_base_rotation(side, wrist_rot):
+    # MJCF wrist -> base_link mounting quaternions (0.5, -sign*0.5, 0.5, -sign*0.5).
+    sign = 1 if side == "left" else -1
+    mount = np.array([[0, 0, 1], [-sign, 0, 0], [0, -sign, 0]])
+    return np.asarray(wrist_rot, float) @ mount
+
+
 def compute_pregrasp_pose(side, obj_3d, primitive="auto", cfg=None, *, lift_m=.14, table_z=None):
     """Object3D is the object_3d mapping returned by locate_3d, or a raw center."""
     cfg = cfg or yaml.safe_load((REPO_ROOT / "rua_test/config.yaml").read_text())
@@ -93,9 +100,7 @@ def compute_pregrasp_pose(side, obj_3d, primitive="auto", cfg=None, *, lift_m=.1
     pre = clamp_palm(side, grasp + offset, safety, floor)
     lift = clamp_palm(side, grasp + [0, 0, lift_m], safety, floor)
     rot = approach_rotation(side, mode, rot=rot)
-    # MJCF wrist -> base_link mounting quaternions (0.5, -sign*0.5, 0.5, -sign*0.5).
-    mount = np.array([[0, 0, 1], [-sign, 0, 0], [0, -sign, 0]])
-    relative = (rot @ mount).T @ (center - grasp)
+    relative = _palm_base_rotation(side, rot).T @ (center - grasp)
     preshape = list(PRIMITIVE_SPECS[name]["preshape_pos"])
     idle = "open" if name in ("hook_carry", "lateral_key") else "pregrasp"
     return dict(pre_grasp_xyz=pre.tolist(), grasp_xyz=grasp.tolist(), lift_xyz=lift.tolist(),
@@ -124,6 +129,10 @@ class ManipulationSkills(VisualServo, TactileVerify):
         st = self._state()
         fk = self.kin.get_fk_summary(st["body_q"], st["base_quat"])
         return np.array(fk[side + "_palm_xyz"]), fk[side + "_wrist_rot"]
+
+    def _is_live_pose(self):
+        state = self._state()
+        return any(key in state for key in ("body_dq", "debug_ts", "index"))
 
     def _wait_settled(self, side, timeout_s=1.5):
         start = time.monotonic()
@@ -279,8 +288,7 @@ class ManipulationSkills(VisualServo, TactileVerify):
                  obj_geom=None, hand_q6_1000=None):
         limit = max(1, min(3, int(max_steps)))
         guarded = hand_q6_1000 is not None and (table_z is not None or obj_geom is not None)
-        state = self._state()
-        live = any(key in state for key in ("body_dq", "debug_ts", "index"))
+        live = self._is_live_pose()
         info = dict(ok=True, applied=False, steps_taken=0, settled=False,
                     rot_backoff=False, command_delta_m=[0.] * 3)
         prev_dist = prev_angle = math.inf
@@ -568,7 +576,7 @@ class ManipulationSkills(VisualServo, TactileVerify):
                                          and depth.ndim == 2 and bgr.shape == (*depth.shape, 3))
 
         def relocalize():
-            nonlocal plan, grasp, lift, center, table_z, floor, remaining
+            nonlocal plan, grasp, lift, center, table_z, floor, remaining, obj
             settle = self._wait_settled(side, timeout_s=1.5)
             report = dict(ok=False, relocalized=False, settle=settle)
             if not settle["ok"]:
@@ -600,7 +608,8 @@ class ManipulationSkills(VisualServo, TactileVerify):
             if new_table is None:
                 new_table = table_z
             # Keep the primitive whose opposition was already set by pre_shape.
-            updated = compute_pregrasp_pose(side, dict(obj, **detected), name, self.cfg,
+            obj = dict(obj, **detected)
+            updated = compute_pregrasp_pose(side, obj, name, self.cfg,
                                             lift_m=lift_m, table_z=new_table)
             new_grasp, new_lift = _xyz(updated["grasp_xyz"]), _xyz(updated["lift_xyz"])
             new_remaining = new_lift[2] - new_grasp[2] - trial
@@ -716,33 +725,89 @@ class ManipulationSkills(VisualServo, TactileVerify):
             arm = self._arm_state[side]
             arm.update(action_id=_action_id, epoch=arm["epoch"] + 1)
         result = self._sequence(stages)
+        lift_clamped = None
         for stage in result["stages"]:
             if stage["stage"] == "relocalize":
                 result["relocalize"] = stage["result"]
+            elif stage["stage"] == "lift":
+                lift_clamped = stage["result"].get("clamped_xyz")
         if self._get_arm_state(side)["grasp_phase"] == "TRIAL_LIFT":
             self._finish_lift(side, result["ok"])
         st = self._get_arm_state(side)
+        if result["ok"] and st["grasp_phase"] == "LIFTED_HOLDING":
+            extent = obj.get("extent_xyz_m")
+            bottom = float(table_z) if table_z is not None else None
+            if bottom is None and extent is not None:
+                bottom = float(center[2]) - float(extent[2]) / 2
+            # Undo both lift motions, retaining any FK trim and wrist nudges.
+            grasp_palm = grasp if lift_clamped is None else _xyz(lift_clamped) - [0, 0, trial + remaining]
+            held = dict(primitive=name, extent_xyz_m=_xyz(extent).tolist() if extent is not None else None,
+                        table_z_m=float(table_z) if table_z is not None else None,
+                        obj_bottom_to_palm_z_m=float(grasp_palm[2] - bottom) if bottom is not None else None,
+                        obj_center_in_palm_local_m=plan["desired_obj_in_palm_m"],
+                        palm_rot_at_grasp=plan["target_rot"],
+                        palm_xy_offset_from_obj_m=(grasp_palm[:2] - np.asarray(center, float)[:2]).tolist())
+            self._set_arm_state(side, object_info=held)
+            result["held_object"] = held
         return dict(result, plan=plan, action_id=_action_id, execution_granted=True,
                     epoch=st["epoch"], grasp_phase=st["grasp_phase"])
 
+    def _verify_release(self, side):
+        deadline = time.monotonic() + .8
+        while True:
+            state = self._hand_call(self.hands.get_state)
+            status = state.get("primitive_status", {}).get(side, {})
+            stage = status.get("stage")
+            pos = state.get(side + "_pos_1000", [])
+            touch = state.get(side + "_touch_net", status.get("net_normal"))
+            opened = (stage in ("IDLE", "DISARMED", "OPEN")
+                      or (len(pos) == 6 and all(v <= 220 for v in pos[2:6])))
+            clear = touch is None or all(v < 4. for v in touch)
+            if opened and clear:
+                return dict(ok=True, stage=stage, pos_1000=pos, touch_net=touch)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return dict(ok=False, error="Release verification failed", stage=stage,
+                            pos_1000=pos, touch_net=touch)
+            self._wait(min(.05, remaining))
+
     def place_on(self, side, target_xyz, table_z=None, hover_m=.10, release_clearance_m=.05,
-                 force_open=False):
-        goal = _xyz(target_xyz).copy()
+                 force_open=False, *, verify_release=False):
+        st = self._get_arm_state(side)
+        if st["grasp_phase"] in ("IDLE", "RELEASED") and not force_open:
+            return dict(ok=False, failed_stage="precheck", error="No object held in this arm", stages=[])
+        support = _xyz(target_xyz).copy()
         if not np.isfinite([hover_m, release_clearance_m]).all() or hover_m <= 0 or release_clearance_m < 0:
             raise ValueError("Invalid placement clearances")
-        floor = None if table_z is None else table_z + release_clearance_m
+        floor = None if table_z is None else float(table_z) + float(release_clearance_m)
+        # Use the commanded orientation so SONIC wrist droop does not compound during placement.
+        _, rot = self._commanded_palm(side)
+        held = st.get("object_info")
+        goal = support.copy()
+        source = "caller_palm_xyz"
+        if isinstance(held, dict) and held.get("obj_bottom_to_palm_z_m") is not None:
+            # Rotate the pocket with the current wrist. Height is relative to gravity.
+            center_offset = _palm_base_rotation(side, rot) @ _xyz(held["obj_center_in_palm_local_m"])
+            goal[:2] -= center_offset[:2]
+            goal[2] += float(held["obj_bottom_to_palm_z_m"]) + .008
+            source = "server_held_object"
         goal = clamp_palm(side, goal, self.safety, floor)
         above = clamp_palm(side, goal + [0, 0, hover_m], self.safety, floor)
         if above[2] <= goal[2]:
             raise ValueError("Insufficient hover clearance")
-        _, rot = self._palm(side)
 
         def move(xyz):
             return self.move_arm(side, xyz=xyz, palm_mode="custom_rot", target_rot=rot,
                                  linear=True, allow_waist=True, min_z_pelvis=floor)
 
+        def lower():
+            result = move(goal)
+            if result["ok"] and self._is_live_pose():
+                # Record residual sway without failing a completed descent.
+                result = dict(result, settle=self._wait_settled(side, timeout_s=1.))
+            return result
+
         def release():
-            # Stage 0 uses completed lowering as the support signal.
             self._set_arm_state(side, support_confirmed=True)
             return self._release_hand(side, allow_force=force_open)
 
@@ -754,5 +819,9 @@ class ManipulationSkills(VisualServo, TactileVerify):
                 self._finish_lift(side, confirmed=False)
             return move(above)
 
-        return self._sequence([("above", move_above), ("lower", lambda: move(goal)),
-                               ("release", release), ("retract", lambda: move(above))])
+        stages = [("above", move_above), ("lower", lower), ("release", release)]
+        if verify_release:
+            stages.append(("verify_release", lambda: self._verify_release(side)))
+        stages.append(("retract", lambda: move(above)))
+        return dict(self._sequence(stages), transform_source=source, computed_release_xyz=goal.tolist(),
+                    support_point_xyz=support.tolist())
