@@ -113,7 +113,7 @@ input{accent-color:var(--green)}
     <label>Primitive<select id="primitive"><option value="auto">Auto</option><option value="p1">P1 Bottle</option><option value="p2">P2 Apple</option><option value="p3">P3 Block</option><option value="p4">P4 Card</option><option value="p5">P5 Hook</option><option value="p6">P6 Cup</option></select></label>
   </div>
   <div class="row" style="margin-top:8px;justify-content:space-between">
-    <label><input type="checkbox" id="useWrist" checked> Wrist Align</label>
+    <label><input type="checkbox" id="useWrist"> Wrist Align</label>
     <label><input type="checkbox" id="autoRecover" checked> Auto Recover</label>
   </div>
   <div class="stack" style="margin-top:10px">
@@ -272,7 +272,6 @@ function action(b){
   if(tool==='walk_to_reach')args={target_xyz_pelvis:xyz,preferred_arm:$('arm').value};
   if(tool==='pick_object'){
     args={side,target_xyz_or_obj3d:obj,primitive,enable_wrist_align:$('useWrist').checked};
-    delete offsets[side];
   }
   if(tool==='place_on'){
     // Apply the previous pick's grasp-pocket offset to the clicked support point.
@@ -287,6 +286,7 @@ function action(b){
   send('/api/action',{tool,arguments:args},result=>{
     if(tool==='pick_object'){
       heldArm=side;
+      delete offsets[side];
       if(args.target_xyz_or_obj3d.table_z_m!=null){
         const [x,y,z]=result.stages.find(s=>s.stage==='lift').result.clamped_xyz;
         const dz=result.plan.lift_xyz[2]-result.plan.grasp_xyz[2];
@@ -298,14 +298,22 @@ function action(b){
       if(tool==='reset_sim_objects' || heldArm===side)heldArm=null;
     }
   },reply=>{
-    if(tool==='pick_object'){
-      delete offsets[side];
-      if(heldArm===side)heldArm=null;
+    if(tool!=='pick_object' || reply.result?.execution_granted!==true ||
+       ['BUSY','INVALID_ARGUMENT'].includes(reply.error_code))return;
+    const {action_id,epoch,grasp_phase}=reply.result;
+    if(['TRIAL_LIFT','LIFTED_HOLDING','LIFTED_UNCERTAIN'].includes(grasp_phase)){
+      heldArm=side;
       buttons();
-      if($('autoRecover').checked && reply.error_code!=='ABORTED' && reply.error_code!=='DISCONNECTED'){
-        $('logStatus').textContent='Pick failed ('+reply.error_code+') · Auto recovering '+side+' …';
-        send('/api/action',{tool:'safe_recover',arguments:{side}});
-      }
+      return;
+    }
+    if(!['IDLE','PRE_GRASP','CLOSING','CLOSED_ON_SUPPORT'].includes(grasp_phase))return;
+    delete offsets[side];
+    if(heldArm===side)heldArm=null;
+    buttons();
+    if($('autoRecover').checked && action_id!=null && epoch!=null &&
+       !['ABORTED','DISCONNECTED'].includes(reply.error_code)){
+      $('logStatus').textContent='Pick failed ('+reply.error_code+') · Auto recovering '+side+' …';
+      send('/api/action',{tool:'safe_recover',arguments:{side,action_id,epoch}});
     }
   });
 }

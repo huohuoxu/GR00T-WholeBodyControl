@@ -31,6 +31,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from g1_edu_u8.revo2_hand.primitives import resolve_primitive_name
 from rua_test.skills.perception_worker import PerceptionWorker
 from rua_test.core.camera_client import UnifiedCameraClient
 from rua_test.core.hand_client import UnifiedHandClient, primitive_snapshot, run_hand_call
@@ -99,6 +100,7 @@ class RuaControllerDaemon(ManipulationSkills):
         )
 
         self._lock = threading.Lock()
+        self._ensure_arm_state()
         self._cancel = threading.Event()
         self._hand_commands = ThreadPoolExecutor(1, thread_name_prefix="hand-rpc")
         self._segments = []
@@ -328,6 +330,7 @@ class RuaControllerDaemon(ManipulationSkills):
             "target_heading_deg": heading_deg,
             "fk": fk,
             "hands": hstate,
+            "arm_state": {s: self._get_arm_state(s) for s in ("left", "right")},
             "upper_body_q_rad": np.round(rstate["body_q"][12:29], 4).tolist(),
         }
 
@@ -737,11 +740,14 @@ class RuaControllerDaemon(ManipulationSkills):
         if self.mode != "sim":
             return {"ok": False, "error": "reset_sim_objects is only supported in sim mode"}
         res = self._hand_call(self.hands.reset_sim_objects)
+        if not res.get("ok", True) or not res.get("reset_objects", True):
+            return {"ok": False, "reset_objects": False, "error": res.get("error", "Object reset failed")}
+        self._record_hand_change("both", released=True)
         with self._observe_lock:
             self._last_observe = None
         with self._lock:
             self.action_banner = "SIM OBJECTS RESET"
-        return {"ok": bool(res.get("ok", True)), "reset_objects": bool(res.get("reset_objects", True))}
+        return {"ok": True, "reset_objects": True}
 
     def hand_command(
         self,
@@ -749,7 +755,15 @@ class RuaControllerDaemon(ManipulationSkills):
         preset: Optional[str] = None,
         pos_1000: Optional[List[int]] = None,
         speed: int = 350,
+        force_open: bool = False,
     ) -> Dict[str, Any]:
+        opening = preset in ("open", "rest") or (
+            pos_1000 is not None and len(pos_1000) == 6 and max(pos_1000[2:6]) < 200 and pos_1000[0] < 150)
+        # Pinch first sends the wide-open pre_grasp pose.
+        if opening or preset in ("pre_grasp", "pinch"):
+            allowed, reason = self._check_release_allowed(side, allow_force=force_open)
+            if not allowed:
+                return {"ok": False, "error": reason}
         with self._lock:
             self._wait()
             self.action_banner = f"HAND {side} -> {preset if preset else pos_1000}"
@@ -761,6 +775,9 @@ class RuaControllerDaemon(ManipulationSkills):
             st = self._hand_call(self.hands.set_positions_1000, left_1000=l_p, right_1000=r_p, speed_1000=speed)
         else:
             return {"ok": False, "error": "Provide preset or pos_1000"}
+        if not st.get("ok", True):
+            return st
+        self._record_hand_change(side, released=opening or preset == "pre_grasp")
         self._wait(0.35)
         st = self._hand_call(self.hands.get_state)
         with self._hand_lock:
@@ -768,6 +785,23 @@ class RuaControllerDaemon(ManipulationSkills):
         return {"ok": True, "hands": st}
 
     def hand_primitive(self, body: dict) -> dict:
+        force_open = bool(body.get("force_open", False))
+        batch = "left" in body or "right" in body
+        commands = ({s: body[s] for s in ("left", "right") if body.get(s) is not None}
+                    if batch else {str(body.get("side", "both")): body})
+        opening = {}
+        for side, cmd in commands.items():
+            if not isinstance(cmd, dict):
+                raise ValueError("Expected a primitive command")
+            name = resolve_primitive_name(cmd.get("primitive", "open"))
+            progress = float(cmd.get("progress", 0.))
+            if not math.isfinite(progress):
+                raise ValueError("Expected finite progress")
+            opening[side] = name == "open" or progress < .2
+            if opening[side]:
+                allowed, reason = self._check_release_allowed(side, allow_force=force_open)
+                if not allowed:
+                    return {"ok": False, "error": reason}
         wait = float(body.get("wait_s", 0))
         if not math.isfinite(wait) or wait < 0:
             raise ValueError("wait_s must be finite and non-negative")
@@ -776,7 +810,7 @@ class RuaControllerDaemon(ManipulationSkills):
             idle_pose=str(body.get("idle_pose", "open")),
             force_scale=float(body.get("force_scale", 1.0)),
         )
-        if "left" in body or "right" in body:
+        if batch:
             result = self._hand_call(self.hands.set_primitives_batch, body.get("left"), body.get("right"), **options)
         else:
             result = self._hand_call(self.hands.set_primitive,
@@ -785,6 +819,9 @@ class RuaControllerDaemon(ManipulationSkills):
                 progress=float(body.get("progress", 0.0)),
                 **options,
             )
+        if result.get("ok"):
+            for side, released in opening.items():
+                self._record_hand_change(side, released=released)
         if wait:
             self._wait(min(wait, 5.0))
             state = self._hand_call(self.hands.get_state)
@@ -794,6 +831,10 @@ class RuaControllerDaemon(ManipulationSkills):
         return result
 
     def grasp_tactile(self, side: str, style: str = "power", force_thresh: Optional[float] = None) -> Dict[str, Any]:
+        # Revo2 disarms force hold and may relax the thumb for opposition.
+        allowed, reason = self._check_release_allowed(side)
+        if not allowed:
+            return {"ok": False, "error": reason}
         tg = self.cfg["tactile_grasp"]
         thresh = (
             float(force_thresh)
@@ -815,6 +856,8 @@ class RuaControllerDaemon(ManipulationSkills):
             max_close_1000=int(tg["max_close_1000"]),
             extra_squeeze_1000=extra_close,
         )
+        if res.get("ok"):
+            self._record_hand_change(side)
         with self._lock:
             self._wait()
             self.action_banner = f"GRASP_TACTILE {side}: {'GRASPED' if res['grasped'] else 'NO_OBJECT'}"
@@ -840,6 +883,8 @@ def make_http_handler(daemon: RuaControllerDaemon):
             pass  # Keep daemon stdout clean
 
         _owns_motion = False
+        _action_id = None
+        _pick_side = None
 
         def _finish_motion(self):
             with daemon._lock:
@@ -849,9 +894,17 @@ def make_http_handler(daemon: RuaControllerDaemon):
                 return cancelled
 
         def _send_json(self, obj: Dict[str, Any], code: int = 200) -> None:
+            # Snapshot before releasing motion_lock so a later pick cannot
+            # supply this response's phase or epoch, including on cancellation.
+            if self.path == "/pick_object":
+                st = daemon._get_arm_state(self._pick_side) if self._pick_side in ("left", "right") else {}
+                metadata = dict(execution_granted=self._owns_motion, action_id=self._action_id,
+                                epoch=st.get("epoch"), grasp_phase=st.get("grasp_phase"))
             if self._owns_motion and self._finish_motion():
                 obj = dict(ok=False, aborted=True, error_code="ABORTED", error="Motion aborted")
                 code = 200
+            if self.path == "/pick_object":
+                obj = dict(obj, **metadata)
             raw = json.dumps(obj, ensure_ascii=False).encode("utf-8")
             self.send_response(code)
             self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -894,6 +947,14 @@ def make_http_handler(daemon: RuaControllerDaemon):
                 body = json.loads(self.rfile.read(length)) if length > 0 else {}
                 if not isinstance(body, dict) or any(k.startswith("_") for k in body):
                     raise ValueError("Expected a JSON object with public arguments")
+                if self.path == "/pick_object":
+                    self._pick_side = body.get("side")
+                for key in ("force_open", "allow_open"):
+                    if key in body and not isinstance(body[key], bool):
+                        raise ValueError(f"{key} must be a boolean")
+                for key in ("action_id", "epoch"):
+                    if body.get(key) is not None and (type(body[key]) is not int or body[key] < 0):
+                        raise ValueError(f"{key} must be a non-negative integer")
             except ValueError as exc:
                 return self._send_json(dict(ok=False, error=str(exc)), 400)
             if self.path == "/abort":
@@ -903,11 +964,15 @@ def make_http_handler(daemon: RuaControllerDaemon):
                 return self._dispatch(body)
             with daemon._lock:
                 self._owns_motion = motion_lock.acquire(blocking=False)
-                if self._owns_motion and daemon._cancel.is_set():
-                    # Old RPCs retain the cancelled token even after a resume.
-                    daemon._cancel = threading.Event()
+                if self._owns_motion:
+                    daemon._next_action_id = getattr(daemon, "_next_action_id", 0) + 1
+                    self._action_id = daemon._next_action_id
+                    if daemon._cancel.is_set():
+                        # Old RPCs retain the cancelled token even after a resume.
+                        daemon._cancel = threading.Event()
             if not self._owns_motion:
-                return self._send_json({"ok": False, "error": "Another movement is in progress"}, 409)
+                return self._send_json(dict(ok=False, error="Another movement is in progress",
+                                            execution_granted=False, action_id=None), 409)
             try:
                 self._dispatch(body)
             finally:
@@ -916,7 +981,9 @@ def make_http_handler(daemon: RuaControllerDaemon):
 
         def _dispatch(self, body):
             try:
-                if self.path.removeprefix("/") in COMMANDS:
+                if self.path == "/pick_object":
+                    self._send_json(daemon.pick_object(**body, _action_id=self._action_id))
+                elif self.path.removeprefix("/") in COMMANDS:
                     self._send_json(getattr(daemon, self.path[1:])(**body))
                 elif self.path == "/engage":
                     self._send_json(daemon.engage())
@@ -1002,6 +1069,7 @@ def make_http_handler(daemon: RuaControllerDaemon):
                             preset=body.get("preset"),
                             pos_1000=body.get("pos_1000"),
                             speed=int(body.get("speed", 350)),
+                            force_open=body.get("force_open", False),
                         )
                     )
                 elif self.path in ("/hand/primitive", "/hand/primitives_batch"):

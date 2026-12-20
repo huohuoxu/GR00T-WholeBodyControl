@@ -1,4 +1,5 @@
 """Revo2 contact verification and explicit, staged release and retreat."""
+from contextlib import nullcontext
 import math
 import time
 
@@ -7,6 +8,16 @@ import numpy as np
 from g1_edu_u8.revo2_hand.primitives import PRIMITIVE_SPECS, resolve_primitive_name
 from rua_test.core.hand_client import FINGER_NAMES_5
 from rua_test.core.kinematics_ik import clamp_palm, palm_bounds
+
+_IDLE = dict(grasp_phase="IDLE", holding_confidence="NONE", support_confirmed=True, object_info=None)
+_LIFTED = ("TRIAL_LIFT", "LIFTED_HOLDING", "LIFTED_UNCERTAIN")
+_STALE = "Stale recovery action_id/epoch"
+
+
+def _sides(side):
+    if side not in ("left", "right", "both"):
+        raise ValueError("Expected left, right or both")
+    return ("left", "right") if side == "both" else (side,)
 
 
 def _opposed(name, contacts):
@@ -44,6 +55,61 @@ def _verdict(side, first, sample, sustained, lost, any_touch, count, lift=None, 
 
 
 class TactileVerify:
+    def _arm_lock(self):
+        return getattr(self, "_lock", None) or nullcontext()
+
+    def _ensure_arm_state(self):
+        # Some skill-only callers construct the daemon without its I/O threads.
+        if hasattr(self, "_arm_state") and hasattr(self, "_next_action_id"):
+            return
+        with self._arm_lock():
+            if not hasattr(self, "_arm_state"):
+                self._arm_state = {s: dict(action_id=0, epoch=0, **_IDLE) for s in ("left", "right")}
+            if not hasattr(self, "_next_action_id"):
+                self._next_action_id = 0
+
+    def _get_arm_state(self, side):
+        self._ensure_arm_state()
+        with self._arm_lock():
+            if side not in ("left", "right"):
+                raise ValueError("Expected left or right")
+            return self._arm_state[side].copy()
+
+    def _set_arm_state(self, side, **updates):
+        self._ensure_arm_state()
+        with self._arm_lock():
+            self._arm_state[side].update(updates)
+            return self._arm_state[side].copy()
+
+    def _record_hand_change(self, side, *, released=False):
+        # A subsequent hand command invalidates a pending recovery, even on support.
+        self._ensure_arm_state()
+        with self._arm_lock():
+            for s in _sides(side):
+                st = self._arm_state[s]
+                st["epoch"] += 1
+                if released:
+                    st.update(_IDLE)
+
+    def _check_release_allowed(self, side, allow_force=False, expected_action_id=None, expected_epoch=None):
+        for s in _sides(side):
+            st = self._get_arm_state(s)
+            if ((expected_action_id is not None and st["action_id"] != expected_action_id)
+                    or (expected_epoch is not None and st["epoch"] != expected_epoch)):
+                return False, _STALE
+            if not allow_force and st["grasp_phase"] in _LIFTED and not st["support_confirmed"]:
+                return False, "Release blocked: object lifted or holding uncertain; lower to support or pass force_open=True"
+        return True, None
+
+    def _begin_lift(self, side):
+        self._set_arm_state(side, grasp_phase="TRIAL_LIFT", holding_confidence="UNCERTAIN",
+                            support_confirmed=False)
+
+    def _finish_lift(self, side, confirmed):
+        self._set_arm_state(side, grasp_phase="LIFTED_HOLDING" if confirmed else "LIFTED_UNCERTAIN",
+                            holding_confidence="CONFIRMED" if confirmed else "UNCERTAIN",
+                            support_confirmed=False)
+
     def _contact_sample(self, side, primitive):
         self._state()
         state = self._hand_call(self.hands.get_state)
@@ -80,21 +146,32 @@ class TactileVerify:
         if (not math.isfinite(test_lift_m) or test_lift_m < 0
                 or not math.isfinite(hold_check_s) or hold_check_s < 0):
             raise ValueError("Invalid lift distance or hold time")
-        cfg = self.cfg["grasp_verify"]
         first = _baseline or self._contact_sample(side, primitive)
+        # A standalone verification can itself lift the object. Protect it even
+        # if the motion or a subsequent telemetry read raises.
+        if test_lift_m > 0 and _grasped(first):
+            self._record_hand_change(side)
+            self._begin_lift(side)
+            confirmed = False
+            try:
+                lift = self._along(side, [0, 0, 1], test_lift_m, 1.2)
+                if not lift["ok"] or lift["distance_m"] <= 0:
+                    return dict(ok=False, error=lift.get("error") or "No test lift clearance", lift=lift)
+                result = self._verify_contacts(side, first, hold_check_s, True, lift)
+                confirmed = result["ok"]
+                return result
+            finally:
+                self._finish_lift(side, confirmed)
+        return self._verify_contacts(side, first, hold_check_s, _baseline is not None)
+
+    def _verify_contacts(self, side, first, hold_check_s, resample, lift=None):
+        cfg = self.cfg["grasp_verify"]
         name = first["primitive"]
         sustained = first["contacts"].copy()
         started = _grasped(first)
-        lift = None
-        if test_lift_m > 0 and started:
-            lift = self._along(side, [0, 0, 1], test_lift_m, 1.2)
-            if not lift["ok"] or lift["distance_m"] <= 0:
-                return dict(ok=False, error=lift.get("error") or "No test lift clearance", lift=lift)
-        sample = first
+        sample = self._contact_sample(side, name) if resample else first
         lost = False
         any_touch = any(sustained)
-        if lift or _baseline:
-            sample = self._contact_sample(side, name)
         deadline = time.monotonic() + hold_check_s
         count = 0
         while True:
@@ -112,7 +189,16 @@ class TactileVerify:
             sample = self._contact_sample(side, name)
         return _verdict(side, first, sample, sustained, lost, any_touch, count, lift)
 
-    def safe_recover(self, side, retract_z_m=.10, retract_x_m=-.06, go_home=False):
+    def safe_recover(self, side, retract_z_m=.10, retract_x_m=-.06, go_home=False,
+                     action_id=None, epoch=None, allow_open=None, force_open=False):
+        explicit_open = bool(force_open) or allow_open is True
+        allowed, reason = self._check_release_allowed(side, explicit_open, action_id, epoch)
+        if not allowed:
+            phase = self._get_arm_state(side)["grasp_phase"]
+            if reason == _STALE:
+                return dict(ok=False, error=reason, grasp_phase=phase)
+            return dict(ok=False, release_blocked=True, grasp_phase=phase,
+                        error="Holding uncertain while lifted; manual lower or force_open required")
         if (not np.isfinite([retract_z_m, retract_x_m]).all()
                 or retract_z_m < 0 or retract_x_m > 0):
             raise ValueError("Recovery must retract upward and backward")
@@ -129,7 +215,7 @@ class TactileVerify:
             return self.move_arm(side, xyz=goal, palm_mode="custom_rot", target_rot=rot,
                                  linear=True, allow_waist=True, min_z_pelvis=float(commanded[2]) - .0001)
 
-        stages = [("open", lambda: self._open_hand(side))]
+        stages = [("open", lambda: self._release_hand(side, allow_force=explicit_open))]
         if up[2] > commanded[2]:
             stages.append(("raise", lambda: move(up)))
         if back[0] < up[0]:

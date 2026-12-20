@@ -4,6 +4,8 @@ from concurrent.futures import ThreadPoolExecutor
 from http.server import ThreadingHTTPServer
 import json
 from pathlib import Path
+import shutil
+import subprocess
 import tempfile
 import threading
 import time
@@ -51,6 +53,7 @@ def simulated_daemon():
     daemon = Mock(spec=RuaControllerDaemon)
     daemon._lock = threading.Lock()
     daemon._cancel = threading.Event()
+    daemon._get_arm_state = lambda side: dict(epoch=0, grasp_phase="IDLE")
     daemon.get_full_status.return_value = dict(ok=True, engaged=True, mode="sim", sonic_connected=True,
         base_quat_wxyz=[1, 0, 0, 0], camera_age_s=.02, has_depth=True, fk=dict(left_palm_xyz=XYZ),
         hands=dict(left_touch_net=[20]*5, primitive_status=dict(left=dict(stage="FORCE_HOLD"))))
@@ -105,6 +108,8 @@ class TestTools(unittest.TestCase):
                 method.assert_called_once()
                 if name in ("grasp", "release"):
                     self.assertEqual(method.call_args.args[0]["primitive"], "p1" if name == "grasp" else "p0")
+                if name == "release":
+                    self.assertIs(method.call_args.args[0]["force_open"], True)
         self.daemon.walk.assert_called_once_with(vx=.2, vy=0., duration_s=.5)
         self.daemon.squat.assert_called_once_with(height_m=.65)
         self.daemon.turn.assert_called_once_with(delta_deg=15.)
@@ -114,6 +119,8 @@ class TestTools(unittest.TestCase):
                            ("move_hand_to", dict(SIDE, xyz=[1, 2])), ("grasp", dict(side="both")),
                            ("walk_to", dict(dx_m=1, dy_m=1)), ("release", "{"), ("abort", {"x": 1}),
                            ("pick_object", dict(SIDE, target_xyz_or_obj3d={"center_xyz_m": [1, 2, None]})),
+                           ("safe_recover", dict(SIDE, action_id=-1)), ("safe_recover", dict(SIDE, epoch=True)),
+                           ("release", dict(SIDE, force_open="false")),
                            ("nudge_hand", dict(SIDE, dx=float("nan")))):
             self.assertEqual(dispatch_tool_call(self.robot, tool, args)["error_code"], "INVALID_ARGUMENT")
         self.assertEqual(self.robot.release(None)["error_code"], "INVALID_ARGUMENT")
@@ -188,7 +195,8 @@ class TestWeb(unittest.TestCase):
                       "Reset Sim Objects", "Wrist Align", "Auto Recover", 'id="useWrist"',
                       'id="autoRecover"', 'id="resetSim"'):
             self.assertIn(label, page)
-        # heldArm must only be latched in the pick_object success callback, never eagerly before send().
+        self.assertIn('<input type="checkbox" id="useWrist">', page)
+        # Never latch heldArm eagerly before send().
         before_send = page.split("send('/api/action'")[0]
         self.assertNotIn("heldArm=side", before_send)
         self.assertIn("if(tool==='pick_object'){\n      heldArm=side;", page)
@@ -200,6 +208,51 @@ class TestWeb(unittest.TestCase):
         self.daemon.turn.assert_called_once_with(delta_deg=-15.)
         reply = self.request("/api/action", dict(tool="_request"))
         self.assertEqual(reply["error_code"], "INVALID_ARGUMENT")
+
+    @unittest.skipUnless(shutil.which("node"), "Node.js unavailable")
+    def test_console_recovery_ownership(self):
+        with urlopen(self.web, timeout=2) as response:
+            script = response.read().decode().split("<script>")[1].split("</script>")[0]
+        subprocess.run(["node", "--check"], input=script, text=True, check=True)
+        start = script.index("function action(b)")
+        action = script[start:script.index("for(const b of document.querySelectorAll", start)]
+        subprocess.run(["node"], input=action + """
+const assert = require('node:assert/strict');
+const arm=()=>'left', obj={}, offsets={}, buttons=()=>{}, clearTarget=()=>{};
+let heldArm, reply, calls, enabled=true;
+const $=id=>({checked:id==='autoRecover' && enabled});
+function send(path,payload,done,fail){
+  if(payload.tool==='pick_object')fail(reply);
+  else calls.push(payload);
+}
+function run(error_code, changes={}, held='left'){
+  heldArm=held;
+  calls=[];
+  reply={error_code,result:{action_id:7,epoch:3,execution_granted:true,grasp_phase:'CLOSED_ON_SUPPORT',...changes}};
+  action({dataset:{tool:'pick_object'}});
+  return calls;
+}
+for(const code of ['BUSY','INVALID_ARGUMENT']){
+  assert.deepEqual(run(code),[]);
+  assert.equal(heldArm,'left');
+}
+assert.deepEqual(run('BUSY',{execution_granted:false,action_id:null}),[]);
+assert.equal(heldArm,'left');
+assert.deepEqual(run('ACTION_FAILED',{execution_granted:false}),[]);
+assert.equal(heldArm,'left');
+for(const grasp_phase of ['TRIAL_LIFT','LIFTED_UNCERTAIN','LIFTED_HOLDING']){
+  assert.deepEqual(run('SLIPPED',{grasp_phase},null),[]);
+  assert.equal(heldArm,'left');
+}
+for(const code of ['ABORTED','DISCONNECTED'])assert.deepEqual(run(code),[]);
+assert.deepEqual(run('EMPTY_GRASP',{action_id:null}),[]);
+assert.deepEqual(run('EMPTY_GRASP',{epoch:null}),[]);
+enabled=false;
+assert.deepEqual(run('EMPTY_GRASP'),[]);
+enabled=true;
+assert.deepEqual(run('EMPTY_GRASP'),[{tool:'safe_recover',arguments:{side:'left',action_id:7,epoch:3}}]);
+assert.equal(heldArm,null);
+""", text=True, check=True)
 
     def test_click_overlay(self):
         frames, pose, truth = render_scene(multi=True)
@@ -304,6 +357,73 @@ class TestWeb(unittest.TestCase):
         self.assertGreaterEqual(fps, 15.)
 
 
+class TestActionOwnership(unittest.TestCase):
+    def test_interleaved_picks_and_stale_recovery(self):
+        d = RuaControllerDaemon.__new__(RuaControllerDaemon)
+        d.cfg = config()
+        d.safety = d.cfg["safety"]
+        d._lock, d._hand_lock = threading.Lock(), threading.Lock()
+        d._state, d._wait = Mock(), Mock()
+        d.get_full_status = lambda: dict(ok=True, engaged=True)
+        d._palm = d._commanded_palm = Mock(return_value=(np.array(XYZ), None))
+        d.move_arm = Mock(return_value=dict(ok=True))
+        d.hands = Mock()
+        d.hands.set_primitive.return_value = dict(ok=True)
+        d.hands.get_state.return_value = dict(primitive_status={}, left_touch_net=[0]*5, right_touch_net=[0]*5,
+                                              left_pos_1000=[0]*6, right_pos_1000=[0]*6,
+                                              left_currents=[0]*6, right_currents=[0]*6)
+        d._tactile = Mock(side_effect=[dict(ok=False, error="EMPTY_GRASP"), dict(ok=True)])
+        lifted, finish = threading.Event(), threading.Event()
+
+        def verify(*args, **kwargs):
+            lifted.set()
+            return dict(ok=finish.wait(3))
+
+        d.verify_grasp = verify
+        url = serve(self, ThreadingHTTPServer(("127.0.0.1", 0), make_http_handler(d)))
+        a, b = G1RuaRobot(url, 4), G1RuaRobot(url, 4)
+        args = dict(ARGS["pick_object"], enable_fk_trim=False)
+        old = b.pick_object(**args)["result"]
+        self.assertEqual(old["grasp_phase"], "CLOSED_ON_SUPPORT")
+        self.assertTrue(old["execution_granted"])
+        with ThreadPoolExecutor(1) as pool:
+            task = pool.submit(a.pick_object, **args)
+            try:
+                self.assertTrue(lifted.wait(2))
+                self.assertEqual(d._get_arm_state("left")["grasp_phase"], "TRIAL_LIFT")
+                d.hands.set_primitive.reset_mock()
+                busy, status = b._request("/pick_object", args, 2)
+                self.assertEqual(status, 409)
+                self.assertIs(busy["execution_granted"], False)
+                self.assertIsNone(busy["action_id"])
+                d.hands.set_primitive.assert_not_called()
+            finally:
+                finish.set()
+            current = task.result()["result"]
+        self.assertTrue(current["ok"])
+        self.assertEqual(current["grasp_phase"], "LIFTED_HOLDING")
+        self.assertEqual(current["action_id"], old["action_id"] + 1)
+        self.assertEqual(current["epoch"], old["epoch"] + 1)
+        self.assertEqual(d._get_arm_state("right")["epoch"], 0)
+        d.move_arm.reset_mock()
+        for action, generation in ((old, old), (old, current), (current, old)):
+            reply = b.safe_recover("left", action_id=action["action_id"], epoch=generation["epoch"],
+                                   force_open=True)
+            self.assertEqual(reply["error"], "Stale recovery action_id/epoch")
+        blocked = b.pick_object(**args)["result"]
+        self.assertEqual(blocked["failed_stage"], "open")
+        self.assertEqual(blocked["grasp_phase"], "LIFTED_HOLDING")
+        self.assertNotEqual(blocked["action_id"], current["action_id"])
+        self.assertEqual(d._get_arm_state("left")["action_id"], current["action_id"])
+        self.assertFalse(b.release("left", force_open=False)["ok"])
+        d.move_arm.assert_not_called()
+        d.hands.set_primitive.assert_not_called()
+        release = a.release("left")
+        self.assertTrue(release["ok"], release)
+        d.hands.set_primitive.assert_called_once()
+        self.assertEqual(d._get_arm_state("left")["grasp_phase"], "IDLE")
+
+
 class TestBestEffort(unittest.TestCase):
     def test_pick_defers_only_small_nonconvergence_to_touch(self):
         d = RuaControllerDaemon.__new__(RuaControllerDaemon)
@@ -320,6 +440,8 @@ class TestBestEffort(unittest.TestCase):
                 (38., "Missing, stale or invalid wrist frame", False),
                 (32., "Wrist correction blocked by workspace or table", False)):
             with self.subTest(residual=residual, error=error):
+                # Each alignment case starts independently of the previous simulated slip.
+                d._record_hand_change("left", released=True)
                 d._hand_call.reset_mock()
                 strict = dict(ok=False, aligned=False, final_err_px=residual, error=error)
                 d.wrist_align = Mock(return_value=strict)
@@ -405,12 +527,21 @@ class TestSimResetAndRecovery(unittest.TestCase):
         d._lock = threading.Lock()
         d._observe_lock = threading.Lock()
         d._last_observe = {"observe_id": 7}
+        for side in ("left", "right"):
+            d._set_arm_state(side, epoch=3, grasp_phase="LIFTED_HOLDING", holding_confidence="CONFIRMED",
+                             support_confirmed=False, object_info={"name": "bottle"})
+        d._hand_call.return_value = {"ok": False}
+        self.assertFalse(d.reset_sim_objects()["ok"])
+        self.assertEqual(d._get_arm_state("left")["grasp_phase"], "LIFTED_HOLDING")
         d._hand_call.return_value = {"ok": True, "reset_objects": True}
         res_sim = d.reset_sim_objects()
         self.assertTrue(res_sim["ok"])
         self.assertTrue(res_sim["reset_objects"])
         self.assertIsNone(d._last_observe)
         self.assertEqual(d.action_banner, "SIM OBJECTS RESET")
+        for side in ("left", "right"):
+            self.assertEqual(d._get_arm_state(side), dict(action_id=0, epoch=4, grasp_phase="IDLE",
+                             holding_confidence="NONE", support_confirmed=True, object_info=None))
 
     def test_zmq_bridge_reset_objects_roundtrip(self):
         import socket

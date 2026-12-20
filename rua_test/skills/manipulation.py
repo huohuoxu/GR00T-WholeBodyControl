@@ -227,10 +227,19 @@ class ManipulationSkills(VisualServo, TactileVerify):
                                 any(any(s["contacts"]) for s in window), len(window), stable=False)
             self._wait(.05)
 
-    def _open_hand(self, side):
+    def _open_hand(self, side, allow_force=False):
+        allowed, reason = self._check_release_allowed(side, allow_force)
+        if not allowed:
+            return dict(ok=False, error=reason)
         self._state()
         result = self._hand_call(self.hands.set_primitive, side, "open", progress=0.)
         self._wait(.45)
+        return result
+
+    def _release_hand(self, side, allow_force=False):
+        result = self._open_hand(side, allow_force=allow_force)
+        if result.get("ok"):
+            self._record_hand_change(side, released=True)
         return result
 
     def _sequence(self, stages):
@@ -248,7 +257,12 @@ class ManipulationSkills(VisualServo, TactileVerify):
 
     def pick_object(self, side, target_xyz_or_obj3d, primitive="auto", lift_m=.14, force_scale=1., table_z=None,
                     enable_fk_trim=None, enable_wrist_align=None, target_color=None, target_prompt=None,
-                    backend="auto"):
+                    backend="auto", force_open=False, *, _action_id=None):
+        st = self._get_arm_state(side)
+        allowed, reason = self._check_release_allowed(side, allow_force=force_open)
+        if not allowed:
+            return dict(ok=False, failed_stage="open", error=reason, execution_granted=_action_id is not None,
+                        action_id=_action_id, epoch=st["epoch"], grasp_phase=st["grasp_phase"])
         plan = compute_pregrasp_pose(side, target_xyz_or_obj3d, primitive, self.cfg,
                                     lift_m=lift_m, table_z=table_z)
         name = plan["resolved_primitive"]
@@ -277,6 +291,13 @@ class ManipulationSkills(VisualServo, TactileVerify):
             table_z = target_xyz_or_obj3d.get("table_z_m")
         baseline = {}
 
+        def close():
+            self._set_arm_state(side, grasp_phase="CLOSING")
+            result = self._hand_call(self.hands.set_primitive, side, name, progress=1., force_scale=force_scale)
+            if result.get("ok"):
+                self._set_arm_state(side, grasp_phase="CLOSED_ON_SUPPORT", support_confirmed=True)
+            return result
+
         def approach():
             result = self.move_arm(side, xyz=grasp, linear=True, min_z_pelvis=floor, **opts)
             if result["ok"] and enable_fk_trim:
@@ -303,13 +324,21 @@ class ManipulationSkills(VisualServo, TactileVerify):
             return baseline
 
         def lift_hand():
+            self._begin_lift(side)
             # Preserve any lateral and vertical corrections throughout lift.
             corrected, _ = self._commanded_palm(side)
             return self.move_arm(side, xyz=corrected + (lift - grasp), linear=True,
                                  min_z_pelvis=floor, **opts)
 
+        def open_hand():
+            result = self._open_hand(side, allow_force=force_open)
+            if result.get("ok"):
+                self._set_arm_state(side, grasp_phase="PRE_GRASP", holding_confidence="NONE",
+                                    support_confirmed=True, object_info=None)
+            return result
+
         stages = [
-            ("open", lambda: self._open_hand(side)),
+            ("open", open_hand),
             ("raise", lambda: self.move_arm(side, xyz=ready, min_z_pelvis=initial_floor, **opts)),
             ("pre_grasp", lambda: self.move_arm(side, xyz=pre, linear=True, min_z_pelvis=floor, **opts)),
             ("approach", approach),
@@ -317,15 +346,27 @@ class ManipulationSkills(VisualServo, TactileVerify):
         if enable_wrist_align:
             stages.append(("wrist_align", align))
         stages.extend([
-            ("close", lambda: self._hand_call(self.hands.set_primitive, side, name, progress=1., force_scale=force_scale)),
+            ("close", close),
             ("hold", hold),
             ("lift", lift_hand),
             ("verify_hold", lambda: self.verify_grasp(side, name, 0., self.cfg["grasp_verify"]["hold_check_s"],
                                                        _baseline=baseline)),
         ])
-        return dict(self._sequence(stages), plan=plan)
+        with self._arm_lock():
+            if _action_id is None:
+                self._next_action_id += 1
+                _action_id = self._next_action_id
+            arm = self._arm_state[side]
+            arm.update(action_id=_action_id, epoch=arm["epoch"] + 1)
+        result = self._sequence(stages)
+        if self._get_arm_state(side)["grasp_phase"] == "TRIAL_LIFT":
+            self._finish_lift(side, result["ok"])
+        st = self._get_arm_state(side)
+        return dict(result, plan=plan, action_id=_action_id, execution_granted=True,
+                    epoch=st["epoch"], grasp_phase=st["grasp_phase"])
 
-    def place_on(self, side, target_xyz, table_z=None, hover_m=.10, release_clearance_m=.05):
+    def place_on(self, side, target_xyz, table_z=None, hover_m=.10, release_clearance_m=.05,
+                 force_open=False):
         goal = _xyz(target_xyz).copy()
         if not np.isfinite([hover_m, release_clearance_m]).all() or hover_m <= 0 or release_clearance_m < 0:
             raise ValueError("Invalid placement clearances")
@@ -340,5 +381,18 @@ class ManipulationSkills(VisualServo, TactileVerify):
             return self.move_arm(side, xyz=xyz, palm_mode="custom_rot", target_rot=rot,
                                  linear=True, allow_waist=True, min_z_pelvis=floor)
 
-        return self._sequence([("above", lambda: move(above)), ("lower", lambda: move(goal)),
-                               ("release", lambda: self._open_hand(side)), ("retract", lambda: move(above))])
+        def release():
+            # Stage 0 uses completed lowering as the support signal.
+            self._set_arm_state(side, support_confirmed=True)
+            return self._release_hand(side, allow_force=force_open)
+
+        def move_above():
+            # A placement may start from a grasp still resting on the table.
+            # Moving above the target invalidates that earlier support.
+            st = self._get_arm_state(side)
+            if st["support_confirmed"] and st["grasp_phase"] not in ("IDLE", "RELEASED", "PRE_GRASP"):
+                self._finish_lift(side, confirmed=False)
+            return move(above)
+
+        return self._sequence([("above", move_above), ("lower", lambda: move(goal)),
+                               ("release", release), ("retract", lambda: move(above))])

@@ -116,6 +116,108 @@ class TestFeedback(unittest.TestCase):
         self.assertTrue(log["wrist_align"]["aligned"])
         self.assertTrue(log["lift"]["ok"])
         self.assertEqual(log["verify_hold"]["verdict"], "SLIPPED")
+        self.assertEqual(result["grasp_phase"], "LIFTED_UNCERTAIN")
+        self.assertTrue(result["execution_granted"])
+        self.assertEqual((result["action_id"], result["epoch"]), (1, 1))
+        st = d._get_arm_state("left")
+        self.assertEqual(st["holding_confidence"], "UNCERTAIN")
+        self.assertFalse(st["support_confirmed"])
+        d.hands.set_primitive.reset_mock()
+        d.move_arm = Mock(return_value=dict(ok=True))
+        self.assertTrue(d.safe_recover("left")["release_blocked"])
+        d.hands.set_primitive.assert_not_called()
+        d.move_arm.assert_not_called()
+        recovery = d.safe_recover("left", action_id=1, epoch=1, force_open=True)
+        self.assertTrue(recovery["ok"], recovery)
+        d.hands.set_primitive.assert_called_once_with("left", "open", progress=0.)
+        self.assertEqual(d._get_arm_state("left")["grasp_phase"], "IDLE")
+
+    def test_failed_lift_and_release_gates(self):
+        d = self.d
+        d._wait = Mock()
+        d._hand_lock = threading.Lock()
+        d.hands.set_primitive.return_value = dict(ok=True)
+        d.hands.set_preset.return_value = dict(ok=True)
+        d.hands.get_state.return_value = {}
+        d._tactile = Mock(return_value=dict(ok=True))
+        d.move_arm = Mock(side_effect=[dict(ok=True)] * 3 + [RuntimeError("lift interrupted")])
+        args = dict(side="left", target_xyz_or_obj3d=[.38, .16, .03], enable_fk_trim=False)
+        result = d.pick_object(**args)
+        self.assertEqual(result["failed_stage"], "lift")
+        self.assertEqual(result["grasp_phase"], "LIFTED_UNCERTAIN")
+        d.hands.reset_mock()
+        d.move_arm.reset_mock()
+        blocked = d.pick_object(**args)
+        self.assertEqual(blocked["failed_stage"], "open")
+        self.assertFalse(blocked["execution_granted"])
+        self.assertEqual(blocked["epoch"], result["epoch"])
+        for preset in ("open", "rest", "pre_grasp", "pinch"):
+            self.assertFalse(d.hand_command("both", preset=preset)["ok"])
+        self.assertFalse(d.hand_command("left", pos_1000=[149, 900, 199, 0, 0, 0])["ok"])
+        self.assertFalse(d.grasp_tactile("left")["ok"])
+        for cmd in (dict(side="left", primitive="open", progress=0.),
+                    dict(side="left", primitive="p0", progress=1.),
+                    dict(side="both", primitive="p1", progress=.19),
+                    dict(left=dict(primitive="p1", progress=.1), right=dict(primitive="p2", progress=1.))):
+            self.assertFalse(d.hand_primitive(cmd)["ok"])
+        self.assertFalse(d.hands.method_calls)
+        d.move_arm.assert_not_called()
+        self.assertTrue(d.hand_primitive(dict(side="right", primitive="p0"))["ok"])
+        self.assertEqual(d._get_arm_state("left")["grasp_phase"], "LIFTED_UNCERTAIN")
+        self.assertTrue(d.hand_command("left", preset="open", force_open=True)["ok"])
+        self.assertEqual(d._get_arm_state("left")["grasp_phase"], "IDLE")
+
+    def test_mixed_batch_checks_both_hands_before_sending(self):
+        d = self.d
+        for side in ("left", "right"):
+            d._set_arm_state(side, grasp_phase="LIFTED_HOLDING", holding_confidence="CONFIRMED",
+                             support_confirmed=False)
+        batch = dict(left=dict(primitive="p1", progress=1.), right=dict(primitive="p0", progress=1.))
+        d.hands.set_primitives_batch.return_value = dict(ok=True)
+        self.assertFalse(d.hand_primitive(batch)["ok"])
+        d.hands.set_primitives_batch.assert_not_called()
+        self.assertTrue(d.hand_primitive(dict(batch, force_open=True))["ok"])
+        d.hands.set_primitives_batch.assert_called_once()
+        self.assertEqual(d._get_arm_state("left")["grasp_phase"], "LIFTED_HOLDING")
+        self.assertEqual(d._get_arm_state("right")["grasp_phase"], "IDLE")
+
+    def test_supported_recovery_cannot_be_replayed(self):
+        d = self.d
+        d._wait = Mock()
+        d.move_arm = Mock(return_value=dict(ok=True))
+        d.hands.set_primitive.return_value = dict(ok=True)
+        d._tactile = Mock(return_value=dict(ok=False, error="EMPTY_GRASP"))
+        result = d.pick_object("left", [.38, .16, .03], enable_fk_trim=False)
+        self.assertEqual(result["failed_stage"], "hold")
+        self.assertEqual(result["grasp_phase"], "CLOSED_ON_SUPPORT")
+        token = dict(action_id=result["action_id"], epoch=result["epoch"])
+        self.assertTrue(d.safe_recover("left", **token)["ok"])
+        d.hands.set_primitive.reset_mock()
+        d.move_arm.reset_mock()
+        self.assertEqual(d.safe_recover("left", **token)["error"], "Stale recovery action_id/epoch")
+        d.hands.set_primitive.assert_not_called()
+        d.move_arm.assert_not_called()
+
+    def test_place_requires_successful_lower(self):
+        d = self.d
+        d._wait = Mock()
+        d._set_arm_state("left", grasp_phase="LIFTED_HOLDING", holding_confidence="CONFIRMED",
+                         support_confirmed=False)
+        d.hands.set_primitive.return_value = dict(ok=True)
+        d.move_arm = Mock(side_effect=[dict(ok=True), dict(ok=False, error="lower failed")])
+        target = [.38, .16, .03]
+        self.assertEqual(d.place_on("left", target, force_open=True)["failed_stage"], "lower")
+        self.assertFalse(d._get_arm_state("left")["support_confirmed"])
+        d.hands.set_primitive.assert_not_called()
+        d._set_arm_state("left", grasp_phase="CLOSED_ON_SUPPORT", support_confirmed=True)
+        d.move_arm = Mock(side_effect=[dict(ok=True), dict(ok=False, error="lower failed")])
+        self.assertEqual(d.place_on("left", target)["failed_stage"], "lower")
+        self.assertTrue(d.safe_recover("left")["release_blocked"])
+        d.hands.set_primitive.assert_not_called()
+        d.move_arm = Mock(return_value=dict(ok=True))
+        self.assertTrue(d.place_on("left", target)["ok"])
+        d.hands.set_primitive.assert_called_once_with("left", "open", progress=0.)
+        self.assertEqual(d._get_arm_state("left")["grasp_phase"], "IDLE")
 
     def test_wrist_limits_and_failed_pick(self):
         d = self.d
@@ -294,6 +396,12 @@ class TestFeedback(unittest.TestCase):
         result = self.d.verify_grasp("left", hold_check_s=.02)
         self.assertTrue(result["ok"], result)
         self.assertAlmostEqual(self.d._palm("left")[0][2] - before[2], .05, delta=.002)
+        self.assertEqual(self.d._get_arm_state("left")["grasp_phase"], "LIFTED_HOLDING")
+        self.assertTrue(self.d.safe_recover("left")["release_blocked"])
+        self.d.hands.set_primitive.assert_not_called()
+
+    def test_idle_recovery(self):
+        self.d.hands.set_primitive.return_value = dict(ok=True)
         result = self.d.safe_recover("left")
         self.assertTrue(result["ok"], result)
         self.assertEqual([s["stage"] for s in result["stages"]], ["open", "raise", "retract"])
@@ -361,6 +469,11 @@ class TestAbort(unittest.TestCase):
                 self.assertTrue(response["aborted"] and response["ok"])
                 self.assertTrue(result["aborted"] and not result["ok"])
                 self.assertEqual(result["error_code"], "ABORTED")
+                if path == "/pick_object":
+                    self.assertTrue(result["execution_granted"])
+                    self.assertEqual(result["grasp_phase"], "PRE_GRASP")
+                    st = d.get_full_status()["arm_state"]["left"]
+                    self.assertEqual((result["action_id"], result["epoch"]), (st["action_id"], st["epoch"]))
                 time.sleep(.06)
                 self.assertEqual(d.loco_mode, 0)
                 np.testing.assert_array_equal(d.ub_q_cur, HOME[12:])

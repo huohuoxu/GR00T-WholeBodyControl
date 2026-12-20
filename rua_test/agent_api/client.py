@@ -183,10 +183,11 @@ class G1RuaRobot:
                           enable_fk_trim=enable_fk_trim, enable_wrist_align=enable_wrist_align,
                           target_color=target_color, target_prompt=target_prompt, backend=backend)
 
-    def place_on(self, side, target_xyz, table_z=None, hover_m=.10, release_clearance_m=.05):
+    def place_on(self, side, target_xyz, table_z=None, hover_m=.10, release_clearance_m=.05,
+                 force_open=False):
         """Lower to the release palm XYZ, open and retract."""
         return self._call("place_on", side=side, target_xyz=target_xyz, table_z=table_z,
-                          hover_m=hover_m, release_clearance_m=release_clearance_m)
+                          hover_m=hover_m, release_clearance_m=release_clearance_m, force_open=force_open)
 
     def pull_along(self, side, axis_xyz, distance_m, duration_s=1.5):
         """Pull along a signed direction vector while preserving grasp orientation."""
@@ -201,19 +202,22 @@ class G1RuaRobot:
         return self._call("grasp", "/hand/primitive", side=side, primitive=primitive,
                           progress=1., force_scale=force_scale, wait_s=.8)
 
-    def release(self, side):
-        """Open the selected hand with P0."""
-        return self._call("release", "/hand/primitive", side=side, primitive="p0", progress=0., wait_s=.45)
+    def release(self, side, force_open=True):
+        """Manually open with P0, even while lifted unless force_open is false."""
+        return self._call("release", "/hand/primitive", side=side, primitive="p0", progress=0.,
+                          wait_s=.45, force_open=force_open)
 
     def verify_grasp(self, side, primitive=None, test_lift_m=0., hold_check_s=.35):
         """Check sustained contact in place, optionally with a test lift."""
         return self._call("verify_grasp", side=side, primitive=primitive, test_lift_m=test_lift_m,
                           hold_check_s=hold_check_s)
 
-    def safe_recover(self, side, retract_z_m=.10, retract_x_m=-.06, go_home=False):
-        """Open, raise and retract. Only use when dropping the object is safe."""
+    def safe_recover(self, side, retract_z_m=.10, retract_x_m=-.06, go_home=False,
+                     action_id=None, epoch=None, force_open=False):
+        """Open, raise and retract. Pass the failed pick's action_id and epoch for automatic recovery."""
         return self._call("safe_recover", side=side, retract_z_m=retract_z_m,
-                          retract_x_m=retract_x_m, go_home=go_home)
+                          retract_x_m=retract_x_m, go_home=go_home, action_id=action_id,
+                          epoch=epoch, force_open=force_open)
 
     def abort(self):
         """Cancel active motion immediately and hold. This does not release fingers."""
