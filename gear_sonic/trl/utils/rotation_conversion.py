@@ -604,13 +604,20 @@ def quaternion_multiply_np(a, b):
 
 def decompose_rotation_aa(rotation_aa, v2):
     angle = np.linalg.norm(rotation_aa, axis=1)[:, None]
-    w = np.cos(angle / 2)
-    v = np.sin(angle / 2) * rotation_aa / angle
+    half_angle = 0.5 * angle
+    w = np.cos(half_angle)
+    safe_angle = np.where(angle > 1e-8, angle, 1.0)
+    scale = np.where(angle > 1e-8, np.sin(half_angle) / safe_angle, 0.5)
+    v = scale * rotation_aa
     q = np.concatenate([w, v], axis=1)
 
     v_twist = np.dot(v, v2)[:, None] * v2
     q_twist = np.concatenate([w, v_twist], axis=1)
-    q_twist = q_twist / np.linalg.norm(q_twist, axis=1)[:, None]
+    twist_norm = np.linalg.norm(q_twist, axis=1)[:, None]
+    safe_twist_norm = np.where(twist_norm > 1e-8, twist_norm, 1.0)
+    identity_q = np.zeros_like(q_twist)
+    identity_q[:, 0] = 1.0
+    q_twist = np.where(twist_norm > 1e-8, q_twist / safe_twist_norm, identity_q)
 
     q_twist_inv = q_twist * np.array([1, -1, -1, -1])
     q_swing = quaternion_multiply_np(q_twist_inv, q)

@@ -45,6 +45,7 @@ from gear_sonic.trl.utils.torch_transform import (
     compute_human_joints,
     quat_apply,
     quat_inv,
+    quat_mul,
     quaternion_to_angle_axis,
     quaternion_to_rotation_matrix,
 )
@@ -859,6 +860,120 @@ def _interp_pose_axis_angle(
     return out_pose
 
 
+# Upper-body SMPL body_pose indices (0-based into 21 body joints, corresponding to SMPL joints 1..21):
+# spine1(2), spine2(5), spine3(8), neck(11), L_collar(12), R_collar(13), head(14),
+# L_shoulder(15), R_shoulder(16), L_elbow(17), R_elbow(18), L_wrist(19), R_wrist(20).
+UPPER_SMPL_POSE_INDICES = [2, 5, 8, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]
+
+# Exact basis permutation mapping SMPL local vectors (X=left, Y=up, Z=forward)
+# to G1 Robot local vectors (X=forward, Y=left, Z=up).
+_C_SMPL_TO_ROB = np.array(
+    [[0.0, 0.0, 1.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], dtype=np.float64
+)
+
+# Relaxed standing IDLE pose of G1 in PLANNER mode (MuJoCo / hardware joint order, 29 DOFs).
+# Used as fallback anchor for smooth PLANNER -> POSE transition when g1_debug (:5557) feedback is absent.
+DEFAULT_PLANNER_IDLE_Q29 = np.array(
+    [
+        -0.312, 0.0, 0.0, 0.669, -0.363, 0.0,
+        -0.312, 0.0, 0.0, 0.669, -0.363, 0.0,
+        0.0, 0.0, 0.0,
+        0.12, 0.16, 0.0, 1.38, 0.0, 0.0, 0.0,
+        0.12, -0.16, 0.0, 1.38, 0.0, 0.0, 0.0,
+    ],
+    dtype=np.float64,
+)
+
+
+def g1_q29_to_smpl_upper_reference(
+    q29_mujoco: np.ndarray | None,
+    robot_model=None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray | None]:
+    """Map G1 29-DOF joint configuration (MuJoCo order) to an equivalent SMPL upper-body reference.
+
+    Returns:
+        smpl_pose_21x3: (21, 3) float32 SMPL body_pose axis-angles matching G1 waist/shoulders/elbows.
+        wrist_q6_isaac: (6,) float64 wrist joints in IsaacLab order [23, 24, 25, 26, 27, 28].
+        vr3pt_3x7:      Optional (3, 7) float32 [L-Wrist, R-Wrist, Neck] FK pose in robot root frame.
+    """
+    q = (
+        np.asarray(q29_mujoco, dtype=np.float64).reshape(-1)[:29]
+        if (q29_mujoco is not None and len(q29_mujoco) >= 29)
+        else DEFAULT_PLANNER_IDLE_Q29.copy()
+    )
+    bp = np.zeros((21, 3), dtype=np.float32)
+
+    # 1. Waist [12=yaw(Z), 13=roll(X), 14=pitch(Y)] distributed across spine1/2/3
+    r_waist_rob = sRot.from_euler("ZXY", [q[12], q[13], q[14]]).as_matrix()
+    waist_aa_smpl = (
+        sRot.from_matrix(_C_SMPL_TO_ROB.T @ r_waist_rob @ _C_SMPL_TO_ROB).as_rotvec() / 3.0
+    ).astype(np.float32)
+    for sp_idx in (2, 5, 8):
+        bp[sp_idx] = waist_aa_smpl
+
+    # 2. Left arm [15=pitch(Y), 16=roll(X), 17=yaw(Z), 18=elbow(Y)]
+    # Compensate SMPL T-pose collar droop (-1.35 rad vs -pi/2) so q_roll=0 hangs strictly vertical.
+    r_shld_l = (
+        sRot.from_euler("y", q[15]) * sRot.from_euler("x", q[16]) * sRot.from_euler("z", q[17])
+    ).as_matrix()
+    rx_l0 = sRot.from_euler("x", -1.35).as_matrix()
+    rx_m90 = sRot.from_euler("x", -np.pi / 2.0).as_matrix()
+    r_upper_l_rob = r_shld_l @ rx_l0
+    r_elb_l_rob = rx_m90.T @ sRot.from_euler("y", q[18] - np.pi / 2.0).as_matrix() @ rx_m90
+    bp[15] = (
+        sRot.from_matrix(_C_SMPL_TO_ROB.T @ r_upper_l_rob @ _C_SMPL_TO_ROB)
+        .as_rotvec()
+        .astype(np.float32)
+    )
+    bp[17] = (
+        sRot.from_matrix(_C_SMPL_TO_ROB.T @ r_elb_l_rob @ _C_SMPL_TO_ROB)
+        .as_rotvec()
+        .astype(np.float32)
+    )
+
+    # 3. Right arm [22=pitch(Y), 23=roll(X), 24=yaw(Z), 25=elbow(Y)]
+    r_shld_r = (
+        sRot.from_euler("y", q[22]) * sRot.from_euler("x", q[23]) * sRot.from_euler("z", q[24])
+    ).as_matrix()
+    rx_r0 = sRot.from_euler("x", +1.42).as_matrix()
+    rx_p90 = sRot.from_euler("x", +np.pi / 2.0).as_matrix()
+    r_upper_r_rob = r_shld_r @ rx_r0
+    r_elb_r_rob = rx_p90.T @ sRot.from_euler("y", q[25] - np.pi / 2.0).as_matrix() @ rx_p90
+    bp[16] = (
+        sRot.from_matrix(_C_SMPL_TO_ROB.T @ r_upper_r_rob @ _C_SMPL_TO_ROB)
+        .as_rotvec()
+        .astype(np.float32)
+    )
+    bp[18] = (
+        sRot.from_matrix(_C_SMPL_TO_ROB.T @ r_elb_r_rob @ _C_SMPL_TO_ROB)
+        .as_rotvec()
+        .astype(np.float32)
+    )
+
+    # 4. Wrist joints in IsaacLab order [23=L_roll, 24=R_roll, 25=L_pitch, 26=R_pitch, 27=L_yaw, 28=R_yaw]
+    wrist_q6 = np.array([q[19], q[26], q[20], q[27], q[21], q[28]], dtype=np.float64)
+
+    # 5. Optional VR 3-point FK anchor
+    vr3pt = None
+    if robot_model is not None and get_g1_key_frame_poses is not None:
+        try:
+            full_q = robot_model.get_configuration_from_actuated_joints(
+                body_actuated_joint_values=q
+            )
+            g1_poses = get_g1_key_frame_poses(robot_model, q=full_q)
+            vr3pt = np.zeros((3, 7), dtype=np.float32)
+            vr3pt[0, :3] = g1_poses["left_wrist"]["position"]
+            vr3pt[0, 3:] = g1_poses["left_wrist"]["orientation_wxyz"]
+            vr3pt[1, :3] = g1_poses["right_wrist"]["position"]
+            vr3pt[1, 3:] = g1_poses["right_wrist"]["orientation_wxyz"]
+            vr3pt[2, :3] = [0.0, 0.0, ThreePointPose.TORSO_LINK_OFFSET_Z + ThreePointPose.NECK_LINK_LENGTH]
+            vr3pt[2, 3:] = g1_poses["torso"]["orientation_wxyz"]
+        except Exception:
+            vr3pt = None
+
+    return bp, wrist_q6, vr3pt
+
+
 class PicoReader:
     """
     Background reader that pulls Pico/XRT data as fast as possible and computes dt/FPS.
@@ -953,6 +1068,7 @@ def _pose_stream_common(
     enable_waist_tracking: bool = False,
     enable_smpl_vis: bool = False,
     reader=None,
+    pose_transition_sec: float = 1.5,
 ):
     """Shared pose streaming loop used by run_pico."""
     if reader is None:
@@ -984,7 +1100,9 @@ def _pose_stream_common(
         record_dir=record_dir,
         record_format=record_format,
         log_prefix=log_prefix,
+        transition_duration_s=pose_transition_sec,
     )
+    streamer.prepare_smooth_entry(prev_mode=StreamMode.PLANNER, measured_q29=None)
 
     if stop_event is None:
         stop_event = threading.Event()
@@ -1310,6 +1428,7 @@ class PoseStreamer:
         record_dir: str,
         record_format: str,
         log_prefix: str = "PoseLoop",
+        transition_duration_s: float = 1.5,
     ):
         self.socket = socket
         self.reader = reader
@@ -1379,14 +1498,143 @@ class PoseStreamer:
         self.toggle_data_abort_last = False
 
         self.buffer_cleared = (
-            True  # Start with buffer cleared - wait for full buffer before first send
+            True  # Start with buffer cleared - pre-primed on first valid sample
         )
         self.yaw_accumulator = YawAccumulator()
+        self.sent_since_entry = False
+
+        # Smooth upper-body transition state (prevents violent arm snap on A+X / B+Y / Menu resume)
+        self.transition_duration_s = max(0.0, float(transition_duration_s))
+        self._active_transition_sec = 0.0
+        self._transition_start_mono: float | None = None
+        self._trans_start_smpl_pose: np.ndarray | None = None
+        self._trans_start_wrist_q6: np.ndarray | None = None
+        self._trans_start_vr3pt: np.ndarray | None = None
+
+        # Last sent pose snapshot (used as anchor when resuming from POSE_PAUSE)
+        self._last_sent_smpl_pose: np.ndarray | None = None
+        self._last_sent_wrist_q6: np.ndarray | None = None
+        self._last_sent_vr3pt: np.ndarray | None = None
 
     def reset_yaw(self):
         """Called when entering pose mode. Resets yaw only.
         Calibration is triggered separately by the operator (A+B+X+Y → calibrate_now)."""
         self.yaw_accumulator.reset()
+
+    def prepare_smooth_entry(
+        self,
+        prev_mode: StreamMode,
+        measured_q29: np.ndarray | None = None,
+    ) -> None:
+        """Arm a smooth cosine upper-body ramp from the robot's current pose into live VR tracking."""
+        self.sent_since_entry = False
+        if self.transition_duration_s <= 0.0:
+            self._transition_start_mono = None
+            return
+
+        if prev_mode == StreamMode.POSE_PAUSE and self._last_sent_smpl_pose is not None:
+            self._trans_start_smpl_pose = self._last_sent_smpl_pose.copy()
+            self._trans_start_wrist_q6 = (
+                self._last_sent_wrist_q6.copy()
+                if self._last_sent_wrist_q6 is not None
+                else np.zeros(6, dtype=np.float64)
+            )
+            self._trans_start_vr3pt = (
+                self._last_sent_vr3pt.copy() if self._last_sent_vr3pt is not None else None
+            )
+            self._active_transition_sec = min(self.transition_duration_s, 1.0)
+            src_desc = "paused POSE snapshot"
+        else:
+            bp, wq6, vr3 = g1_q29_to_smpl_upper_reference(
+                measured_q29, robot_model=self.three_point._robot_model
+            )
+            self._trans_start_smpl_pose = bp
+            self._trans_start_wrist_q6 = wq6
+            self._trans_start_vr3pt = vr3
+            self._active_transition_sec = self.transition_duration_s
+            src_desc = (
+                "measured G1 joints" if measured_q29 is not None else "default PLANNER IDLE pose"
+            )
+
+        # Start clock on first valid frame in run_once() so pre-buffer delays don't eat ramp time
+        self._transition_start_mono = -1.0
+        print(
+            f"[{self.log_prefix}] Smooth upper-body ramp armed "
+            f"({prev_mode.name} -> POSE, {self._active_transition_sec:.2f}s cosine from {src_desc})",
+            flush=True,
+        )
+
+    def _apply_upper_body_transition(
+        self,
+        smpl_pose_np: np.ndarray,
+        global_orient_quat_np: np.ndarray,
+        smpl_joints_np: np.ndarray,
+        wrist_q6: np.ndarray,
+        vr_3pt_pose: np.ndarray,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        """Apply cosine smoothstep upper-body ramp if an entry transition is currently active."""
+        if self._transition_start_mono is None or self._trans_start_smpl_pose is None:
+            return smpl_pose_np, smpl_joints_np, wrist_q6, vr_3pt_pose
+
+        now_m = time.monotonic()
+        if self._transition_start_mono < 0.0:
+            self._transition_start_mono = now_m
+
+        elapsed = now_m - self._transition_start_mono
+        if elapsed >= self._active_transition_sec:
+            self._transition_start_mono = None
+            print(f"[{self.log_prefix}] Smooth upper-body transition completed", flush=True)
+            return smpl_pose_np, smpl_joints_np, wrist_q6, vr_3pt_pose
+
+        u = float(np.clip(elapsed / max(self._active_transition_sec, 1e-3), 0.0, 1.0))
+        w = 0.5 * (1.0 - float(np.cos(np.pi * u)))  # C^1 smoothstep: zero start/end velocity
+
+        # 1. SLERP only upper-body SMPL joints; keep lower-body & pelvis live for balance
+        full_interp = _interp_pose_axis_angle(self._trans_start_smpl_pose, smpl_pose_np, w).astype(
+            np.float32
+        )
+        blended_pose = smpl_pose_np.copy()
+        blended_pose[UPPER_SMPL_POSE_INDICES] = full_interp[UPPER_SMPL_POSE_INDICES]
+
+        # 2. Recompute SMPL 3D local joints via forward kinematics so skeleton stays 100% consistent.
+        #    `global_orient_quat_np` already had `remove_smpl_base_rot` (conj([0.5,0.5,0.5,0.5]))
+        #    applied in `process_smpl_joints`, whereas `compute_human_joints` expects pre-removal root.
+        go_quat_t = torch.from_numpy(global_orient_quat_np).float().to(self.device).unsqueeze(0)
+        if remove_smpl_base_rot is not None:
+            smpl_base_q = torch.tensor(
+                [[0.5, 0.5, 0.5, 0.5]], dtype=go_quat_t.dtype, device=go_quat_t.device
+            )
+            fk_root_quat_t = quat_mul(go_quat_t, smpl_base_q)
+        else:
+            fk_root_quat_t = go_quat_t
+        go_aa_t = quaternion_to_angle_axis(fk_root_quat_t)
+        bp_t = torch.from_numpy(blended_pose.reshape(1, 63)).float().to(self.device)
+        joints_t = compute_human_joints(body_pose=bp_t, global_orient=go_aa_t)
+        go_inv_t = quat_inv(go_quat_t).unsqueeze(1).repeat(1, joints_t.shape[1], 1)
+        blended_joints = quat_apply(go_inv_t, joints_t).detach().cpu().numpy()[0].astype(np.float32)
+
+        # 3. Blend 6 wrist joint angles
+        start_wq6 = (
+            self._trans_start_wrist_q6
+            if self._trans_start_wrist_q6 is not None
+            else np.zeros(6, dtype=np.float64)
+        )
+        blended_wrist_q6 = (1.0 - w) * start_wq6 + w * wrist_q6
+
+        # 4. Blend VR 3-point targets (position lerp + quaternion shortest-path lerp)
+        blended_vr3pt = vr_3pt_pose
+        if self._trans_start_vr3pt is not None:
+            blended_vr3pt = vr_3pt_pose.copy()
+            blended_vr3pt[:, :3] = (1.0 - w) * self._trans_start_vr3pt[:, :3] + w * vr_3pt_pose[
+                :, :3
+            ]
+            for k in range(3):
+                # _quat_lerp_normalized works identically on wxyz unit quaternions
+                blended_vr3pt[k, 3:] = _quat_lerp_normalized(
+                    self._trans_start_vr3pt[k, 3:], vr_3pt_pose[k, 3:], w
+                )
+
+        return blended_pose, blended_joints, blended_wrist_q6, blended_vr3pt
 
     def on_mode_exit(self):
         self.frame_buffer.clear()
@@ -1396,6 +1644,8 @@ class PoseStreamer:
         self.prev_body_quat_np = None
         self.next_target_ns = None
         self.buffer_cleared = True
+        self.sent_since_entry = False
+        self._transition_start_mono = None
         self.step = 0
 
     def run_once(self):
@@ -1457,27 +1707,31 @@ class PoseStreamer:
         )
         curr_stamp_ns = int(sample.get("timestamp_ns", 0))
         step_ns = int(1e9 / max(1, self.target_fps))
-        if self.prev_stamp_ns is None:
+        is_initial_prime = self.prev_stamp_ns is None
+        if is_initial_prime:
             self.prev_stamp_ns = curr_stamp_ns
             self.prev_smpl_pose_np = smpl_pose_np
             self.prev_smpl_joints_np = smpl_joints_np
             self.prev_body_quat_np = body_quat_np
             self.next_target_ns = curr_stamp_ns
-            return
-        if curr_stamp_ns <= self.prev_stamp_ns:
-            return
-        if self.next_target_ns is None:
-            self.next_target_ns = self.prev_stamp_ns + step_ns
-        if self.next_target_ns < self.prev_stamp_ns:
-            self.next_target_ns = self.prev_stamp_ns
-        if self.next_target_ns > curr_stamp_ns:
-            return
-        denom = float(curr_stamp_ns - self.prev_stamp_ns)
-        alpha = float(self.next_target_ns - self.prev_stamp_ns) / denom if denom > 0.0 else 1.0
-        if alpha < 0.0:
-            alpha = 0.0
-        elif alpha > 1.0:
             alpha = 1.0
+        else:
+            if curr_stamp_ns <= self.prev_stamp_ns:
+                time.sleep(0.001)
+                return
+            if self.next_target_ns is None:
+                self.next_target_ns = self.prev_stamp_ns + step_ns
+            if self.next_target_ns < self.prev_stamp_ns:
+                self.next_target_ns = self.prev_stamp_ns
+            if self.next_target_ns > curr_stamp_ns:
+                time.sleep(0.001)
+                return
+            denom = float(curr_stamp_ns - self.prev_stamp_ns)
+            alpha = float(self.next_target_ns - self.prev_stamp_ns) / denom if denom > 0.0 else 1.0
+            if alpha < 0.0:
+                alpha = 0.0
+            elif alpha > 1.0:
+                alpha = 1.0
         use_joints = (1.0 - alpha) * self.prev_smpl_joints_np + alpha * smpl_joints_np
         use_pose = _interp_pose_axis_angle(self.prev_smpl_pose_np, smpl_pose_np, alpha).astype(
             np.float32
@@ -1539,31 +1793,57 @@ class PoseStreamer:
         g1_r_wrist_pitch = -r_wrist_euler[:, 1]
         g1_r_wrist_yaw = r_elbow_swing_euler[:, 2] + r_wrist_euler[:, 2]
 
-        joint_pos[G1_L_WRIST_ROLL_IDX] = g1_l_wrist_roll[0]
-        joint_pos[G1_L_WRIST_PITCH_IDX] = -g1_l_wrist_pitch[0]
-        joint_pos[G1_L_WRIST_YAW_IDX] = g1_l_wrist_yaw[0]
-
-        joint_pos[G1_R_WRIST_ROLL_IDX] = g1_r_wrist_roll[0]
-        joint_pos[G1_R_WRIST_PITCH_IDX] = g1_r_wrist_pitch[0]
-        joint_pos[G1_R_WRIST_YAW_IDX] = g1_r_wrist_yaw[0]
-
-        # Process SMPL pose to get calibrated 3-point VR pose and update visualization
-        # Pass SMPL local joints for optional body visualization in the VR3Pt viewer
-        smpl_joints_for_vis = (
-            latest_data["smpl_joints_local"].detach().cpu().numpy()[0]
-            if self.three_point.enable_smpl_vis
-            else None
+        live_wrist_q6 = np.array(
+            [
+                g1_l_wrist_roll[0],
+                g1_r_wrist_roll[0],
+                -g1_l_wrist_pitch[0],
+                g1_r_wrist_pitch[0],
+                g1_l_wrist_yaw[0],
+                g1_r_wrist_yaw[0],
+            ],
+            dtype=np.float64,
         )
-        vr_3pt_pose = self.three_point.process_smpl_pose(
-            sample["body_poses_np"], smpl_joints_local=smpl_joints_for_vis
+
+        # Process SMPL pose to get calibrated 3-point VR pose
+        raw_vr_3pt_pose = self.three_point.process_smpl_pose(
+            sample["body_poses_np"], smpl_joints_local=None
         )
+
+        # Smoothly blend upper-body SMPL pose, FK joints, wrist joints, and VR 3PT during mode entry
+        use_pose, use_joints, blended_wrist_q6, vr_3pt_pose = self._apply_upper_body_transition(
+            use_pose,
+            use_body_quat,
+            use_joints,
+            live_wrist_q6,
+            raw_vr_3pt_pose,
+        )
+        if self.three_point.vr3pt_visualizer is not None and self.three_point.enable_smpl_vis:
+            self.three_point.vr3pt_visualizer.update_smpl_joints(use_joints)
+            self.three_point.vr3pt_visualizer.render()
+
+        joint_pos[G1_L_WRIST_ROLL_IDX] = blended_wrist_q6[0]
+        joint_pos[G1_R_WRIST_ROLL_IDX] = blended_wrist_q6[1]
+        joint_pos[G1_L_WRIST_PITCH_IDX] = blended_wrist_q6[2]
+        joint_pos[G1_R_WRIST_PITCH_IDX] = blended_wrist_q6[3]
+        joint_pos[G1_L_WRIST_YAW_IDX] = blended_wrist_q6[4]
+        joint_pos[G1_R_WRIST_YAW_IDX] = blended_wrist_q6[5]
+
+        self._last_sent_smpl_pose = use_pose.copy()
+        self._last_sent_wrist_q6 = blended_wrist_q6.copy()
+        self._last_sent_vr3pt = vr_3pt_pose.copy()
         ##### From @Jiefeng for directly setting the joint position ######
 
-        self.frame_buffer["smpl_pose"].append(use_pose)
-        self.frame_buffer["smpl_joints"].append(use_joints)
-        self.frame_buffer["body_quat_w"].append(use_body_quat)
-        self.frame_buffer["frame_index"].append(int(self.step))
-        self.frame_buffer["joint_pos"].append(joint_pos)
+        # On first valid frame after mode entry, pre-seed the sliding window so packet #1 goes out
+        # immediately (eliminating the ~120ms dead gap before command(planner=False) switches mode).
+        frames_to_push = self.num_frames_to_send if (is_initial_prime and self.buffer_cleared) else 1
+        for _ in range(frames_to_push):
+            self.frame_buffer["smpl_pose"].append(use_pose)
+            self.frame_buffer["smpl_joints"].append(use_joints)
+            self.frame_buffer["body_quat_w"].append(use_body_quat)
+            self.frame_buffer["frame_index"].append(int(self.step))
+            self.frame_buffer["joint_pos"].append(joint_pos)
+            self.step += 1
         pico_dt = float(sample.get("dt", 0.0))
         pico_fps = float(sample.get("fps", 0.0))
         N = len(self.frame_buffer["frame_index"])
@@ -1612,13 +1892,13 @@ class PoseStreamer:
 
             packed_message = pack_pose_message(numpy_data, topic="pose")
             self.socket.send(packed_message)
+            self.sent_since_entry = True
 
             if self.record_dir:
                 out_path = os.path.join(self.record_dir, f"pose_{self.record_idx:06d}.npz")
                 np.savez_compressed(out_path, **numpy_data)
                 self.record_idx += 1
 
-        self.step += 1
         self.next_target_ns += step_ns
         self.prev_stamp_ns = curr_stamp_ns
         self.prev_smpl_pose_np = smpl_pose_np
@@ -1681,6 +1961,7 @@ def run_pico(
     enable_waist_tracking: bool = False,
     enable_smpl_vis: bool = False,
     input_source: str = "xrt",
+    pose_transition_sec: float = 1.5,
 ):
     """Run body tracking with real-time visualization and ZMQ streaming."""
     reader = _init_input_source(input_source, buffer_size)
@@ -1711,6 +1992,7 @@ def run_pico(
             enable_waist_tracking=enable_waist_tracking,
             enable_smpl_vis=enable_smpl_vis,
             reader=reader,
+            pose_transition_sec=pose_transition_sec,
         )
     finally:
         socket.close()
@@ -1849,6 +2131,7 @@ class PlannerStreamer:
             # Avoid sending old commands if XRT timestamp hasn't advanced, in case of headset disconnect
             xrt_timestamp = self.reader.get_timestamp_ns()
             if xrt_timestamp == self.last_xrt_timestamp:
+                time.sleep(0.005)
                 return
             self.last_xrt_timestamp = xrt_timestamp
 
@@ -1984,6 +2267,7 @@ def run_pico_manager(
     enable_waist_tracking: bool = False,
     enable_smpl_vis: bool = False,
     input_source: str = "xrt",
+    pose_transition_sec: float = 1.5,
 ):
     """
     Manager: creates shared PUB socket and runs pose/planner streamers based on current mode.
@@ -2025,6 +2309,7 @@ def run_pico_manager(
         record_dir=record_dir,
         record_format=record_format,
         log_prefix="PoseLoop",
+        transition_duration_s=pose_transition_sec,
     )
     planner_streamer = PlannerStreamer(
         socket=socket,
@@ -2052,11 +2337,15 @@ def run_pico_manager(
     #
     print("Manager controls: A+X=toggle mode, A+B+X+Y=start/stop policy")
     current_mode = StreamMode.OFF
+    pending_pose_command = False
     # Track which mode VR_3PT was entered from, so left_axis_click returns to it.
     # Will be either PLANNER or PLANNER_FROZEN_UPPER_BODY.
     vr3pt_parent_mode = StreamMode.PLANNER
     prev_toggle_dc = False
     prev_toggle_da = False
+    last_mgr_state_mono = 0.0
+    last_mgr_state_mode: StreamMode | None = None
+    idle_sleep_s = 1.0 / max(1, target_fps)
     try:
         prev_ax_pressed = False
         prev_by_pressed = False
@@ -2190,6 +2479,13 @@ def run_pico_manager(
 
                 if new_mode == StreamMode.POSE:
                     pose_streamer.reset_yaw()
+                    measured_q = None
+                    if current_mode != StreamMode.POSE_PAUSE:
+                        planner_streamer.feedback_reader.poll_feedback()
+                        measured_q = planner_streamer.feedback_reader.full_body_q_measured
+                    pose_streamer.prepare_smooth_entry(
+                        prev_mode=current_mode, measured_q29=measured_q
+                    )
                 elif new_mode == StreamMode.PLANNER and current_mode != StreamMode.PLANNER_VR_3PT:
                     # Only reset yaw when freshly entering PLANNER from POSE,
                     # not when returning from VR_3PT sub-mode
@@ -2216,10 +2512,13 @@ def run_pico_manager(
                 or new_mode == StreamMode.PLANNER_VR_3PT
             ):
                 planner_streamer.run_once(new_mode)
+            else:
+                time.sleep(idle_sleep_s)
 
             # Make sure to send command messages after loop iteration to ensure data arrives before mode switch
             if new_mode != current_mode:
                 if new_mode == StreamMode.OFF:
+                    pending_pose_command = False
                     socket.send(build_command_message(start=False, stop=True, planner=True))
                     exit()
                 elif (
@@ -2227,30 +2526,49 @@ def run_pico_manager(
                     or new_mode == StreamMode.PLANNER_FROZEN_UPPER_BODY
                     or new_mode == StreamMode.PLANNER_VR_3PT
                 ):
+                    pending_pose_command = False
                     socket.send(build_command_message(start=True, stop=False, planner=True))
                 elif new_mode == StreamMode.POSE:
-                    socket.send(build_command_message(start=True, stop=False, planner=False))
+                    if pose_streamer.sent_since_entry:
+                        socket.send(build_command_message(start=True, stop=False, planner=False))
+                        pending_pose_command = False
+                    else:
+                        pending_pose_command = True
+                elif new_mode == StreamMode.POSE_PAUSE:
+                    pending_pose_command = False
 
                 print(f"[Manager] StreamMode switch: {current_mode.name} -> {new_mode.name}")
                 current_mode = new_mode
+            elif current_mode == StreamMode.POSE and pending_pose_command and pose_streamer.sent_since_entry:
+                socket.send(build_command_message(start=True, stop=False, planner=False))
+                pending_pose_command = False
 
-            # Mode-independent: send manager_state for data exporter
+            # Mode-independent: send manager_state for data exporter (immediate on edge/mode change, 50 Hz steady)
             toggle_dc_tmp = bool(a_pressed) and left_grip_mgr > 0.5
             toggle_da_tmp = bool(b_pressed) and left_grip_mgr > 0.5
             toggle_dc = toggle_dc_tmp and not prev_toggle_dc
             toggle_da = toggle_da_tmp and not prev_toggle_da
             prev_toggle_dc = toggle_dc_tmp
             prev_toggle_da = toggle_da_tmp
-            socket.send(
-                pack_pose_message(
-                    {
-                        "stream_mode": np.array([current_mode.value], dtype=np.int32),
-                        "toggle_data_collection": np.array([toggle_dc], dtype=bool),
-                        "toggle_data_abort": np.array([toggle_da], dtype=bool),
-                    },
-                    topic="manager_state",
+            now_mgr_mono = time.monotonic()
+            if (
+                toggle_dc
+                or toggle_da
+                or current_mode != last_mgr_state_mode
+                or (now_mgr_mono - last_mgr_state_mono) >= idle_sleep_s
+            ):
+                socket.send(
+                    pack_pose_message(
+                        {
+                            "stream_mode": np.array([current_mode.value], dtype=np.int32),
+                            "toggle_data_collection": np.array([toggle_dc], dtype=bool),
+                            "toggle_data_abort": np.array([toggle_da], dtype=bool),
+                        },
+                        topic="manager_state",
+                    )
                 )
-            )
+                last_mgr_state_mono = now_mgr_mono
+                last_mgr_state_mode = current_mode
 
             prev_ax_pressed = ax_pressed
             prev_by_pressed = by_pressed
@@ -2362,6 +2680,12 @@ if __name__ == "__main__":
             "'isaac-teleop' for in-process IsaacCapture / CloudXR DeviceIO"
         ),
     )
+    parser.add_argument(
+        "--pose_transition_sec",
+        type=float,
+        default=1.5,
+        help="Smooth upper-body cosine ramp duration (s) when entering POSE mode via A+X/B+Y (default: 1.5)",
+    )
     args = parser.parse_args()
 
     # Standalone VR3Pt test modes (exit after finishing)
@@ -2403,6 +2727,7 @@ if __name__ == "__main__":
             enable_waist_tracking=args.waist_tracking,
             enable_smpl_vis=args.vis_smpl,
             input_source=args.input_source,
+            pose_transition_sec=args.pose_transition_sec,
         )
     else:
         # Run legacy single-thread pose streaming
@@ -2419,4 +2744,5 @@ if __name__ == "__main__":
             enable_waist_tracking=args.waist_tracking,
             enable_smpl_vis=args.vis_smpl,
             input_source=args.input_source,
+            pose_transition_sec=args.pose_transition_sec,
         )

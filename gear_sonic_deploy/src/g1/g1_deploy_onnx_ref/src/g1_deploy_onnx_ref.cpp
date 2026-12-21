@@ -302,6 +302,16 @@ class G1Deploy {
     std::array<double, G1_NUM_MOTOR> last_action;
     std::array<double, 7> last_left_hand_action;
     std::array<double, 7> last_right_hand_action;
+
+    // Smooth arm-joint (hardware indices 15..28) transition envelope across motion-mode switches
+    // (e.g. PLANNER <-> STREAMED_MOTION on A+X/B+Y) to prevent step-torque shudder on arm motors.
+    bool has_prev_policy_cmd_ = false;
+    std::array<double, G1_NUM_MOTOR> prev_policy_q_target_ = {};
+    std::array<double, G1_NUM_MOTOR> arm_mode_blend_anchor_q_ = {};
+    double arm_mode_blend_elapsed_ = 1e9;
+    static constexpr double ARM_MODE_BLEND_DURATION = 0.90; // seconds (45 ticks @ 50Hz)
+    std::string prev_motion_category_ = "";
+    int prev_active_encode_mode_ = -999;
     
     // =========================================================================
     // Logging / recording streams
@@ -3134,7 +3144,7 @@ class G1Deploy {
      * then maps the action output (IsaacLab order) to a MotorCommand
      * (hardware order) using `g1_action_scale` and `default_angles`.
      */
-    bool CreatePolicyCommand() {
+    bool CreatePolicyCommand(int current_encode_mode = -999, const std::string& current_motion_name = "") {
       // Convert double observation to float and populate policy's internal input buffer
       auto& obs_buffer_float = policy_engine_->GetInputBuffer();
       for (size_t i = 0; i < obs_buffer_.size(); i++) { 
@@ -3150,12 +3160,63 @@ class G1Deploy {
       // Access actions from control policy's internal buffer (already populated by Infer)
       auto& action_buffer = policy_engine_->GetActionBuffer();
       float* floatarr = action_buffer.data();
+
+      // Detect control startup or motion-source / encoder-mode switches for smooth arm transition
+      std::string motion_cat = prev_motion_category_;
+      if (current_motion_name == "planner_motion") {
+        motion_cat = "planner";
+      } else if (current_motion_name == "streamed") {
+        motion_cat = "streamed";
+      } else if (!current_motion_name.empty() && current_motion_name != "temporary_motion") {
+        motion_cat = "reference";
+      }
+
+      if (!has_prev_policy_cmd_) {
+        const auto ls = used_low_state_data_.data;
+        for (int i = 0; i < G1_NUM_MOTOR; i++) {
+          prev_policy_q_target_[i] = ls ? static_cast<double>(ls->motor_state()[i].q()) : default_angles[i];
+        }
+        arm_mode_blend_anchor_q_ = prev_policy_q_target_;
+        arm_mode_blend_elapsed_ = 0.0;
+        has_prev_policy_cmd_ = true;
+      } else {
+        bool cat_switched = (!prev_motion_category_.empty() && !motion_cat.empty() && motion_cat != prev_motion_category_);
+        bool enc_switched = (prev_active_encode_mode_ != -999 && current_encode_mode != -999 && current_encode_mode != prev_active_encode_mode_);
+        if (cat_switched || enc_switched) {
+          arm_mode_blend_anchor_q_ = prev_policy_q_target_;
+          arm_mode_blend_elapsed_ = 0.0;
+          std::cout << "[ArmSmoothTransition] Cross-fading arm targets over " << ARM_MODE_BLEND_DURATION
+                    << "s (motion: " << prev_motion_category_ << " -> " << motion_cat
+                    << ", encode_mode: " << prev_active_encode_mode_ << " -> " << current_encode_mode << ")" << std::endl;
+        }
+      }
+      if (!motion_cat.empty()) {
+        prev_motion_category_ = motion_cat;
+      }
+      if (current_encode_mode != -999) {
+        prev_active_encode_mode_ = current_encode_mode;
+      }
+
+      double arm_blend_w = 1.0;
+      if (arm_mode_blend_elapsed_ < ARM_MODE_BLEND_DURATION) {
+        arm_mode_blend_elapsed_ += control_dt_;
+        const double u = std::clamp(arm_mode_blend_elapsed_ / ARM_MODE_BLEND_DURATION, 0.0, 1.0);
+        arm_blend_w = 0.5 * (1.0 - std::cos(M_PI * u));
+      }
       
       MotorCommand motor_command_tmp;
       for (int i = 0; i < G1_NUM_MOTOR; i++) {
-        const double action_value = static_cast<double>(floatarr[isaaclab_to_mujoco[i]]) * g1_action_scale[i];
-        last_action[i] = static_cast<double>(floatarr[i]);
-        motor_command_tmp.q_target.at(i) = static_cast<float>(default_angles[i] + action_value);
+        const int isaac_idx = isaaclab_to_mujoco[i];
+        const double action_value = static_cast<double>(floatarr[isaac_idx]) * g1_action_scale[i];
+        double q_cmd = default_angles[i] + action_value;
+        if (arm_blend_w < 1.0 && i >= G1JointIndex::LeftShoulderPitch && i <= G1JointIndex::RightWristYaw) {
+          q_cmd = (1.0 - arm_blend_w) * arm_mode_blend_anchor_q_[i] + arm_blend_w * q_cmd;
+          last_action[isaac_idx] = (q_cmd - default_angles[i]) / g1_action_scale[i];
+        } else {
+          last_action[isaac_idx] = static_cast<double>(floatarr[isaac_idx]);
+        }
+        prev_policy_q_target_[i] = q_cmd;
+        motor_command_tmp.q_target.at(i) = static_cast<float>(q_cmd);
         motor_command_tmp.tau_ff.at(i) = 0.0;
         motor_command_tmp.kp.at(i) = kps[i];
         motor_command_tmp.kd.at(i) = kds[i];
@@ -3976,7 +4037,7 @@ class G1Deploy {
 
           auto obs_end_time = std::chrono::steady_clock::now();
 
-          if (!CreatePolicyCommand()) {
+          if (!CreatePolicyCommand(current_encoder_mode_copy, current_motion_copy ? current_motion_copy->name : "")) {
             std::cout << "✗ Error: Failed to create policy command in the middle of the control loop!" << std::endl;
             std::cout << "Stopping control system." << std::endl;
             operator_state.stop = true;
@@ -4514,16 +4575,16 @@ int main(int argc, char const* argv[]) {
 #if HAS_ROS2
   if (inputType == "ros2") {
     while (!custom.operator_state.stop && rclcpp::ok()) { 
-      sleep(0.02); 
+      std::this_thread::sleep_for(std::chrono::milliseconds(20)); 
     }
     if (!rclcpp::ok()) {
       std::cout << "[INFO] ROS2 shutdown detected (Ctrl+C)" << std::endl;
     }
   } else {
-    while (!custom.operator_state.stop) { sleep(0.02); }
+    while (!custom.operator_state.stop) { std::this_thread::sleep_for(std::chrono::milliseconds(20)); }
   }
 #else
-  while (!custom.operator_state.stop) { sleep(0.02); }
+  while (!custom.operator_state.stop) { std::this_thread::sleep_for(std::chrono::milliseconds(20)); }
 #endif
   
   std::cout << "[DEBUG] Stopping G1Deploy..." << std::endl;

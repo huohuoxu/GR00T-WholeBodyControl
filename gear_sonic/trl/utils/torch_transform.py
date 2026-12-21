@@ -614,7 +614,15 @@ def compute_human_joints(
     global human_joints_info
 
     if human_joints_info is None:
-        human_joints_info = torch.load(human_joints_info_path)
+        import os as _os
+
+        resolved_path = human_joints_info_path
+        if not _os.path.exists(resolved_path):
+            repo_root = _os.path.abspath(_os.path.join(_os.path.dirname(__file__), "..", "..", ".."))
+            alt_path = _os.path.join(repo_root, human_joints_info_path)
+            if _os.path.exists(alt_path):
+                resolved_path = alt_path
+        human_joints_info = torch.load(resolved_path)
     J = human_joints_info["J"]
     parents_list = human_joints_info["parents_list"]
     rot_mats = human_joints_info["rot_mats"]
