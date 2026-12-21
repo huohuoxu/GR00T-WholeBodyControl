@@ -15,7 +15,7 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 DEPLOY_DIR="$REPO_ROOT/gear_sonic_deploy"
 
 MODE="real"
-IFACE="${G1_NET_IFACE:-enp46s0}"
+IFACE="${G1_NET_IFACE:-}"
 AUTO_YES=0
 
 while [ $# -gt 0 ]; do
@@ -52,6 +52,7 @@ if [ -n "$CONDA_SH" ]; then
     conda activate "$CONDA_ENV_NAME"
     set -u
 fi
+IFACE="${IFACE:-${G1_NET_IFACE:-enp46s0}}"
 
 echo "========================================================================"
 echo "  SONIC 全身运控独立启动器 (mode=$MODE)"

@@ -568,6 +568,8 @@ class LatestFrameSource:
         self._right_wrist: Optional[np.ndarray] = None
         self._left_wrist_ts: float = 0.0
         self._right_wrist_ts: float = 0.0
+        self._left_wrist_fps: float = 0.0
+        self._right_wrist_fps: float = 0.0
         self._seq: int = 0
         self._ts: float = 0.0
         self._fps_est: float = 0.0
@@ -636,11 +638,36 @@ class LatestFrameSource:
         now = time.monotonic()
         with self._lock:
             if side == "left_wrist":
+                if self._left_wrist_ts > 0.0:
+                    inst = 1.0 / max(now - self._left_wrist_ts, 1e-4)
+                    self._left_wrist_fps = (
+                        inst if self._left_wrist_fps <= 0.0 else (0.85 * self._left_wrist_fps + 0.15 * inst)
+                    )
                 self._left_wrist = bgr
                 self._left_wrist_ts = now
             else:
+                if self._right_wrist_ts > 0.0:
+                    inst = 1.0 / max(now - self._right_wrist_ts, 1e-4)
+                    self._right_wrist_fps = (
+                        inst if self._right_wrist_fps <= 0.0 else (0.85 * self._right_wrist_fps + 0.15 * inst)
+                    )
                 self._right_wrist = bgr
                 self._right_wrist_ts = now
+
+    def get_wrist_fps(self, wrist_stale_s: float = 3.0) -> Tuple[float, float]:
+        now = time.monotonic()
+        with self._lock:
+            lfps = (
+                self._left_wrist_fps
+                if (self._left_wrist is not None and (now - self._left_wrist_ts) <= wrist_stale_s)
+                else 0.0
+            )
+            rfps = (
+                self._right_wrist_fps
+                if (self._right_wrist is not None and (now - self._right_wrist_ts) <= wrist_stale_s)
+                else 0.0
+            )
+            return lfps, rfps
 
     def get_latest_triview(
         self, wait_seq: int = -1, timeout: float = 0.25, wrist_stale_s: float = 3.0
@@ -777,6 +804,19 @@ class LatestFrameSource:
                     time.sleep(0.05)
 
             if ep is None or ep.type_id is None:
+                if self.requested_source == "auto":
+                    info = _probe_orin_health(self.orin_host, self.orin_port)
+                    cams = info.get("cameras", {})
+                    tag = str(cams.get("head_stream_tag", ""))
+                    ready = bool(cams.get("head_rgb_ready", False))
+                    if cams.get("head_source") == "gemini335" or (ready and tag.startswith("v4l2:")):
+                        print(
+                            f"[FPV Source] ✅ 检测到 Orin 头部相机已就绪 ({tag}) -> 自动热切换至 orin 直连！",
+                            flush=True,
+                        )
+                        self.source = "orin"
+                        self._run_orin_mjpeg()
+                        return
                 time.sleep(0.5)
                 continue
 
@@ -1196,7 +1236,10 @@ class PicoFpvSession:
                 if now_m - t_stat >= 3.0:
                     span = now_m - t_stat
                     avg_proc = proc_ms_sum / max(sent_frames, 1)
-                    w_stat = f"L={'ON' if lw_bgr is not None else 'OFF'} R={'ON' if rw_bgr is not None else 'OFF'}"
+                    lw_fps, rw_fps = self.frame_source.get_wrist_fps()
+                    l_str = f"{lw_fps:.1f}fps" if lw_bgr is not None else "OFF"
+                    r_str = f"{rw_fps:.1f}fps" if rw_bgr is not None else "OFF"
+                    w_stat = f"L={l_str} R={r_str}"
                     print(
                         f"[FPV Stream] -> {self.req.ip}:{self.req.port} | "
                         f"tx={sent_frames/span:.1f} fps, {(sent_bytes*8/span)/1e6:.2f} Mbps, "

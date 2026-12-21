@@ -41,9 +41,12 @@ AUTO_CALIBRATE_TOUCH=0
 HAND_CONTROL_PORT="5562"
 HAND_IDLE_POSE="open"
 HAND_PINCH_STYLE="tripod"
+POSE_TRANSITION_SEC="1.5"
 REAL_HOST="${ORIN_HOST:-192.168.123.164}"
 REAL_PORT="${ORIN_PORT:-8765}"
-NET_IFACE="${G1_NET_IFACE:-enp46s0}"
+# 命令行和调用方的选择优先；激活 sonic 后再读取本机环境中的默认网卡。
+NET_IFACE="${G1_NET_IFACE:-}"
+WIFI_IFACE="${G1_WIFI_IFACE:-}"
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -68,6 +71,7 @@ while [ $# -gt 0 ]; do
         --hand-control-port) HAND_CONTROL_PORT="$2"; shift 2 ;;
         --hand-pregrasp) HAND_IDLE_POSE="pregrasp"; shift ;;
         --hand-twofinger) HAND_PINCH_STYLE="twofinger"; shift ;;
+        --pose-transition-sec) POSE_TRANSITION_SEC="$2"; shift 2 ;;
         --real-host) REAL_HOST="$2"; shift 2 ;;
         --iface) NET_IFACE="$2"; shift 2 ;;
         -h|--help)
@@ -75,6 +79,7 @@ while [ $# -gt 0 ]; do
             echo "三摄布局选项: --layout auto|pip|dock|head  --wrist-scale 0.25  --rotate-left 0|90|180|270  --rotate-right 0|90|180|270"
             echo "灵巧手原语选项: --hand-mode auto|primitive|position  --grip-primitive p1..p6  --trigger-primitive p1..p6"
             echo "               --no-force-hold  --force-scale 1.0  --auto-calibrate-touch  --hand-control-port 5562"
+            echo "平滑过渡选项: --pose-transition-sec 1.5 (A+X / B+Y 进入 POSE 时上肢平滑过渡秒数)"
             exit 0
             ;;
         *)
@@ -86,6 +91,9 @@ done
 
 if [ "$MODE" = "sim" ] && [ "$FPV_SOURCE" = "auto" ]; then
     FPV_SOURCE="sim"
+elif [ "$MODE" = "real" ] && [ "$FPV_SOURCE" = "auto" ]; then
+    # 本机 G1 EDU U8 已更换为 Orin 直采 Gemini 335（无旧 DDS frontvideostream），直指 orin 支持冷启动自动重连
+    FPV_SOURCE="orin"
 fi
 
 # 自动激活 Miniconda/Anaconda sonic 环境（临时关闭 -u 以兼容 conda CUDA 激活脚本）
@@ -104,6 +112,8 @@ if [ -n "$CONDA_SH" ]; then
     conda activate "$CONDA_ENV_NAME"
     set -u
 fi
+NET_IFACE="${NET_IFACE:-${G1_NET_IFACE:-enp46s0}}"
+WIFI_IFACE="${WIFI_IFACE:-${G1_WIFI_IFACE:-wlp0s20f3}}"
 cd "$REPO_ROOT"
 
 # 彩色前缀工具（将各进程日志写入独立文件并汇聚到主终端）
@@ -141,16 +151,34 @@ else
     echo "[WARN] RoboticsServiceProcess 未检测到，请检查 /opt/apps/roboticsservice/runService.sh"
 fi
 
+# 2b. 补齐 wlo* 无线网卡 UDP :29888 自动发现广播（修复官方服务将 wlo1 误判为 lo 的问题，使头显自动弹窗连入）
+WIFI_IP=$(ip -4 -o addr show dev "$WIFI_IFACE" scope global 2>/dev/null |
+    awk 'NR == 1 {split($4, ip, "/"); print ip[1]}' || true)
+BEACON_SCRIPT="$SCRIPT_DIR/xrt_wifi_beacon.py"
+if [ ! -f "$BEACON_SCRIPT" ]; then
+    BEACON_SCRIPT="$HOME/workspace/sonic/xrt_wifi_beacon.py"
+fi
+if [ -f "$BEACON_SCRIPT" ] && [[ "$WIFI_IFACE" == *lo* ]]; then
+    if ! pgrep -f '[x]rt_wifi_beacon\.py' >/dev/null 2>&1; then
+        nohup python3 -Bu "$BEACON_SCRIPT" --iface "$WIFI_IFACE" >"$LOG_DIR/xrt_wifi_beacon.log" 2>&1 &
+    fi
+    if [ -n "$WIFI_IP" ]; then
+        echo "[Stack] ✅ Wi-Fi 自动发现广播已开启 ($WIFI_IFACE: $WIFI_IP -> UDP :29888，头显打开 XRoboToolkit 将自动弹出连接确认窗)"
+    fi
+fi
+
 # 3. 真机模式下检查 Orin :8765 状态并提示头显下拉分辨率
-WIFI_IP=$(ip -4 -o addr show dev wlp0s20f3 2>/dev/null | awk '{print $4}' | cut -d/ -f1 || echo "192.168.50.100")
 if [ "$MODE" = "real" ]; then
+    if [ -z "$WIFI_IP" ]; then
+        echo "[WARN] $WIFI_IFACE 无可用 IPv4，请检查 Wi-Fi 或设置 G1_WIFI_IFACE。"
+    fi
     HEALTH_JSON=$(curl --noproxy '*' -sS -m 2 "http://${REAL_HOST}:${REAL_PORT}/health" 2>/dev/null || true)
     if [ -n "$HEALTH_JSON" ]; then
         echo "[Stack] ✅ G1 Orin 机载服务在线 ($REAL_HOST:$REAL_PORT)"
         CAM_INFO=$(python -c "import json,sys; d=json.loads(sys.argv[1]).get('cameras',{}); print(f\"head={d.get('head_stream_tag','off')} | L={d.get('left_wrist_tag','off') or ('ready' if d.get('left_wrist_ready') else 'off')} | R={d.get('right_wrist_tag','off') or ('ready' if d.get('right_wrist_ready') else 'off')}\")" "$HEALTH_JSON" 2>/dev/null || echo "")
         CAM_TAG=$(python -c "import json,sys; d=json.loads(sys.argv[1]); print(d.get('cameras',{}).get('head_stream_tag',''))" "$HEALTH_JSON" 2>/dev/null || echo "")
         echo "[Stack]    三摄状态: ${CAM_INFO:-disabled}"
-        echo "[Stack] 👉 推荐：头显下拉选【PICO4U】(双眼融合：上74%无遮挡 16:9 头部 + 下26%左/右双腕，零重影！注：菜单小窗是原始双目流预览，看主视野即为1头+2腕) -> Listen -> 输入【${WIFI_IP}】"
+        echo "[Stack] 👉 推荐：头显下拉选【PICO4U】(双眼融合：上74%无遮挡 16:9 头部 + 下26%左/右双腕，零重影！注：菜单小窗是原始双目流预览，看主视野即为1头+2腕) -> Listen -> 输入【${WIFI_IP:-本机 Wi-Fi IPv4}】"
     else
         echo "[WARN] 暂未连上 Orin http://${REAL_HOST}:${REAL_PORT}/health（请先执行 ./G1_deploy/deploy_and_start_orin.sh，脚本会自动等待重连）"
     fi
@@ -222,9 +250,9 @@ if [ "$ENABLE_FPV" -eq 1 ]; then
 fi
 
 # 5. 启动 [PICO] 全身动捕服务（唯一 xrt.init() 客户端，自动向 UDP :5561 转发手柄扳机/握把）
-echo "[Stack] 启动 [PICO] 全身动捕与手柄中继 (pico_manager_thread_server.py)..."
+echo "[Stack] 启动 [PICO] 全身动捕与手柄中继 (pico_manager_thread_server.py, pose_transition=${POSE_TRANSITION_SEC}s)..."
 launch_tagged "PICO" "$C_PICO" "$LOG_DIR/pico.log" \
-    python -u gear_sonic/scripts/pico_manager_thread_server.py --manager --waist_tracking
+    python -u gear_sonic/scripts/pico_manager_thread_server.py --manager --waist_tracking --pose_transition_sec "$POSE_TRANSITION_SEC"
 sleep 0.5
 
 # 6. 启动 [HAND] Revo2 强脑五指灵巧手桥接

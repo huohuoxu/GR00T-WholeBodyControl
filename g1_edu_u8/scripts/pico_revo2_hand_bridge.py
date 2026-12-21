@@ -894,17 +894,19 @@ def main() -> None:
         except OSError as exc:
             print(f"[Revo2Bridge] ⚠️ 无法绑定热切换端口 {args.control_host}:{args.control_port}: {exc} (继续运行)", flush=True)
 
-    if args.auto_calibrate_touch and client is not None and args.mode == "real":
+    pending_auto_calibrate = bool(args.auto_calibrate_touch and client is not None and args.mode == "real")
+    if pending_auto_calibrate:
         try:
             print("[Revo2Bridge] 正在执行启动触觉零漂校准 (请确认双手空载自然张开)...", flush=True)
             cal_res = client.calibrate_touch(side="both", open_first=True)
+            pending_auto_calibrate = False
             print(
                 f"[Revo2Bridge] ✅ 启动触觉校准完成: L {cal_res['before']['left_touch_raw']} -> {cal_res['after']['left_touch_raw']}, "
                 f"R {cal_res['before']['right_touch_raw']} -> {cal_res['after']['right_touch_raw']}",
                 flush=True,
             )
         except Exception as exc:
-            print(f"[Revo2Bridge] ⚠️ 启动触觉校准跳过: {exc}", flush=True)
+            print(f"[Revo2Bridge] ⏳ Orin 尚未就绪 ({exc})，将在连接成功后自动补做触觉校准...", flush=True)
 
     tactile_guard: Optional[TactileGuard] = None
     if args.tactile_guard:
@@ -1017,6 +1019,17 @@ def main() -> None:
                                 f"(Grip={cfg['grip_primitive']}, Trigger={cfg['trigger_primitive']}, force_hold={cfg['use_force_hold']})！",
                                 flush=True,
                             )
+                            if pending_auto_calibrate and pl_prog == 0.0 and pr_prog == 0.0:
+                                pending_auto_calibrate = False
+                                try:
+                                    cal_res = client.calibrate_touch(side="both", open_first=True)
+                                    print(
+                                        f"[Revo2Bridge] ✅ 延迟触觉校准完成: L {cal_res['before']['left_touch_raw']} -> {cal_res['after']['left_touch_raw']}, "
+                                        f"R {cal_res['before']['right_touch_raw']} -> {cal_res['after']['right_touch_raw']}",
+                                        flush=True,
+                                    )
+                                except Exception as cal_exc:
+                                    print(f"[Revo2Bridge] ⚠️ 延迟触觉校准失败: {cal_exc}", flush=True)
                     except Exception as exc:
                         now_err = time.time()
                         if now_err - last_err_ts >= 2.0:
