@@ -21,9 +21,9 @@
 
 # Unitree G1 EDU U8 + PICO 4 Ultra + 强脑 Revo2 Touch 全身遥操与触觉抓取
 
-> 当前分支：**`feat/g1-edu-u8-pico4-ultra-revo2-touch`**（基于协作仓 `main` 分支独立构建，保持上游 NVIDIA GEAR-SONIC 主线完整兼容）。
+> 当前主线分支：**`main`**（基于上游 NVIDIA GEAR-SONIC 主线构建并保持完整兼容）。
 
-本分支面向 **宇树 G1 EDU U8（29 自由度银灰机身 `rev_1_0`）+ PICO 4 Ultra（头显 + 2 脚踝 + 1 腰部动捕）+ 强脑 BrainCo Revo2 Touch（触觉五指灵巧手）**，提供从 **MuJoCo 仿真** 到 **真机网线直连全身遥操 + 三摄低延迟 VR 第一视角 + Orin 机载 50 Hz 触觉闭环抓取** 的开箱即用工程方案。
+本仓库面向 **宇树 G1 EDU U8（29 自由度银灰机身 `rev_1_0`）+ PICO 4 Ultra（头显 + 2 脚踝 + 1 腰部动捕）+ 强脑 BrainCo Revo2 Touch（触觉五指灵巧手）**，提供从 **MuJoCo 仿真** 到 **真机网线直连全身遥操 + 三摄低延迟 VR 第一视角 + Orin 机载 50 Hz 触觉闭环抓取** 的开箱即用工程方案。
 
 ## 硬件与软件版本矩阵
 
@@ -35,7 +35,7 @@
 | **灵巧手** | **BrainCo Revo2 Touch**（FW `1.0.22.U`, `bc_stark_sdk 2.0.9`） | Orin 双 RS-485 `1a86:55ec`（左 `0x7E` / 右 `0x7F`，`460800` baud），50 Hz 位置→电流保压与切向防滑 |
 | **头部 + 双腕三摄** | 奥比中光 **Gemini 335** + 双 **Abham UVC**（左 `HHW001` / 右 `HHW002`） | 头部同步 RGB-D `848×480@30fps`（深度对齐到校正后的彩色图，单位 mm）；双腕采集 `640×480` |
 
-## 分支目录结构（PC 端与真机端解耦）
+## 仓库目录结构（PC 端与真机端解耦）
 
 ```text
 GR00T-WholeBodyControl/
@@ -67,11 +67,10 @@ GR00T-WholeBodyControl/
 
 ## 快速开始
 
-### 1. 克隆分支与准备基础环境
+### 1. 克隆仓库与准备基础环境
 
 ```bash
-git clone --recurse-submodules -b feat/g1-edu-u8-pico4-ultra-revo2-touch \
-  https://github.com/huohuoxu/GR00T-WholeBodyControl.git
+git clone --recurse-submodules https://github.com/huohuoxu/GR00T-WholeBodyControl.git
 cd GR00T-WholeBodyControl
 git lfs pull
 

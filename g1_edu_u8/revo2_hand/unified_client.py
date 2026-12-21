@@ -15,10 +15,10 @@ from typing import Any, Dict, List, Optional, Sequence
 
 import numpy as np
 
-from g1_edu_u8.revo2_hand.constants import stark1000_to_rad
+from g1_edu_u8.revo2_hand.constants import FINGER_NAMES, stark1000_to_rad
 from g1_edu_u8.revo2_hand.sim_backend import SimRevo2Backend
 
-FINGER_NAMES_5 = ["thumb", "index", "middle", "ring", "pinky"]
+FINGER_NAMES_5 = FINGER_NAMES
 
 # Safe collision-free hand presets in Stark [0..1000] units
 HAND_PRESETS_1000: Dict[str, List[int]] = {
@@ -82,8 +82,8 @@ class UnifiedHandClient:
                     self._reconnect_sim()
                     raise
             tf = st.get("touch_forces", {})
-            left_touch = [float(tf.get(f"left_{f}_touch", 0.0)) for f in FINGER_NAMES_5]
-            right_touch = [float(tf.get(f"right_{f}_touch", 0.0)) for f in FINGER_NAMES_5]
+            left_touch = [float(tf.get(f"left_{f}_touch", 0.0)) for f in FINGER_NAMES]
+            right_touch = [float(tf.get(f"right_{f}_touch", 0.0)) for f in FINGER_NAMES]
             return {
                 "mode": "sim",
                 "touch_unit": "N",
@@ -175,7 +175,7 @@ class UnifiedHandClient:
         active_fingers = [0, 1] if style == "pinch" else [0, 1, 2, 3, 4]
         touch_to_motor = {0: 0, 1: 2, 2: 3, 3: 4, 4: 5}
         locked = {f_idx: False for f_idx in active_fingers}
-        contacted = {FINGER_NAMES_5[f_idx]: False for f_idx in active_fingers}
+        contacted = {FINGER_NAMES[f_idx]: False for f_idx in active_fingers}
 
         max_steps = max(4, int((max_close_1000 - 40) / max(step_1000, 15)) + 3)
         thumb_cap = 500 if self.mode == "real" else 800
@@ -186,7 +186,7 @@ class UnifiedHandClient:
             for f_idx in active_fingers:
                 if not locked[f_idx] and forces[f_idx] >= force_thresh:
                     locked[f_idx] = True
-                    contacted[FINGER_NAMES_5[f_idx]] = True
+                    contacted[FINGER_NAMES[f_idx]] = True
                     m_ch = touch_to_motor[f_idx]
                     cap = thumb_cap if m_ch == 0 else max_close_1000
                     cur[m_ch] = min(cap, cur[m_ch] + extra_squeeze_1000)

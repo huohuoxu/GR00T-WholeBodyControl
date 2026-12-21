@@ -14,7 +14,7 @@
 | 控制自由度 / 模块 | 本地 MuJoCo 仿真 (`sim`) | G1 EDU U8 实机联调 (`real`) | 说明 |
 | :--- | :--- | :--- | :--- |
 | **全身 29 关节**<br>（双腿 12 + 腰 3 + 双臂 14） | `gear_sonic_deploy` C++<br>（CycloneDDS `lo`） | `gear_sonic_deploy` C++<br>（CycloneDDS `<实机网卡>`） | **100% 原生 SONIC 控制**，`rt/lowcmd` & `rt/lowstate` |
-| **灵巧手 12 主动关节 + 10 指尖触觉**<br>（单手 6 主动驱 11 关节 + 5 触觉垫） | MuJoCo 内置 `Revo2HandZmqBridge`<br>（ZMQ `tcp://127.0.0.1:5560`） | 子模块 `ros2_stark_ws` 节点<br>（腕部双 RS-485 `/dev/ttyUSB0,1`） | 上层统一调用 `g1_edu_u8.revo2_hand.Revo2HandController(backend="sim"\|"real")` |
+| **灵巧手 12 主动关节 + 10 指尖触觉**<br>（单手 6 主动驱 11 关节 + 5 触觉垫） | MuJoCo 内置 `Revo2HandZmqBridge`<br>（ZMQ `tcp://127.0.0.1:5560`） | Orin NX `:8765` HTTP 服务或子模块 `ros2_stark_ws` 节点<br>（腕部双 RS-485 `/dev/ttyUSB0,1`） | 上层统一调用 `g1_edu_u8.revo2_hand.Revo2HandController(backend="sim"\|"orin"\|"real")` 或 `UnifiedHandClient` |
 
 ### 灵巧手 6 通道标准顺序（仿真与实机 Stark SDK 100% 对齐）
 | 通道索引 | 名称 | 对应 URDF 关节 | 弧度范围 (`rad`) | 实机 Stark 千分比 (`uint16`) | 欠驱动联动远端指节 |
@@ -34,7 +34,7 @@
 
 ```bash
 # 1. 克隆仓库并拉取主库 Git LFS 机身网格
-git clone --recurse-submodules -b feat/g1-edu-u8-pico4-ultra-revo2-touch https://github.com/huohuoxu/GR00T-WholeBodyControl.git
+git clone --recurse-submodules https://github.com/huohuoxu/GR00T-WholeBodyControl.git
 cd GR00T-WholeBodyControl
 git lfs pull
 

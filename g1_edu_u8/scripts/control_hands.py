@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Unified Sim / Real CLI controller and tactile monitor for BrainCo Revo2 5-finger hands.
 
-Supports both MuJoCo simulation (`--backend sim`) and real G1 EDU U8 dual RS-485 hardware
-(`--backend real` via `ros2_stark_ws`) with identical 6-DOF channel ordering:
+Supports MuJoCo simulation (`--backend sim`), G1 Orin NX onboard HTTP server (`--backend orin`),
+and PC ROS2 dual RS-485 hardware (`--backend real` via `ros2_stark_ws`) with identical 6-DOF channel ordering:
   [0] thumb_flex : 拇指屈伸 (0 ~ 1.04720 rad <-> 0 ~ 1000)
   [1] thumb_aux  : 拇指外展 (0 ~ 1.55334 rad <-> 0 ~ 1000)
   [2] index      : 食指屈伸 (0 ~ 1.41000 rad <-> 0 ~ 1000)
@@ -78,7 +78,7 @@ def run_demo(ctrl: Revo2HandController):
         pose = np.zeros(6)
         if idx == 0:
             pose[1] = 0.90  # thumb_aux (外展)
-            pose[0] = 0.95  # thumb_flex (屈伸)
+            pose[0] = 0.50  # thumb_flex (屈伸, 实机硬件安全上限 <= 500)
         else:
             pose[idx] = 1.35
         ctrl.smooth_move_rad(pose, pose, duration=0.35)
@@ -163,12 +163,14 @@ def main():
     parser = argparse.ArgumentParser(description="Unified Sim/Real BrainCo Revo2 Hand Controller")
     parser.add_argument(
         "--backend",
-        choices=["sim", "real"],
+        choices=["sim", "orin", "real"],
         default="sim",
-        help="Control backend: 'sim' (MuJoCo ZMQ) or 'real' (ROS2 Stark RS-485)",
+        help="Control backend: 'sim' (MuJoCo ZMQ), 'orin' (G1 Orin HTTP :8765), or 'real' (PC ROS2 Stark RS-485)",
     )
     parser.add_argument("--host", default="127.0.0.1", help="Sim ZMQ host (default: 127.0.0.1)")
     parser.add_argument("--port", type=int, default=5560, help="Sim ZMQ port (default: 5560)")
+    parser.add_argument("--orin-host", default="192.168.123.164", help="G1 Orin HTTP host (default: 192.168.123.164)")
+    parser.add_argument("--orin-port", type=int, default=8765, help="G1 Orin HTTP port (default: 8765)")
     parser.add_argument(
         "--mode",
         choices=["demo", "interactive"],
@@ -184,7 +186,13 @@ def main():
     args = parser.parse_args()
 
     try:
-        ctrl = Revo2HandController(backend=args.backend, host=args.host, port=args.port)
+        ctrl = Revo2HandController(
+            backend=args.backend,
+            host=args.host,
+            port=args.port,
+            orin_host=args.orin_host,
+            orin_port=args.orin_port,
+        )
     except RuntimeError as exc:
         print(f"错误: {exc}", file=sys.stderr)
         sys.exit(1)

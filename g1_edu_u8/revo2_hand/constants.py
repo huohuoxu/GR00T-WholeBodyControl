@@ -23,12 +23,13 @@ UPPER_LIMITS_RAD = np.array([1.04720, 1.55334, 1.41, 1.41, 1.41, 1.41], dtype=np
 
 # Standard hand gestures in Stark-aligned 6-DOF order:
 # [thumb_flex, thumb_aux(abduct), index, middle, ring, pinky] (radians)
+# Note: thumb_flex is kept <= 0.5236 rad (Stark <= 500) for real Revo2 hardware safety.
 PRESET_POSES_RAD: Dict[str, np.ndarray] = {
     "open":  np.array([0.00, 0.00, 0.00, 0.00, 0.00, 0.00], dtype=np.float64),
-    "pinch": np.array([0.65, 1.25, 0.85, 0.00, 0.00, 0.00], dtype=np.float64),
-    "ok":    np.array([0.65, 1.25, 0.85, 0.15, 0.10, 0.05], dtype=np.float64),
-    "point": np.array([0.70, 0.85, 0.00, 1.25, 1.25, 1.25], dtype=np.float64),
-    "fist":  np.array([0.88, 0.65, 1.28, 1.28, 1.28, 1.28], dtype=np.float64),
+    "pinch": np.array([0.48, 1.01, 0.88, 0.00, 0.00, 0.00], dtype=np.float64),
+    "ok":    np.array([0.48, 1.01, 0.88, 0.15, 0.10, 0.05], dtype=np.float64),
+    "point": np.array([0.50, 0.85, 0.00, 1.25, 1.25, 1.25], dtype=np.float64),
+    "fist":  np.array([0.52, 0.99, 1.20, 1.20, 1.20, 1.20], dtype=np.float64),
 }
 
 
