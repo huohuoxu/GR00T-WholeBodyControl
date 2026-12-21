@@ -5,12 +5,11 @@ HAND_TYPE: "revo2"
 REVO2_ZMQ_PORT: 5560
 
 # Cameras published when --enable-offscreen --enable-image-publish are passed
-# Stream roles match Gemini 335 + Abham HHW001 (left) / HHW002 (right).
-# The simulated head retains its own 640x480 geometry, not the physical camera calibration.
+# Stream roles match Orbbec Gemini 335 (848x480 16:9 on 35-deg mount) + Abham HHW001 (left) / HHW002 (right).
 CAMERA_CONFIGS:
   ego_view:
     height: 480
-    width: 640
+    width: 848
     mjcf_name: "head_camera"
   left_wrist:
     height: 480
