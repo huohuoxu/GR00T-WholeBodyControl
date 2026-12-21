@@ -22,7 +22,7 @@ Orin NX（默认 `192.168.123.164:8765`）同时提供 **Gemini 335 头部 RGB-D
 ## Orin 环境与相机接线
 
 - **头部**：接一台 Gemini 335（USB 3，`2bc5:0800`）。SDK 通过 V4L2 获取 YUYV 和 Y16，默认均为 `848×480@30fps`。按 VID/PID 精确选机，不依赖头部软链或固定的 `/dev/videoN`，不切换宇树视频服务。找不到或有多台匹配时会重试，不会改用其他头摄。
-- **双腕**：Abham UVC（`1c45:6200`），左 `HHW001` → `/dev/g1_cam_left_wrist`，右 `HHW002` → `/dev/g1_cam_right_wrist`。优先使用软链，备用路径为对应的 `/dev/v4l/by-id/`。请求 MJPG `640×480@30fps`，实际帧率随曝光变化。
+- **双腕**：Abham UVC（`1c45:6200`），左 `HHW001` → `/dev/g1_cam_left_wrist`，右 `HHW002` → `/dev/g1_cam_right_wrist`。优先使用软链，备用路径为对应的 `/dev/v4l/by-id/`。硬件规格为 MJPG `640×480@30fps`；默认锁定恒定 30 fps（关闭 `V4L2_CID_EXPOSURE_AUTO_PRIORITY` 动态降帧并启用双缓冲采集与室内增益补偿；如需极暗环境允许降帧可传 `--wrist-dynamic-fps`）。
 - **双手**：沿用 `/home/unitree/g1-bringup/brainco-hand-sdk/python`（`bc_stark_sdk 2.0.9`，Revo2Touch 固件 `1.0.22.U`）。CH343 双串口 `1a86:55ec`，左 `0x7E`、右 `0x7F`，`460800` baud。6-DOF 位置范围 `[0..1000]`，`thumb_flex <= 500`。
 
 在 **Orin** 上检查现有 `g1-sdk311`，无需再建相机环境。实测组合为 aarch64、Python 3.11、NumPy 1.26.4、OpenCV 4.11.0.86、`pyorbbecsdk2==2.1.3`。安装包名带 `2`，导入名不带。

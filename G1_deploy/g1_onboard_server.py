@@ -1610,6 +1610,7 @@ class OnboardCameraHub:
         auto_release_videohub: bool = True,
         head_width: int = 848,
         head_height: int = 480,
+        wrist_dynamic_fps: bool = False,
     ) -> None:
         self._lock = threading.Lock()
         self._head_cond = threading.Condition(self._lock)
@@ -1618,6 +1619,7 @@ class OnboardCameraHub:
         self._running = True
         self._head_rgb_only = bool(head_rgb_only)
         self._enable_depth = bool(enable_depth) and not self._head_rgb_only
+        self._wrist_dynamic_fps = bool(wrist_dynamic_fps)
         # Retain the old DDS/videohub arguments for existing launchers; never switch robot services.
         self._stop = threading.Event()
         self._head_req_w = int(head_width)
@@ -1640,6 +1642,8 @@ class OnboardCameraHub:
         self._head_last_mono = 0.0
         self._head_K: Optional[np.ndarray] = None
         self._wrist_tags: Dict[str, str] = {"left_wrist": "", "right_wrist": ""}
+        self._wrist_fps: Dict[str, float] = {"left_wrist": 0.0, "right_wrist": 0.0}
+        self._wrist_prev_mono: Dict[str, float] = {"left_wrist": 0.0, "right_wrist": 0.0}
 
         self._head_thread = threading.Thread(target=self._head_rgb_loop, name="Gemini335", daemon=True)
         self._head_thread.start()
@@ -1652,8 +1656,15 @@ class OnboardCameraHub:
             ).start()
 
     def _update_wrist_frame(self, key: str, frame: np.ndarray) -> None:
+        now_m = time.monotonic()
         cond = self._left_cond if key == "left_wrist" else self._right_cond
         with cond:
+            prev_m = self._wrist_prev_mono[key]
+            if prev_m > 0.0:
+                inst = 1.0 / max(now_m - prev_m, 1e-4)
+                old_fps = self._wrist_fps[key]
+                self._wrist_fps[key] = inst if old_fps <= 0.0 else (0.85 * old_fps + 0.15 * inst)
+            self._wrist_prev_mono[key] = now_m
             if key == "left_wrist":
                 self._left_bgr = frame
                 self._left_seq += 1
@@ -1698,7 +1709,8 @@ class OnboardCameraHub:
             )
             if src is None:
                 return seq, None
-            frame = src.copy()
+            # Capture loops allocate a fresh immutable ndarray per frame; grab O(1) reference under lock.
+            frame = src
 
         if resize_wh is not None and (frame.shape[1] != resize_wh[0] or frame.shape[0] != resize_wh[1]):
             frame = cv2.resize(frame, resize_wh, interpolation=cv2.INTER_AREA)
@@ -1711,48 +1723,86 @@ class OnboardCameraHub:
         return self.get_camera_jpeg("head_rgb", quality=quality, after_seq=after_seq, timeout=timeout)
 
     @staticmethod
-    def _kick_uvc_auto_exposure(real_dev: str, key: str, reason: str = "init") -> None:
-        """Ensure Sonix/Abham (1c45:6200) UVC camera is in TRUE Auto Mode (menu=0; fallback 3).
+    def _kick_uvc_auto_exposure(
+        real_dev: str,
+        key: str,
+        reason: str = "init",
+        dynamic_fps: bool = False,
+    ) -> None:
+        """Ensure Sonix/Abham (1c45:6200) UVC camera is in TRUE Auto Mode (menu=0; fallback 3)
+        with constant 30 FPS framerate (`EXPOSURE_AUTO_PRIORITY = 0`) unless `dynamic_fps` is requested.
 
         Note: Abham 1c45:6200 uses V4L2_CID_EXPOSURE_AUTO menu:
           0 = Auto Mode (default), 1 = Manual Mode, 2 = Shutter Priority Mode (3 is EINVAL!).
-        Toggling 2 -> 0 wakes stuck auto-exposure WITHOUT ever stranding the camera in Manual Mode (1).
+        Previously, setting `V4L2_CID_GAIN = 0` + `V4L2_CID_EXPOSURE_AUTO_PRIORITY = 1` forced the
+        Sonix ISP to halve sensor framerate to ~14-15 FPS (66.7ms shutter) indoors instead of using gain.
         """
+        VIDIOC_QUERYCTRL = 0xC0445624
         VIDIOC_S_CTRL = 0xC008561C
         V4L2_CID_EXPOSURE_AUTO = 0x009A0901          # Abham: 0=Auto, 1=Manual, 2=ShutterPriority; standard UVC: 3=AperturePriority
-        V4L2_CID_EXPOSURE_AUTO_PRIORITY = 0x009A0903 # 1=allow dynamic framerate in low light
+        V4L2_CID_EXPOSURE_AUTO_PRIORITY = 0x009A0903 # 0=lock constant 30fps, 1=allow 15fps drop in low light
         V4L2_CID_BRIGHTNESS = 0x00980900
+        V4L2_CID_AUTOGAIN = 0x00980912
         V4L2_CID_GAIN = 0x00980913
+        is_dark_kick = reason.startswith("dark_")
+        prio_val = 1 if (dynamic_fps or is_dark_kick) else 0
         applied = 0
+
+        def _query_ctrl(fd_num: int, cid: int) -> Optional[tuple[int, int, int, int]]:
+            qbuf = bytearray(struct.pack("=II32s5i2I", cid, 0, b"", 0, 0, 0, 0, 0, 0, 0))
+            try:
+                fcntl.ioctl(fd_num, VIDIOC_QUERYCTRL, qbuf)
+                _, _, _, c_min, c_max, _, c_def, c_flags, _, _ = struct.unpack("=II32s5i2I", qbuf)
+                if (c_flags & 0x05) == 0:  # neither DISABLED nor READ_ONLY
+                    return int(c_min), int(c_max), int(c_def), int(c_flags)
+            except OSError:
+                pass
+            return None
+
+        def _set_ctrl(fd_num: int, cid: int, val: int) -> bool:
+            nonlocal applied
+            try:
+                fcntl.ioctl(fd_num, VIDIOC_S_CTRL, bytearray(struct.pack("=Ii", cid, int(val))))
+                applied += 1
+                return True
+            except OSError:
+                return False
+
         try:
             fd = os.open(real_dev, os.O_RDWR | os.O_NONBLOCK)
             try:
-                # Reset brightness/gain to clean defaults & wake auto-exposure via ShutterPriority(2) -> Auto(0)
-                for cid, val in [
-                    (V4L2_CID_BRIGHTNESS, 0),
-                    (V4L2_CID_GAIN, 0),
-                    (V4L2_CID_EXPOSURE_AUTO_PRIORITY, 1),
-                    (V4L2_CID_EXPOSURE_AUTO, 2),
-                ]:
-                    try:
-                        fcntl.ioctl(fd, VIDIOC_S_CTRL, bytearray(struct.pack("=Ii", cid, val)))
-                        applied += 1
-                    except OSError:
-                        pass
-                # Prefer Auto Mode (0 for Abham 1c45:6200), fallback to Aperture Priority Auto (3) on standard UVC
+                # 1. Restore hardware default brightness (rather than assuming 0 for 0..255 ranges)
+                b_info = _query_ctrl(fd, V4L2_CID_BRIGHTNESS)
+                _set_ctrl(fd, V4L2_CID_BRIGHTNESS, b_info[2] if b_info is not None else 0)
+
+                # 2. Enable auto-gain if available; otherwise apply clean indoor gain (~25% range, or 50%
+                #    on pitch-dark recovery) so 33.3ms (30 FPS) shutter never starves for indoor light.
+                _set_ctrl(fd, V4L2_CID_AUTOGAIN, 1)
+                g_info = _query_ctrl(fd, V4L2_CID_GAIN)
+                if g_info is not None and g_info[1] > g_info[0]:
+                    g_min, g_max, g_def, _ = g_info
+                    frac = 2 if is_dark_kick else 4
+                    target_gain = min(g_max, max(g_def, g_min + max(1, (g_max - g_min) // frac)))
+                    _set_ctrl(fd, V4L2_CID_GAIN, target_gain)
+
+                # 3. Wake stuck Sonix auto-exposure via ShutterPriority(2) -> Auto(0 / fallback 3)
+                _set_ctrl(fd, V4L2_CID_EXPOSURE_AUTO, 2)
                 for auto_val in (0, 3):
-                    try:
-                        fcntl.ioctl(fd, VIDIOC_S_CTRL, bytearray(struct.pack("=Ii", V4L2_CID_EXPOSURE_AUTO, auto_val)))
-                        applied += 1
+                    if _set_ctrl(fd, V4L2_CID_EXPOSURE_AUTO, auto_val):
                         break
-                    except OSError:
-                        pass
+
+                # 4. Set EXPOSURE_AUTO_PRIORITY *after* EXPOSURE_AUTO so firmware cannot reset it back to 1
+                _set_ctrl(fd, V4L2_CID_EXPOSURE_AUTO_PRIORITY, prio_val)
             finally:
                 os.close(fd)
         except OSError as exc:
             print(f"[Onboard Camera] {key} ({real_dev}) V4L2 ioctl open failed: {exc}", flush=True)
             return
-        print(f"[Onboard Camera] {key} ({real_dev}) V4L2 auto-exposure set Auto(0/3) ({reason}, applied={applied})", flush=True)
+        print(
+            f"[Onboard Camera] {key} ({real_dev}) V4L2 AE=Auto(0/3) dynamic_fps={prio_val} "
+            f"({reason}, applied={applied})",
+            flush=True,
+        )
 
     def _uvc_loop(self, dev_candidates: tuple[str, ...], key: str) -> None:
         last_busy_log = 0.0
@@ -1780,14 +1830,30 @@ class OnboardCameraHub:
                 if not cap.isOpened():
                     time.sleep(1.0)
                     continue
-                cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
+                fourcc_mjpg = cv2.VideoWriter_fourcc(*"MJPG")
+                cap.set(cv2.CAP_PROP_FOURCC, fourcc_mjpg)
                 cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
                 cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
+                cap.set(cv2.CAP_PROP_FOURCC, fourcc_mjpg)
                 cap.set(cv2.CAP_PROP_FPS, 30)
-                cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
-                self._kick_uvc_auto_exposure(real_dev, key, reason="open")
-                self._wrist_tags[key] = f"uvc:{real_dev}:640x480@30fps"
-                print(f"[Onboard Camera] Opened {key} UVC ({real_dev} 640x480 MJPG)", flush=True)
+                # Double-buffer V4L2 mmap queue (2 instead of 1) so uvcvideo always has a queued DMA
+                # buffer while userspace decodes the previous MJPG frame (prevents 30->15fps frame drops
+                # with zero extra latency since _uvc_loop drains cap.read() continuously without sleep).
+                cap.set(cv2.CAP_PROP_BUFFERSIZE, 2)
+                self._kick_uvc_auto_exposure(
+                    real_dev, key, reason="open", dynamic_fps=self._wrist_dynamic_fps
+                )
+                got_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 640)
+                got_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 480)
+                got_fps = int(round(cap.get(cv2.CAP_PROP_FPS) or 30))
+                fc_int = int(cap.get(cv2.CAP_PROP_FOURCC) or 0)
+                fc_str = "".join(chr((fc_int >> (8 * i)) & 0xFF) for i in range(4)).strip() or "MJPG"
+                self._wrist_tags[key] = f"uvc:{real_dev}:{got_w}x{got_h}@{got_fps}fps"
+                print(
+                    f"[Onboard Camera] Opened {key} UVC ({real_dev} {got_w}x{got_h} fourcc={fc_str} "
+                    f"fps={got_fps} dynamic_fps={int(self._wrist_dynamic_fps)})",
+                    flush=True,
+                )
 
                 last_frame_mono = [time.monotonic()]
                 cap_done = threading.Event()
@@ -1822,7 +1888,12 @@ class OnboardCameraHub:
                                     dark_since = now_m
                                 elif (now_m - dark_since >= 3.0) and (now_m - last_ae_kick >= 15.0):
                                     last_ae_kick = now_m
-                                    self._kick_uvc_auto_exposure(real_dev, key, reason=f"dark_mean={luma:.1f}")
+                                    self._kick_uvc_auto_exposure(
+                                        real_dev,
+                                        key,
+                                        reason=f"dark_mean={luma:.1f}",
+                                        dynamic_fps=self._wrist_dynamic_fps,
+                                    )
                             else:
                                 dark_since = 0.0
                         self._update_wrist_frame(key, frame)
@@ -1940,11 +2011,15 @@ class OnboardCameraHub:
         with self._lock:
             now = time.time()
             fresh = self._fresh_head()
+            lw_fresh = self._left_bgr is not None and (now - self._ts["left_wrist"]) < 2.0
+            rw_fresh = self._right_bgr is not None and (now - self._ts["right_wrist"]) < 2.0
             return {
                 **self._head_metadata(fresh),
                 "head_stream_tag": self._head_stream_tag,
                 "left_wrist_tag": self._wrist_tags["left_wrist"],
                 "right_wrist_tag": self._wrist_tags["right_wrist"],
+                "left_wrist_fps": round(self._wrist_fps["left_wrist"], 2) if lw_fresh else 0.0,
+                "right_wrist_fps": round(self._wrist_fps["right_wrist"], 2) if rw_fresh else 0.0,
                 "head_rgb_ready": fresh,
                 "head_depth_ready": fresh and self._head_depth_mm is not None,
                 "left_wrist_ready": self._left_bgr is not None,
@@ -1959,8 +2034,8 @@ class OnboardCameraHub:
             fresh = self._fresh_head()
             metadata = self._head_metadata(fresh)
             ego = self._head_bgr if fresh else None
-            lw = None if self._left_bgr is None else self._left_bgr.copy()
-            rw = None if self._right_bgr is None else self._right_bgr.copy()
+            lw = self._left_bgr
+            rw = self._right_bgr
             dep = self._head_depth_mm if fresh else None
         return {
             **metadata,
@@ -2010,6 +2085,11 @@ def main() -> None:
         default=480,
         help="Gemini 335 RGB and aligned depth height at 30 fps (default 480)",
     )
+    parser.add_argument(
+        "--wrist-dynamic-fps",
+        action="store_true",
+        help="Allow Abham UVC wrist cameras to drop below 30 fps in low light (default: lock constant 30 fps)",
+    )
     args = parser.parse_args()
 
     hands = Revo2HardwareWorker()
@@ -2023,6 +2103,7 @@ def main() -> None:
             auto_release_videohub=False,
             head_width=args.head_width,
             head_height=args.head_height,
+            wrist_dynamic_fps=args.wrist_dynamic_fps,
         )
 
     class Handler(BaseHTTPRequestHandler):
@@ -2064,15 +2145,18 @@ def main() -> None:
             self.send_header("Connection", "close")
             self.end_headers()
             last_seq = -1
+            missed = 0
             try:
                 while True:
                     seq, jpg = cams.get_camera_jpeg(
                         cam_key, quality=quality, after_seq=last_seq, timeout=1.5, resize_wh=resize_wh
                     )
                     if jpg is None:
-                        if cam_key == "head_rgb":
-                            return  # Close stalled streams; PICO reconnects without replaying a frozen frame.
+                        missed += 1
+                        if cam_key == "head_rgb" or missed >= 3:
+                            return  # Close stalled streams; client reconnects cleanly without leaking handler threads.
                         continue
+                    missed = 0
                     last_seq = seq
                     header = (
                         b"--frame\r\n"
