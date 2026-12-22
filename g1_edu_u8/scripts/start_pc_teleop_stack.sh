@@ -27,6 +27,7 @@ ENABLE_FPV=1
 FPV_SOURCE="auto"
 FPV_STEREO="sbs"
 FPV_LAYOUT="auto"
+FPV_BITRATE="${G1_FPV_BITRATE:-3500000}"
 WRIST_SCALE="0.25"
 ROTATE_LEFT="180"
 ROTATE_RIGHT="180"
@@ -57,6 +58,7 @@ while [ $# -gt 0 ]; do
         --fpv-source) FPV_SOURCE="$2"; shift 2 ;;
         --stereo) FPV_STEREO="$2"; shift 2 ;;
         --layout) FPV_LAYOUT="$2"; shift 2 ;;
+        --fpv-bitrate) FPV_BITRATE="$2"; shift 2 ;;
         --wrist-scale) WRIST_SCALE="$2"; shift 2 ;;
         --rotate-left) ROTATE_LEFT="$2"; shift 2 ;;
         --rotate-right) ROTATE_RIGHT="$2"; shift 2 ;;
@@ -96,7 +98,7 @@ elif [ "$MODE" = "real" ] && [ "$FPV_SOURCE" = "auto" ]; then
     FPV_SOURCE="orin"
 fi
 
-# 自动激活 Miniconda/Anaconda sonic 环境（临时关闭 -u 以兼容 conda CUDA 激活脚本）
+# 自动激活 Miniconda/Anaconda sonic 环境；若本机无 sonic 环境则回退仓库内 .venv_teleop / .venv_sim
 CONDA_ENV_NAME="${SONIC_CONDA_ENV:-sonic}"
 CONDA_SH=""
 for cand in "${CONDA_SH_OVERRIDE:-}" "$HOME/miniconda3/etc/profile.d/conda.sh" "$HOME/anaconda3/etc/profile.d/conda.sh"; do
@@ -105,15 +107,36 @@ for cand in "${CONDA_SH_OVERRIDE:-}" "$HOME/miniconda3/etc/profile.d/conda.sh" "
         break
     fi
 done
+ENV_ACTIVATED=0
 if [ -n "$CONDA_SH" ]; then
     set +u
     # shellcheck disable=SC1090
     source "$CONDA_SH"
-    conda activate "$CONDA_ENV_NAME"
+    if conda activate "$CONDA_ENV_NAME" >/dev/null 2>&1; then
+        ENV_ACTIVATED=1
+    fi
     set -u
 fi
-NET_IFACE="${NET_IFACE:-${G1_NET_IFACE:-enp46s0}}"
-WIFI_IFACE="${WIFI_IFACE:-${G1_WIFI_IFACE:-wlp0s20f3}}"
+if [ "$ENV_ACTIVATED" -eq 0 ]; then
+    for vcand in "$REPO_ROOT/.venv_teleop/bin/activate" "$REPO_ROOT/.venv_sim/bin/activate"; do
+        if [ -f "$vcand" ]; then
+            set +u
+            # shellcheck disable=SC1090
+            source "$vcand"
+            set -u
+            ENV_ACTIVATED=1
+            break
+        fi
+    done
+fi
+if [ -z "$NET_IFACE" ]; then
+    AUTO_NET=$(ip -4 -o addr show 2>/dev/null | awk '$4 ~ /^192\.168\.123\./ {print $2; exit}' || true)
+    NET_IFACE="${AUTO_NET:-${G1_NET_IFACE:-enp46s0}}"
+fi
+if [ -z "$WIFI_IFACE" ]; then
+    AUTO_WIFI=$(ip -4 -o addr show scope global 2>/dev/null | awk '$2 ~ /^wl/ {print $2; exit}' || true)
+    WIFI_IFACE="${AUTO_WIFI:-${G1_WIFI_IFACE:-wlp0s20f3}}"
+fi
 cd "$REPO_ROOT"
 
 # 彩色前缀工具（将各进程日志写入独立文件并汇聚到主终端）
@@ -234,6 +257,7 @@ if [ "$ENABLE_FPV" -eq 1 ]; then
         --source "$FPV_SOURCE"
         --stereo "$FPV_STEREO"
         --layout "$FPV_LAYOUT"
+        --bitrate "$FPV_BITRATE"
         --wrist-scale "$WRIST_SCALE"
         --rotate-left "$ROTATE_LEFT"
         --rotate-right "$ROTATE_RIGHT"

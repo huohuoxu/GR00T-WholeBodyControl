@@ -1,0 +1,686 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>G1 EDU U8 真机遥操 VLA 数据采集控制台</title>
+<style>
+  :root {
+    --bg: #0d1117;
+    --panel: #161b22;
+    --panel-2: #1c222b;
+    --border: #30363d;
+    --text: #e6edf3;
+    --muted: #8b949e;
+    --green: #2ea043;
+    --green-soft: rgba(46, 160, 67, 0.16);
+    --red: #f85149;
+    --red-soft: rgba(248, 81, 73, 0.18);
+    --amber: #d29922;
+    --amber-soft: rgba(210, 153, 34, 0.16);
+    --blue: #2f81f7;
+    --blue-soft: rgba(47, 129, 247, 0.16);
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+    font-size: 14px;
+    line-height: 1.45;
+  }
+  .wrap { max-width: 1580px; margin: 0 auto; padding: 14px 18px 28px; }
+  .topbar {
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+    gap: 10px; padding: 12px 16px; background: var(--panel);
+    border: 1px solid var(--border); border-radius: 10px; margin-bottom: 12px;
+  }
+  .title { font-size: 18px; font-weight: 700; display: flex; align-items: center; gap: 10px; }
+  .badge {
+    display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px;
+    border-radius: 999px; font-size: 12px; font-weight: 600; border: 1px solid var(--border);
+    background: var(--panel-2);
+  }
+  .badge.ok { border-color: var(--green); background: var(--green-soft); color: #7ee787; }
+  .badge.warn { border-color: var(--amber); background: var(--amber-soft); color: #f2cc60; }
+  .badge.err { border-color: var(--red); background: var(--red-soft); color: #ff7b72; }
+  .badge.rec { border-color: var(--red); background: var(--red); color: #fff; animation: pulse 1.1s infinite; }
+  @keyframes pulse { 0%,100% { opacity: 1; } 50% { opacity: 0.55; } }
+  .health-strip { display: flex; flex-wrap: wrap; gap: 8px; }
+
+  .grid-main { display: grid; grid-template-columns: 1.85fr 1fr; gap: 12px; }
+  @media (max-width: 1180px) { .grid-main { grid-template-columns: 1fr; } }
+
+  .card {
+    background: var(--panel); border: 1px solid var(--border); border-radius: 10px;
+    padding: 12px 14px; margin-bottom: 12px;
+  }
+  .card.recording-frame { border-color: var(--red); box-shadow: 0 0 0 2px rgba(248, 81, 73, 0.32); }
+  .card-hd {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    margin-bottom: 10px; font-weight: 700; font-size: 14px;
+  }
+  .cams-layout { display: grid; grid-template-columns: 1.45fr 1fr; gap: 10px; }
+  .wrists-col { display: grid; grid-template-rows: 1fr 1fr; gap: 10px; }
+  .cam-box {
+    position: relative; background: #000; border: 1px solid var(--border);
+    border-radius: 8px; overflow: hidden; display: flex; align-items: center; justify-content: center;
+  }
+  .cam-box.head { aspect-ratio: 16 / 9; min-height: 330px; }
+  .cam-box.wrist { aspect-ratio: 4 / 3; min-height: 160px; }
+  .cam-box img { width: 100%; height: 100%; object-fit: contain; display: block; transition: transform 0.15s; }
+  .cam-box.rot180 img { transform: rotate(180deg); }
+  .cam-label {
+    position: absolute; top: 8px; left: 8px; background: rgba(13,17,23,0.78);
+    padding: 3px 8px; border-radius: 6px; font-size: 12px; font-weight: 600;
+    border: 1px solid rgba(255,255,255,0.14);
+  }
+  .cam-fps {
+    position: absolute; top: 8px; right: 8px; background: rgba(13,17,23,0.78);
+    padding: 3px 8px; border-radius: 6px; font-size: 12px; font-family: monospace;
+  }
+  .pad-guide {
+    position: absolute; inset: 0; pointer-events: none; display: none;
+    border: 2px dashed rgba(47, 129, 247, 0.85);
+  }
+  .show-guide .pad-guide { display: block; }
+
+  .controls-bar {
+    display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; margin-top: 10px;
+  }
+  button {
+    cursor: pointer; border: 1px solid var(--border); border-radius: 8px;
+    padding: 10px 12px; font-size: 14px; font-weight: 700; color: var(--text);
+    background: var(--panel-2); transition: all 0.12s;
+  }
+  button:hover:not(:disabled) { filter: brightness(1.12); }
+  button:disabled { opacity: 0.42; cursor: not-allowed; }
+  .btn-start { background: #1f6feb; border-color: #388bfd; }
+  .btn-stop { background: #da3633; border-color: #f85149; }
+  .btn-ingest { background: #238636; border-color: #2ea043; }
+  .btn-discard { background: #30363d; border-color: #6e7681; }
+  .btn-sm { padding: 6px 10px; font-size: 12px; font-weight: 600; }
+
+  .form-row { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-bottom: 8px; }
+  .form-row-1 { margin-bottom: 8px; }
+  label.fld { display: block; font-size: 12px; color: var(--muted); margin-bottom: 3px; }
+  input[type="text"], input[type="password"], select {
+    width: 100%; padding: 7px 9px; border-radius: 6px; border: 1px solid var(--border);
+    background: #0d1117; color: var(--text); font-size: 13px; font-family: ui-monospace, SFMono-Regular, monospace;
+  }
+  input[type="text"].prose { font-family: inherit; }
+  .path-banner {
+    background: #0d1117; border: 1px solid var(--blue); border-radius: 8px;
+    padding: 8px 10px; margin-bottom: 10px; font-family: ui-monospace, monospace; font-size: 12px;
+    word-break: break-all;
+  }
+  .path-banner .sub { color: var(--muted); margin-top: 4px; }
+
+  .review-box {
+    border: 1px solid var(--green); background: rgba(46, 160, 67, 0.08);
+    border-radius: 8px; padding: 10px 12px; margin-top: 10px; display: none;
+  }
+  .review-box.visible { display: block; }
+  .review-box.has-err { border-color: var(--red); background: var(--red-soft); }
+  .thumbs { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-top: 8px; }
+  .thumbs img { width: 100%; border-radius: 6px; border: 1px solid var(--border); display: block; }
+  .thumbs .cap { font-size: 11px; color: var(--muted); text-align: center; margin-top: 2px; }
+
+  .kv-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; margin-top: 6px; }
+  .kv { background: #0d1117; border: 1px solid var(--border); border-radius: 6px; padding: 6px 8px; }
+  .kv .k { font-size: 11px; color: var(--muted); }
+  .kv .v { font-size: 14px; font-weight: 700; font-family: monospace; }
+
+  table { width: 100%; border-collapse: collapse; font-size: 12px; }
+  th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--border); }
+  th { color: var(--muted); font-weight: 600; }
+  .mono { font-family: ui-monospace, SFMono-Regular, monospace; }
+  .toast {
+    position: fixed; bottom: 18px; right: 18px; z-index: 999;
+    padding: 10px 14px; border-radius: 8px; background: #1f2937;
+    border: 1px solid var(--blue); color: #fff; font-weight: 600;
+    box-shadow: 0 8px 24px rgba(0,0,0,0.45); display: none; max-width: 460px;
+  }
+  .toast.show { display: block; }
+  .hint { font-size: 12px; color: var(--muted); }
+  .toggle-row { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; font-size: 12px; }
+  .toggle-row label { display: inline-flex; align-items: center; gap: 5px; cursor: pointer; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="topbar">
+    <div class="title">
+      <span>G1 EDU U8 + Revo2 真机遥操 VLA 数据采集控制台</span>
+      <span id="stateBadge" class="badge">待命 IDLE</span>
+    </div>
+    <div class="health-strip">
+      <span id="pillSonic" class="badge">SONIC :5557 --</span>
+      <span id="pillCams" class="badge">Orin 三摄 --</span>
+      <span id="pillHand" class="badge">Revo2 灵巧手 --</span>
+      <span id="pillRemote" class="badge">.150 未检测</span>
+    </div>
+  </div>
+
+  <div class="grid-main">
+    <!-- Left Column: Live 3 Cameras + Primary Recording Controls + Review -->
+    <div>
+      <div id="camCard" class="card">
+        <div class="card-hd">
+          <span>实时三摄监控（左：头部主视角 | 右：左右腕掌内相机）</span>
+          <div class="toggle-row">
+            <label><input type="checkbox" id="chkRotWrist" /> 仅预览旋转双腕 180°</label>
+            <label><input type="checkbox" id="chkPadGuide" /> 显示 224×224 视野框</label>
+            <span class="badge ok">入库固定 0° 原始方向（五指在上朝下，与 OpenHLM 对齐）</span>
+          </div>
+        </div>
+
+        <div id="camsContainer" class="cams-layout">
+          <div class="cam-box head">
+            <img src="/stream/head.mjpeg" alt="Head Camera" />
+            <div class="cam-label">头部相机 head_image_left (Gemini 335)</div>
+            <div id="fpsHead" class="cam-fps">-- fps</div>
+            <div class="pad-guide"></div>
+          </div>
+          <div class="wrists-col">
+            <div id="boxLW" class="cam-box wrist">
+              <img src="/stream/left_wrist.mjpeg" alt="Left Wrist Camera" />
+              <div class="cam-label">左腕相机 left_wrist_image</div>
+              <div id="fpsLW" class="cam-fps">-- fps</div>
+              <div class="pad-guide"></div>
+            </div>
+            <div id="boxRW" class="cam-box wrist">
+              <img src="/stream/right_wrist.mjpeg" alt="Right Wrist Camera" />
+              <div class="cam-label">右腕相机 right_wrist_image</div>
+              <div id="fpsRW" class="cam-fps">-- fps</div>
+              <div class="pad-guide"></div>
+            </div>
+          </div>
+        </div>
+
+        <div class="controls-bar">
+          <button id="btnStart" class="btn-start" onclick="actStart()">▶ 开始采集 [Space]</button>
+          <button id="btnStop" class="btn-stop" onclick="actStop()" disabled>⏹ 停止采集 [S]</button>
+          <button id="btnIngest" class="btn-ingest" onclick="actIngest()" disabled>⬆ 入库并上传 .150 [Enter]</button>
+          <button id="btnDiscard" class="btn-discard" onclick="actDiscard()" disabled>🗑 丢弃本轮 [Backspace]</button>
+        </div>
+
+        <div id="recBanner" class="hint" style="margin-top:8px;">
+          工作流：按下「开始采集」→ 遥操员执行任务 → 按下「停止采集」体检 → 按下「入库并上传 .150」→ 遥操员带 G1 复位准备下一轮。
+        </div>
+
+        <div id="reviewBox" class="review-box">
+          <div class="card-hd" style="margin-bottom:6px;">
+            <span id="reviewTitle">本轮采集体检报告（待入库）</span>
+            <span id="reviewStatusBadge" class="badge ok">可入库</span>
+          </div>
+          <div id="reviewKvs" class="kv-grid"></div>
+          <div id="reviewNotes" style="margin-top:8px; font-size:12px;"></div>
+          <div id="reviewThumbs" class="thumbs"></div>
+        </div>
+      </div>
+
+      <!-- Hand & Body Live Telemetry -->
+      <div class="card">
+        <div class="card-hd">
+          <span>实时本体 & Revo2 五指触觉遥测</span>
+          <div style="display:flex; gap:6px;" id="handQuickBtns">
+            <button class="btn-sm" onclick="calibrateTouch()" title="空载张开时零漂校准">触觉归零校准</button>
+            <button class="btn-sm" onclick="setHandPrim('grip','p1')">Grip=P1瓶</button>
+            <button class="btn-sm" onclick="setHandPrim('trigger','p2')">Trig=P2球</button>
+            <button class="btn-sm" onclick="setHandPrim('trigger','p3')">Trig=P3捏</button>
+            <button class="btn-sm" onclick="setHandPrim('trigger','p6')">Trig=P6软</button>
+          </div>
+        </div>
+        <div class="kv-grid">
+          <div class="kv"><div class="k">G1 姿态 (Roll / Pitch / Yaw)</div><div id="kvRpy" class="v">--</div></div>
+          <div class="kv"><div class="k">左手原语 / 阶段</div><div id="kvHandL" class="v">--</div></div>
+          <div class="kv"><div class="k">右手原语 / 阶段</div><div id="kvHandR" class="v">--</div></div>
+          <div class="kv"><div class="k">触觉峰值 / 电流 (L | R)</div><div id="kvTouch" class="v">--</div></div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Right Column: Task + .150 Target Path Config + Episode Table -->
+    <div>
+      <div class="card">
+        <div class="card-hd">
+          <span>任务指令与 .150 训练服入库目录配置</span>
+          <span id="epCountBadge" class="badge ok">本地 0 条 | .150 --</span>
+        </div>
+
+        <div class="path-banner">
+          <div><b>当前 .150 训练目录 (LeRobot v2.1)：</b><span id="dispRemoteLerobot">--</span></div>
+          <div class="sub"><b>原始侧车归档 (.npz)：</b><span id="dispRemoteRaw">--</span></div>
+        </div>
+
+        <div class="form-row-1">
+          <label class="fld">任务语言指令 (Task Prompt)</label>
+          <input type="text" id="inPrompt" class="prose" placeholder="Pick up the bottle on the table and place it on the plate." />
+        </div>
+
+        <div class="form-row">
+          <div>
+            <label class="fld">监督掩码模式 (action_loss_mask)</label>
+            <select id="inMaskMode">
+              <option value="wbt">全身 WBT (46D 全监督，推荐)</option>
+              <option value="tabletop">站桩 Tabletop (屏蔽下肢/腰/Root 18D)</option>
+            </select>
+          </div>
+          <div>
+            <label class="fld">数据集 repo_id（改名自动建新数据集）</label>
+            <input type="text" id="inRepoId" />
+          </div>
+        </div>
+
+        <div class="form-row-1">
+          <label class="fld">远端 LeRobot 根目录 (HF_LEROBOT_HOME，可直接改成新路径)</label>
+          <input type="text" id="inRemoteLerobotHome" />
+        </div>
+
+        <div class="form-row">
+          <div>
+            <label class="fld">远端原始归档根 (datasets/raw)</label>
+            <input type="text" id="inRemoteRawRoot" />
+          </div>
+          <div>
+            <label class="fld">远端主机 (user@host)</label>
+            <input type="text" id="inRemoteHost" />
+          </div>
+        </div>
+
+        <div class="form-row">
+          <div>
+            <label class="fld">跳板机 (留空则直连 .150)</label>
+            <input type="text" id="inJumpHost" />
+          </div>
+          <div style="display:flex; align-items:flex-end; gap:10px; padding-bottom:4px;">
+            <label style="font-size:12px;"><input type="checkbox" id="inAutoUpload" checked /> 入库自动传 .150</label>
+            <label style="font-size:12px;"><input type="checkbox" id="inSyncRaw" checked /> 同步 raw .npz</label>
+          </div>
+        </div>
+
+        <div class="form-row">
+          <div>
+            <label class="fld">.172 跳板会话密码（仅存内存，免密留空）</label>
+            <input type="password" id="inJumpPwd" placeholder="已设置可留空" autocomplete="off" />
+          </div>
+          <div>
+            <label class="fld">.150 会话密码（仅存内存，免密留空）</label>
+            <input type="password" id="inRemotePwd" placeholder="已设置可留空" autocomplete="off" />
+          </div>
+        </div>
+
+        <div style="display:flex; flex-wrap:wrap; gap:8px; margin-top:8px;">
+          <button class="btn-sm" style="background:#1f6feb; border-color:#388bfd;" onclick="saveConfig()">💾 保存配置/切换路径</button>
+          <button class="btn-sm" onclick="testRemote()">🔌 测试 .150 连接</button>
+          <button class="btn-sm" onclick="pullRemoteMeta()" title="本地为空但 .150 已有分集时拉取 meta 续采">⬇ 拉取 .150 元数据续采</button>
+          <button class="btn-sm" onclick="syncPending()">🔄 补传待同步分集</button>
+        </div>
+        <div id="remoteProbeMsg" class="hint" style="margin-top:6px;"></div>
+      </div>
+
+      <div class="card">
+        <div class="card-hd">
+          <span>已入库分集与 .150 上传队列</span>
+          <span id="localDirHint" class="hint mono"></span>
+        </div>
+        <div style="max-height: 360px; overflow-y: auto;">
+          <table>
+            <thead>
+              <tr>
+                <th>Ep</th>
+                <th>帧 / 时长</th>
+                <th>大小 (PQ/NPZ)</th>
+                <th>.150 状态</th>
+                <th>Prompt</th>
+              </tr>
+            </thead>
+            <tbody id="epTableBody">
+              <tr><td colspan="5" class="hint">暂无已入库分集</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div id="toast" class="toast"></div>
+
+<script>
+let configInitialized = false;
+let currentState = "IDLE";
+
+function showToast(msg, isErr = false) {
+  const el = document.getElementById("toast");
+  el.textContent = msg;
+  el.style.borderColor = isErr ? "#f85149" : "#2ea043";
+  el.classList.add("show");
+  clearTimeout(el._t);
+  el._t = setTimeout(() => el.classList.remove("show"), 3600);
+}
+
+async function apiPost(url, body = {}) {
+  const resp = await fetch(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  const data = await resp.json();
+  if (!resp.ok || data.ok === false) {
+    throw new Error(data.error || ("HTTP " + resp.status));
+  }
+  return data;
+}
+
+function parseUserHost(str, fallbackUser) {
+  const s = (str || "").trim();
+  if (!s) return { user: "", host: "" };
+  if (s.includes("@")) {
+    const [u, h] = s.split("@", 2);
+    return { user: u.trim(), host: h.trim() };
+  }
+  return { user: fallbackUser, host: s };
+}
+
+function collectConfigPatch() {
+  const rem = parseUserHost(document.getElementById("inRemoteHost").value, "LLM1");
+  const jmp = parseUserHost(document.getElementById("inJumpHost").value, "daji");
+  const patch = {
+    task_prompt: document.getElementById("inPrompt").value.trim(),
+    mask_mode: document.getElementById("inMaskMode").value,
+    repo_id: document.getElementById("inRepoId").value.trim(),
+    remote_lerobot_home: document.getElementById("inRemoteLerobotHome").value.trim(),
+    remote_raw_root: document.getElementById("inRemoteRawRoot").value.trim(),
+    remote_user: rem.user,
+    remote_host: rem.host,
+    jump_user: jmp.user,
+    jump_host: jmp.host,
+    auto_upload: document.getElementById("inAutoUpload").checked,
+    sync_raw_npz: document.getElementById("inSyncRaw").checked,
+  };
+  const rpwd = document.getElementById("inRemotePwd").value;
+  const jpwd = document.getElementById("inJumpPwd").value;
+  if (rpwd) patch.remote_password = rpwd;
+  if (jpwd) patch.jump_password = jpwd;
+  return patch;
+}
+
+async function saveConfig() {
+  try {
+    const st = await apiPost("/api/config", collectConfigPatch());
+    renderStatus(st);
+    showToast("配置已生效：" + st.remote.config.full_remote_lerobot_dir);
+  } catch (e) { showToast("保存失败：" + e.message, true); }
+}
+
+async function testRemote() {
+  try {
+    showToast("正在连接 .150 测试目录与剩余空间...");
+    const res = await apiPost("/api/remote/test", collectConfigPatch());
+    renderStatus(res.status);
+    if (res.probe.connected) {
+      showToast(`连接成功！.150 已有 ${res.probe.remote_total_episodes} 条，可用 ${res.probe.remote_free_gb ?? "?"} GB`);
+    } else {
+      showToast(res.probe.message || "连接失败", true);
+    }
+  } catch (e) { showToast("测试异常：" + e.message, true); }
+}
+
+async function pullRemoteMeta() {
+  try {
+    await apiPost("/api/config", collectConfigPatch());
+    const res = await apiPost("/api/remote/pull_meta", {});
+    renderStatus(res.status);
+    showToast("已拉取 .150 元数据：" + (res.pull.pulled_files || []).join(", "));
+  } catch (e) { showToast("拉取失败：" + e.message, true); }
+}
+
+async function syncPending() {
+  try {
+    const res = await apiPost("/api/remote/sync_pending", {});
+    renderStatus(res.status);
+    showToast(`已将 ${res.queued} 条待同步分集加入上传队列`);
+  } catch (e) { showToast("同步失败：" + e.message, true); }
+}
+
+async function actStart() {
+  try {
+    const st = await apiPost("/api/record/start", {
+      task_prompt: document.getElementById("inPrompt").value.trim(),
+      mask_mode: document.getElementById("inMaskMode").value,
+    });
+    renderStatus(st);
+    showToast("已开始 30 Hz 同步采集！");
+  } catch (e) { showToast("无法开始采集：" + e.message, true); }
+}
+
+async function actStop() {
+  try {
+    const st = await apiPost("/api/record/stop", {});
+    renderStatus(st);
+    showToast("已停止采集，请核对体检报告后点击「入库」或「丢弃」。");
+  } catch (e) { showToast("停止失败：" + e.message, true); }
+}
+
+async function actIngest() {
+  try {
+    document.getElementById("btnIngest").disabled = true;
+    const res = await apiPost("/api/record/ingest", {});
+    renderStatus(res.status);
+    const info = res.ingested;
+    showToast(`ep_${String(info.episode_index).padStart(6, "0")} 已本地写完 (${info.write_s}s) 并加入 .150 上传队列！`);
+  } catch (e) { showToast("入库失败：" + e.message, true); }
+}
+
+async function actDiscard() {
+  try {
+    const st = await apiPost("/api/record/discard", {});
+    renderStatus(st);
+    showToast("已丢弃本轮缓冲，回到待命状态。");
+  } catch (e) { showToast("丢弃失败：" + e.message, true); }
+}
+
+async function setHandPrim(key, prim) {
+  try {
+    await apiPost("/api/hand/config", { [key]: prim });
+    showToast(`已热切换手部 ${key} -> ${prim}`);
+  } catch (e) { showToast("手桥 :5562 未在线或切换失败：" + e.message, true); }
+}
+
+async function calibrateTouch() {
+  try {
+    await apiPost("/api/hand/calibrate_touch", { side: "both", open_first: true });
+    showToast("已触发双手空载触觉零漂校准");
+  } catch (e) { showToast("校准失败：" + e.message, true); }
+}
+
+function renderStatus(st) {
+  const rec = st.recorder;
+  currentState = rec.state;
+
+  // Top state badge & buttons
+  const sb = document.getElementById("stateBadge");
+  const camCard = document.getElementById("camCard");
+  if (rec.state === "RECORDING") {
+    sb.className = "badge rec";
+    sb.textContent = `● 采集中 ${rec.recording_duration_s.toFixed(1)}s (${rec.recording_frames} 帧)`;
+    camCard.classList.add("recording-frame");
+  } else if (rec.state === "REVIEW") {
+    sb.className = "badge warn";
+    sb.textContent = "待入库 REVIEW";
+    camCard.classList.remove("recording-frame");
+  } else {
+    sb.className = "badge ok";
+    sb.textContent = "待命 IDLE";
+    camCard.classList.remove("recording-frame");
+  }
+
+  document.getElementById("btnStart").disabled = rec.state !== "IDLE";
+  document.getElementById("btnStop").disabled = rec.state !== "RECORDING";
+  document.getElementById("btnIngest").disabled = !(rec.state === "REVIEW" && rec.review && rec.review.ok);
+  document.getElementById("btnDiscard").disabled = rec.state === "IDLE";
+
+  // Health pills
+  const pSonic = document.getElementById("pillSonic");
+  if (st.sonic.online) {
+    pSonic.className = "badge ok";
+    pSonic.textContent = `SONIC :5557 ${st.sonic.hz}Hz`;
+  } else {
+    pSonic.className = "badge warn";
+    pSonic.textContent = "SONIC :5557 未运行";
+  }
+
+  const cams = st.cameras;
+  const onlineCams = ["head", "left_wrist", "right_wrist"].filter(k => cams[k].online).length;
+  const pCams = document.getElementById("pillCams");
+  pCams.className = onlineCams === 3 ? "badge ok" : "badge err";
+  pCams.textContent = `Orin 三摄 ${onlineCams}/3`;
+  document.getElementById("fpsHead").textContent = cams.head.online ? `${cams.head.fps} fps` : "OFFLINE";
+  document.getElementById("fpsLW").textContent = cams.left_wrist.online ? `${cams.left_wrist.fps} fps` : "OFFLINE";
+  document.getElementById("fpsRW").textContent = cams.right_wrist.online ? `${cams.right_wrist.fps} fps` : "OFFLINE";
+
+  const pHand = document.getElementById("pillHand");
+  if (st.hand.online) {
+    pHand.className = "badge ok";
+    pHand.textContent = `Revo2 ${st.hand.hz}Hz` + (st.hand.bridge_online ? " +桥接" : "");
+  } else {
+    pHand.className = "badge err";
+    pHand.textContent = "Revo2 离线";
+  }
+
+  const probe = st.remote.probe || {};
+  const pRem = document.getElementById("pillRemote");
+  if (probe.connected) {
+    pRem.className = "badge ok";
+    pRem.textContent = `.150 在线` + (probe.remote_free_gb ? ` (${probe.remote_free_gb}GB空)` : "");
+  } else {
+    pRem.className = "badge warn";
+    pRem.textContent = ".150 待连接";
+  }
+
+  // Telemetry KVs
+  document.getElementById("kvRpy").textContent = st.sonic.rpy_deg
+    ? st.sonic.rpy_deg.map(x => x.toFixed(1) + "°").join(" / ")
+    : "SONIC 离线";
+  document.getElementById("kvHandL").textContent = st.hand.online
+    ? `${st.hand.left_primitive} (${st.hand.left_stage})` : "--";
+  document.getElementById("kvHandR").textContent = st.hand.online
+    ? `${st.hand.right_primitive} (${st.hand.right_stage})` : "--";
+  document.getElementById("kvTouch").textContent = st.hand.online
+    ? `F:${st.hand.left_touch_max}/${st.hand.right_touch_max} | I:${st.hand.left_current_max}/${st.hand.right_current_max}mA`
+    : "--";
+
+  // Remote config display
+  const rc = st.remote.config;
+  document.getElementById("dispRemoteLerobot").textContent = `${rc.remote_user}@${rc.remote_host}:${rc.full_remote_lerobot_dir}`;
+  document.getElementById("dispRemoteRaw").textContent = rc.sync_raw_npz
+    ? `${rc.remote_user}@${rc.remote_host}:${rc.full_remote_raw_npz_dir}`
+    : "已关闭 raw .npz 远端同步（仅本地保留）";
+  document.getElementById("epCountBadge").textContent =
+    `本地 ${st.dataset.total_episodes} 条 (${st.dataset.total_frames}帧) | 已同步 ${st.remote.synced_episodes}`;
+  document.getElementById("localDirHint").textContent = st.dataset.dataset_dir;
+  document.getElementById("remoteProbeMsg").textContent =
+    (probe.checked_at ? `[${probe.checked_at}] ` : "") + (probe.message || "") +
+    (probe.connected && probe.remote_total_episodes !== undefined
+      ? ` | .150 当前该目录已有 ${probe.remote_total_episodes} 条 (${probe.remote_total_frames || 0} 帧)`
+      : "");
+
+  if (!configInitialized) {
+    configInitialized = true;
+    document.getElementById("inPrompt").value = st.task_prompt || "";
+    document.getElementById("inMaskMode").value = st.mask_mode || "wbt";
+    document.getElementById("inRepoId").value = rc.repo_id || "";
+    document.getElementById("inRemoteLerobotHome").value = rc.remote_lerobot_home || "";
+    document.getElementById("inRemoteRawRoot").value = rc.remote_raw_root || "";
+    document.getElementById("inRemoteHost").value = `${rc.remote_user}@${rc.remote_host}`;
+    document.getElementById("inJumpHost").value = rc.jump_host ? `${rc.jump_user}@${rc.jump_host}` : "";
+    document.getElementById("inAutoUpload").checked = !!rc.auto_upload;
+    document.getElementById("inSyncRaw").checked = !!rc.sync_raw_npz;
+    if (rc.has_remote_password) document.getElementById("inRemotePwd").placeholder = "已加载会话密码（内存中）";
+    if (rc.has_jump_password) document.getElementById("inJumpPwd").placeholder = "已加载跳板密码（内存中）";
+  }
+
+  // Review panel
+  const rbox = document.getElementById("reviewBox");
+  if (rec.state === "REVIEW" && rec.review) {
+    const rv = rec.review;
+    rbox.classList.add("visible");
+    rbox.classList.toggle("has-err", !rv.ok);
+    const badge = document.getElementById("reviewStatusBadge");
+    badge.className = rv.ok ? "badge ok" : "badge err";
+    badge.textContent = rv.ok ? "体检通过，可入库" : "体检不通过，建议丢弃";
+
+    document.getElementById("reviewKvs").innerHTML = `
+      <div class="kv"><div class="k">帧数 / 时长</div><div class="v">${rv.num_frames} / ${rv.duration_s}s</div></div>
+      <div class="kv"><div class="k">有效采样率</div><div class="v">${rv.effective_fps} Hz</div></div>
+      <div class="kv"><div class="k">SONIC / 手覆盖率</div><div class="v">${rv.sonic_coverage_pct}% / ${rv.hand_coverage_pct}%</div></div>
+      <div class="kv"><div class="k">臂幅 / 手指令 / 触觉</div><div class="v">${rv.arm_motion_rad}r / ${rv.hand_cmd_max} / ${rv.tactile_peak}</div></div>
+    `;
+    let notes = "";
+    for (const e of (rv.errors || [])) notes += `<div style="color:#ff7b72;">❌ ${e}</div>`;
+    for (const w of (rv.warnings || [])) notes += `<div style="color:#f2cc60;">⚠️ ${w}</div>`;
+    if (!notes) notes = `<div style="color:#7ee787;">✅ 三摄无黑帧、数值有限、同步稳定，点击「入库并上传 .150」即可保存。</div>`;
+    document.getElementById("reviewNotes").innerHTML = notes;
+
+    const caps = ["首帧 (Head | L | R)", "中帧 (Head | L | R)", "末帧 (Head | L | R)"];
+    document.getElementById("reviewThumbs").innerHTML = (rv.thumbnails || []).map((src, i) =>
+      `<div><img src="${src}" /><div class="cap">${caps[i] || ""}</div></div>`
+    ).join("");
+  } else {
+    rbox.classList.remove("visible");
+  }
+
+  // Episodes table
+  const tbody = document.getElementById("epTableBody");
+  const eps = st.remote.episodes || [];
+  if (eps.length === 0) {
+    tbody.innerHTML = `<tr><td colspan="5" class="hint">当前数据集暂无本地新入库分集（已有本地总条数：${st.dataset.total_episodes}）</td></tr>`;
+  } else {
+    tbody.innerHTML = eps.map(e => {
+      let stTag = `<span class="badge">${e.status}</span>`;
+      if (e.status === "synced") stTag = `<span class="badge ok">已同步 ✅ ${e.upload_s ?? ""}s</span>`;
+      else if (e.status === "uploading") stTag = `<span class="badge warn">上传中 ⏳</span>`;
+      else if (e.status === "queued") stTag = `<span class="badge warn">排队中</span>`;
+      else if (e.status === "failed") stTag = `<span class="badge err" title="${(e.error || "").replace(/"/g, "&quot;")}">失败 ⚠️</span>`;
+      return `<tr>
+        <td class="mono">#${String(e.episode_index).padStart(4, "0")}</td>
+        <td class="mono">${e.num_frames}f / ${e.duration_s}s</td>
+        <td class="mono">${e.parquet_kb}K / ${e.raw_npz_kb}K</td>
+        <td>${stTag}</td>
+        <td style="max-width:170px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;" title="${(e.prompt || "").replace(/"/g, "&quot;")}">${e.prompt || ""}</td>
+      </tr>`;
+    }).join("");
+  }
+}
+
+document.getElementById("chkRotWrist").addEventListener("change", (e) => {
+  document.getElementById("boxLW").classList.toggle("rot180", e.target.checked);
+  document.getElementById("boxRW").classList.toggle("rot180", e.target.checked);
+});
+document.getElementById("chkPadGuide").addEventListener("change", (e) => {
+  document.getElementById("camsContainer").classList.toggle("show-guide", e.target.checked);
+});
+
+window.addEventListener("keydown", (e) => {
+  const tag = (e.target && e.target.tagName || "").toUpperCase();
+  if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+  if (e.code === "Space" && currentState === "IDLE") { e.preventDefault(); actStart(); }
+  else if ((e.key === "s" || e.key === "S") && currentState === "RECORDING") { e.preventDefault(); actStop(); }
+  else if (e.code === "Enter" && currentState === "REVIEW") { e.preventDefault(); actIngest(); }
+  else if (e.code === "Backspace" && currentState !== "IDLE") { e.preventDefault(); actDiscard(); }
+});
+
+async function poll() {
+  try {
+    const resp = await fetch("/api/status", { cache: "no-store" });
+    if (resp.ok) renderStatus(await resp.json());
+  } catch (_) {}
+  setTimeout(poll, 450);
+}
+poll();
+</script>
+</body>
+</html>

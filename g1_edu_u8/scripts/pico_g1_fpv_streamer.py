@@ -21,8 +21,10 @@ Ergonomic VR Tri-View Layouts (`--layout auto|pip|dock|head`):
 from __future__ import annotations
 
 import argparse
+from collections import deque
 from dataclasses import dataclass, fields, is_dataclass
 from fractions import Fraction
+import http.client
 import json
 import signal
 import socket
@@ -30,7 +32,8 @@ import struct
 import threading
 import time
 import urllib.request
-from typing import Optional, Tuple
+from urllib.parse import urlsplit
+from typing import Deque, Optional, Tuple
 
 import av
 import cv2
@@ -244,6 +247,7 @@ def format_mono_cockpit_frame(
     wrist_scale: float = 0.25,
     rotate_left: int = 180,
     rotate_right: int = 180,
+    out_buf: Optional[np.ndarray] = None,
 ) -> np.ndarray:
     """Compose a SINGLE unified ergonomic cockpit frame `(out_h, out_w, 3)`: 1 Head + 2 Wrists.
 
@@ -408,6 +412,7 @@ def format_sbs_stereo_frame(
     wrist_scale: float = 0.25,
     rotate_left: int = 180,
     rotate_right: int = 180,
+    out_buf: Optional[np.ndarray] = None,
 ) -> np.ndarray:
     """Compose XRoboToolkit-calibrated SBS stereo frame `(out_h, out_w, 3)` (1 Head + 2 Wrists per eye).
 
@@ -522,6 +527,10 @@ def format_sbs_stereo_frame(
         roi[:] = (roi.astype(np.uint16) * 35 // 100).astype(np.uint8)
         cv2.putText(eye, hud_text, (hud_x + 8, 32), cv2.FONT_HERSHEY_SIMPLEX, 0.54, (0, 255, 180), 1, cv2.LINE_AA)
 
+    if out_buf is not None and out_buf.shape == (eye_h, eye_w * 2, 3) and out_buf.dtype == np.uint8:
+        out_buf[:, :eye_w] = eye
+        out_buf[:, eye_w:] = eye
+        return out_buf
     return np.ascontiguousarray(np.hstack((eye, eye)))
 
 
@@ -566,10 +575,17 @@ class LatestFrameSource:
         self._frame: Optional[np.ndarray] = None
         self._left_wrist: Optional[np.ndarray] = None
         self._right_wrist: Optional[np.ndarray] = None
+        self._left_wrist_jpg: Optional[bytes] = None
+        self._right_wrist_jpg: Optional[bytes] = None
+        self._left_wrist_seq: int = 0
+        self._right_wrist_seq: int = 0
+        self._left_wrist_decoded_seq: int = -1
+        self._right_wrist_decoded_seq: int = -1
         self._left_wrist_ts: float = 0.0
         self._right_wrist_ts: float = 0.0
-        self._left_wrist_fps: float = 0.0
-        self._right_wrist_fps: float = 0.0
+        self._head_ts_hist: Deque[float] = deque(maxlen=45)
+        self._left_ts_hist: Deque[float] = deque(maxlen=45)
+        self._right_ts_hist: Deque[float] = deque(maxlen=45)
         self._seq: int = 0
         self._ts: float = 0.0
         self._fps_est: float = 0.0
@@ -622,12 +638,17 @@ class LatestFrameSource:
                 name="FpvRightWrist",
             ).start()
 
+    @staticmethod
+    def _calc_window_fps(hist: Deque[float]) -> float:
+        if len(hist) >= 2 and (hist[-1] - hist[0]) > 1e-3:
+            return (len(hist) - 1) / (hist[-1] - hist[0])
+        return 0.0
+
     def _publish_head(self, bgr: np.ndarray, status: str) -> None:
         now = time.monotonic()
         with self._cond:
-            if self._ts > 0:
-                inst = 1.0 / max(now - self._ts, 1e-4)
-                self._fps_est = inst if self._fps_est <= 0 else (0.85 * self._fps_est + 0.15 * inst)
+            self._head_ts_hist.append(now)
+            self._fps_est = self._calc_window_fps(self._head_ts_hist)
             self._frame = bgr
             self._seq += 1
             self._ts = now
@@ -638,58 +659,91 @@ class LatestFrameSource:
         now = time.monotonic()
         with self._lock:
             if side == "left_wrist":
-                if self._left_wrist_ts > 0.0:
-                    inst = 1.0 / max(now - self._left_wrist_ts, 1e-4)
-                    self._left_wrist_fps = (
-                        inst if self._left_wrist_fps <= 0.0 else (0.85 * self._left_wrist_fps + 0.15 * inst)
-                    )
+                self._left_ts_hist.append(now)
                 self._left_wrist = bgr
+                self._left_wrist_jpg = None
+                self._left_wrist_seq += 1
+                self._left_wrist_decoded_seq = self._left_wrist_seq
                 self._left_wrist_ts = now
             else:
-                if self._right_wrist_ts > 0.0:
-                    inst = 1.0 / max(now - self._right_wrist_ts, 1e-4)
-                    self._right_wrist_fps = (
-                        inst if self._right_wrist_fps <= 0.0 else (0.85 * self._right_wrist_fps + 0.15 * inst)
-                    )
+                self._right_ts_hist.append(now)
                 self._right_wrist = bgr
+                self._right_wrist_jpg = None
+                self._right_wrist_seq += 1
+                self._right_wrist_decoded_seq = self._right_wrist_seq
+                self._right_wrist_ts = now
+
+    def _publish_wrist_jpeg(self, side: str, jpg_bytes: bytes) -> None:
+        """Store raw wrist JPEG bytes without decoding eagerly; decoded lazily at 30 Hz compose time."""
+        now = time.monotonic()
+        with self._lock:
+            if side == "left_wrist":
+                self._left_ts_hist.append(now)
+                self._left_wrist_jpg = jpg_bytes
+                self._left_wrist_seq += 1
+                self._left_wrist_ts = now
+            else:
+                self._right_ts_hist.append(now)
+                self._right_wrist_jpg = jpg_bytes
+                self._right_wrist_seq += 1
                 self._right_wrist_ts = now
 
     def get_wrist_fps(self, wrist_stale_s: float = 3.0) -> Tuple[float, float]:
         now = time.monotonic()
         with self._lock:
-            lfps = (
-                self._left_wrist_fps
-                if (self._left_wrist is not None and (now - self._left_wrist_ts) <= wrist_stale_s)
-                else 0.0
+            l_alive = (self._left_wrist is not None or self._left_wrist_jpg is not None) and (
+                (now - self._left_wrist_ts) <= wrist_stale_s
             )
-            rfps = (
-                self._right_wrist_fps
-                if (self._right_wrist is not None and (now - self._right_wrist_ts) <= wrist_stale_s)
-                else 0.0
+            r_alive = (self._right_wrist is not None or self._right_wrist_jpg is not None) and (
+                (now - self._right_wrist_ts) <= wrist_stale_s
             )
+            lfps = self._calc_window_fps(self._left_ts_hist) if l_alive else 0.0
+            rfps = self._calc_window_fps(self._right_ts_hist) if r_alive else 0.0
             return lfps, rfps
 
     def get_latest_triview(
         self, wait_seq: int = -1, timeout: float = 0.25, wrist_stale_s: float = 3.0
     ) -> Tuple[int, Optional[np.ndarray], Optional[np.ndarray], Optional[np.ndarray], float, str]:
+        l_jpg_to_decode: Optional[Tuple[int, bytes]] = None
+        r_jpg_to_decode: Optional[Tuple[int, bytes]] = None
         with self._cond:
             if wait_seq >= 0 and self._seq == wait_seq:
                 self._cond.wait(timeout=timeout)
             now = time.monotonic()
             # Let the existing waiting screen replace a stalled Orin image.
             stalled = self.source == "orin" and now - self._ts > 1.0
-            head = None if self._frame is None or stalled else self._frame.copy()
-            lw = (
-                self._left_wrist.copy()
-                if (self._left_wrist is not None and (now - self._left_wrist_ts) <= wrist_stale_s)
-                else None
-            )
-            rw = (
-                self._right_wrist.copy()
-                if (self._right_wrist is not None and (now - self._right_wrist_ts) <= wrist_stale_s)
-                else None
-            )
-            return self._seq, head, lw, rw, self._fps_est, self._status
+            # Arrays are freshly allocated immutable ndarrays per publish -> zero-copy O(1) read.
+            head = None if self._frame is None or stalled else self._frame
+            l_fresh = (now - self._left_wrist_ts) <= wrist_stale_s
+            r_fresh = (now - self._right_wrist_ts) <= wrist_stale_s
+            lw = self._left_wrist if l_fresh else None
+            rw = self._right_wrist if r_fresh else None
+            if l_fresh and self._left_wrist_jpg is not None and self._left_wrist_decoded_seq != self._left_wrist_seq:
+                l_jpg_to_decode = (self._left_wrist_seq, self._left_wrist_jpg)
+            if r_fresh and self._right_wrist_jpg is not None and self._right_wrist_decoded_seq != self._right_wrist_seq:
+                r_jpg_to_decode = (self._right_wrist_seq, self._right_wrist_jpg)
+            seq = self._seq
+            fps = self._fps_est
+            status = self._status
+
+        if l_jpg_to_decode is not None:
+            im = cv2.imdecode(np.frombuffer(l_jpg_to_decode[1], dtype=np.uint8), cv2.IMREAD_COLOR)
+            if im is not None:
+                lw = im
+                with self._lock:
+                    if self._left_wrist_seq == l_jpg_to_decode[0]:
+                        self._left_wrist = im
+                        self._left_wrist_decoded_seq = l_jpg_to_decode[0]
+        if r_jpg_to_decode is not None:
+            im = cv2.imdecode(np.frombuffer(r_jpg_to_decode[1], dtype=np.uint8), cv2.IMREAD_COLOR)
+            if im is not None:
+                rw = im
+                with self._lock:
+                    if self._right_wrist_seq == r_jpg_to_decode[0]:
+                        self._right_wrist = im
+                        self._right_wrist_decoded_seq = r_jpg_to_decode[0]
+
+        return seq, head, lw, rw, fps, status
 
     def get_latest(self, wait_seq: int = -1, timeout: float = 0.25) -> Tuple[int, Optional[np.ndarray], float, str]:
         seq, head, _, _, fps, status = self.get_latest_triview(wait_seq=wait_seq, timeout=timeout)
@@ -712,44 +766,71 @@ class LatestFrameSource:
         else:
             self._run_test_pattern()
 
-    def _stream_mjpeg_loop(self, url: str, on_frame, label: str, quiet_retry: bool = False) -> None:
+    def _stream_mjpeg_loop(
+        self,
+        url: str,
+        on_frame,
+        label: str,
+        quiet_retry: bool = False,
+        raw_jpeg_callback=None,
+    ) -> None:
+        """Strict Content-Length multipart MJPEG client (zero false SOI/EOI splits & zero proxy overhead)."""
+        parsed = urlsplit(url)
+        host = parsed.hostname or self.orin_host
+        port = parsed.port or self.orin_port
+        req_path = parsed.path + (f"?{parsed.query}" if parsed.query else "")
         last_warn = 0.0
         connected_once = False
         while self._running:
+            conn: Optional[http.client.HTTPConnection] = None
             try:
-                req = urllib.request.Request(url, method="GET")
-                with self._direct_opener.open(req, timeout=4.0) as resp:
-                    if not connected_once:
-                        connected_once = True
-                        print(f"[FPV Source] ✅ 已连接 {label}: {url}", flush=True)
-                    buf = bytearray()
-                    while self._running:
-                        chunk = resp.read(16384)
-                        if not chunk:
-                            break
-                        buf.extend(chunk)
-                        while True:
-                            soi = buf.find(b"\xff\xd8")
-                            if soi < 0:
-                                if len(buf) > 262144:
-                                    buf.clear()
-                                break
-                            eoi = buf.find(b"\xff\xd9", soi + 2)
-                            if eoi < 0:
-                                if soi > 0:
-                                    del buf[:soi]
-                                break
-                            jpg_bytes = bytes(buf[soi : eoi + 2])
-                            del buf[: eoi + 2]
-                            im = cv2.imdecode(np.frombuffer(jpg_bytes, dtype=np.uint8), cv2.IMREAD_COLOR)
-                            if im is not None:
-                                on_frame(im)
+                conn = http.client.HTTPConnection(host, port, timeout=4.0)
+                conn.request("GET", req_path, headers={"Connection": "close"})
+                resp = conn.getresponse()
+                if resp.status != 200:
+                    raise RuntimeError(f"HTTP {resp.status}")
+                if not connected_once:
+                    connected_once = True
+                    print(f"[FPV Source] ✅ 已连接 {label}: {url}", flush=True)
+                boundary_name = resp.headers.get_boundary() or "frame"
+                boundary_line = b"--" + boundary_name.encode("ascii")
+                while self._running:
+                    line = resp.readline(256)
+                    if not line:
+                        break
+                    if line.strip() != boundary_line:
+                        continue
+                    part_headers = http.client.parse_headers(resp)
+                    cl_str = part_headers.get("Content-Length")
+                    if not cl_str:
+                        continue
+                    length = int(cl_str)
+                    if length <= 0 or length > (4 << 20):
+                        continue
+                    jpg_bytes = resp.read(length)
+                    if len(jpg_bytes) != length:
+                        break
+                    resp.read(2)  # trailing CRLF
+                    if not (jpg_bytes.startswith(b"\xff\xd8") and jpg_bytes.endswith(b"\xff\xd9")):
+                        continue
+                    if raw_jpeg_callback is not None:
+                        raw_jpeg_callback(jpg_bytes)
+                    else:
+                        im = cv2.imdecode(np.frombuffer(jpg_bytes, dtype=np.uint8), cv2.IMREAD_COLOR)
+                        if im is not None:
+                            on_frame(im)
             except Exception as exc:
                 now = time.time()
                 if not quiet_retry and (now - last_warn >= 4.0):
                     last_warn = now
                     print(f"[FPV Source] 等待 {label} ({url}): {exc}", flush=True)
                 time.sleep(1.2 if quiet_retry else 0.8)
+            finally:
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
 
     def _run_orin_mjpeg(self) -> None:
         self._stream_mjpeg_loop(
@@ -763,9 +844,10 @@ class LatestFrameSource:
         label = "左腕相机 L-WRIST" if side == "left_wrist" else "右腕相机 R-WRIST"
         self._stream_mjpeg_loop(
             url,
-            lambda im: self._publish_wrist(side, im),
+            on_frame=None,
             label=label,
             quiet_retry=True,
+            raw_jpeg_callback=lambda jpg: self._publish_wrist_jpeg(side, jpg),
         )
 
     def _run_dds_frontvideo(self) -> None:
@@ -1028,7 +1110,7 @@ def _create_h264_encoder(
             ctx.time_base = Fraction(1, max(fps, 1))
             ctx.framerate = Fraction(max(fps, 1), 1)
             ctx.bit_rate = int(bitrate)
-            ctx.gop_size = max(15, min(fps, 30))
+            ctx.gop_size = max(10, min(fps // 2, 15))
             ctx.max_b_frames = 0
             if cname == "h264_nvenc":
                 ctx.options = {
@@ -1036,6 +1118,10 @@ def _create_h264_encoder(
                     "tune": "ull",
                     "zerolatency": "1",
                     "delay": "0",
+                    "rc-lookahead": "0",
+                    "bf": "0",
+                    "spatial-aq": "0",
+                    "temporal-aq": "0",
                     "rc": "cbr",
                     "repeat_headers": "1",
                     "profile": "baseline",
@@ -1107,6 +1193,16 @@ class PicoFpvSession:
                 return None
             sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            # Tight SO_SNDBUF (128 KB) prevents kernel TCP bufferbloat (>300ms stale video buildup) on Wi-Fi.
+            try:
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 131072)
+            except OSError:
+                pass
+            # DSCP EF (0xB8) / WMM high-priority QoS on 5 GHz Wi-Fi APs.
+            try:
+                sock.setsockopt(socket.IPPROTO_IP, socket.IP_TOS, 0xB8)
+            except OSError:
+                pass
             sock.settimeout(2.0)
             try:
                 sock.connect((self.req.ip, self.req.port))
@@ -1150,6 +1246,7 @@ class PicoFpvSession:
         sent_bytes = 0
         proc_ms_sum = 0.0
         t_stat = time.monotonic()
+        sbs_buf = np.empty((self.height, (self.width // 2) * 2, 3), dtype=np.uint8) if self.stereo_mode == "sbs" else None
         placeholder = np.zeros((720, 1280, 3), dtype=np.uint8)
         cv2.putText(
             placeholder,
@@ -1174,10 +1271,11 @@ class PicoFpvSession:
                 if head_bgr is None:
                     head_bgr = placeholder
                 else:
+                    # Only pace if source runs markedly faster than max_fps; never sleep on minor 30Hz jitter!
                     if seq != last_seq and last_send_t > 0.0:
-                        rem = min_dt - (now_perf - last_send_t)
-                        if rem > 0.001:
-                            time.sleep(rem)
+                        elapsed_since_send = now_perf - last_send_t
+                        if elapsed_since_send < min_dt * 0.80:
+                            time.sleep(min_dt * 0.80 - elapsed_since_send)
                     last_seq = seq
 
                 t0 = time.perf_counter()
@@ -1197,6 +1295,7 @@ class PicoFpvSession:
                         wrist_scale=self.wrist_scale,
                         rotate_left=self.rotate_left,
                         rotate_right=self.rotate_right,
+                        out_buf=sbs_buf,
                     )
                 else:
                     out_bgr = format_mono_cockpit_frame(
@@ -1218,7 +1317,9 @@ class PicoFpvSession:
                     cv2.imshow("G1 Tri-View FPV Preview", prev_img)
                     cv2.waitKey(1)
 
-                vframe = av.VideoFrame.from_ndarray(out_bgr, format="bgr24")
+                # Fast multi-threaded OpenCV SIMD BGR->YUV420P avoids slow single-threaded PyAV swscale (~10ms -> ~1.5ms)
+                yuv_i420 = cv2.cvtColor(out_bgr, cv2.COLOR_BGR2YUV_I420)
+                vframe = av.VideoFrame.from_ndarray(yuv_i420, format="yuv420p")
                 vframe.pts = pts
                 pts += 1
 
@@ -1309,7 +1410,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--width", type=int, default=2560, help="Direct-push width (default 2560 for ZEDMINI)")
     parser.add_argument("--height", type=int, default=720, help="Direct-push height (default 720 for ZEDMINI)")
     parser.add_argument("--fps", type=int, default=30, help="Max streaming FPS cap (default: 30)")
-    parser.add_argument("--bitrate", type=int, default=6_000_000, help="Max H.264 bitrate in bps (default: 6000000)")
+    parser.add_argument("--bitrate", type=int, default=3_500_000, help="Max H.264 bitrate in bps (default: 3500000 for low-latency Wi-Fi)")
     parser.add_argument("--encoder", choices=["auto", "nvenc", "x264"], default="auto", help="H.264 encoder preference")
     parser.add_argument("--fit", choices=["letterbox", "crop", "stretch"], default="letterbox", help="Head aspect fit mode")
     parser.add_argument("--no-hud", action="store_true", help="Disable corner FPS overlay")

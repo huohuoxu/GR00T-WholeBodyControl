@@ -36,7 +36,7 @@ while [ $# -gt 0 ]; do
     esac
 done
 
-# 自动激活 Miniconda/Anaconda sonic 环境（临时关闭 -u 以兼容 conda CUDA 激活脚本）
+# 自动激活 Miniconda/Anaconda sonic 环境；若本机无 sonic 环境则回退仓库内 .venv_teleop / .venv_sim
 CONDA_ENV_NAME="${SONIC_CONDA_ENV:-sonic}"
 CONDA_SH=""
 for cand in "${CONDA_SH_OVERRIDE:-}" "$HOME/miniconda3/etc/profile.d/conda.sh" "$HOME/anaconda3/etc/profile.d/conda.sh"; do
@@ -45,14 +45,32 @@ for cand in "${CONDA_SH_OVERRIDE:-}" "$HOME/miniconda3/etc/profile.d/conda.sh" "
         break
     fi
 done
+ENV_ACTIVATED=0
 if [ -n "$CONDA_SH" ]; then
     set +u
     # shellcheck disable=SC1090
     source "$CONDA_SH"
-    conda activate "$CONDA_ENV_NAME"
+    if conda activate "$CONDA_ENV_NAME" >/dev/null 2>&1; then
+        ENV_ACTIVATED=1
+    fi
     set -u
 fi
-IFACE="${IFACE:-${G1_NET_IFACE:-enp46s0}}"
+if [ "$ENV_ACTIVATED" -eq 0 ]; then
+    for vcand in "$REPO_ROOT/.venv_teleop/bin/activate" "$REPO_ROOT/.venv_sim/bin/activate"; do
+        if [ -f "$vcand" ]; then
+            set +u
+            # shellcheck disable=SC1090
+            source "$vcand"
+            set -u
+            ENV_ACTIVATED=1
+            break
+        fi
+    done
+fi
+if [ -z "$IFACE" ]; then
+    AUTO_IFACE=$(ip -4 -o addr show 2>/dev/null | awk '$4 ~ /^192\.168\.123\./ {print $2; exit}' || true)
+    IFACE="${AUTO_IFACE:-${G1_NET_IFACE:-enp46s0}}"
+fi
 
 echo "========================================================================"
 echo "  SONIC 全身运控独立启动器 (mode=$MODE)"

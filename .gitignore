@@ -223,3 +223,6 @@ low_latency/
 sonic_v1_1/
 gear_sonic_deploy/policy/low_latency/
 gear_sonic_deploy/policy/sonic_v1_1/
+
+# Local real-robot VLA teleoperation collection staging dir
+vla_datasets/
