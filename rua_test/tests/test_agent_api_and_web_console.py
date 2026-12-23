@@ -152,19 +152,22 @@ class TestTools(unittest.TestCase):
         d = self.daemon
         d.observe.side_effect = [dict(ok=True, observe_id=i, visual_color_Candidates_3d=[
             dict(color=color, pixel_uv=[i, 200], area_px=2000)]) for i, color in enumerate(
-                ("blue", "blue", "purple"), 1)]
+                ("blue", "purple"), 1)]
         def located(xyz, h):
             return dict(ok=True, object_3d=dict(center_xyz_m=xyz, table_z_m=-.07, extent_xyz_m=[.06, .12, h]))
-        d.locate_3d.side_effect = [located([.58, .16, .03], .18), located(XYZ, .18),
-                                   located([.42, -.04, -.06], .02)]
+        initial = located([.58, .16, .03], .18)
+        d.locate_3d.side_effect = [initial, located([.42, -.04, -.06], .02)]
+        d.walk_to_reach.return_value = dict(ok=True, relocalized_obj_3d=located(XYZ, .18)["object_3d"])
         d.pick_object.return_value = dict(ok=True, plan=dict(grasp_xyz=XYZ, lift_xyz=[.38, .16, .17]),
             stages=[dict(stage="lift", result=dict(clamped_xyz=[.38, .18, .17]))])
         d.verify_grasp.return_value = dict(ok=True, verdict="GRASPED")
         with patch("rua_test.agent_api.demo_rua_episode.time.sleep"):
             self.assertTrue(run(self.robot)["ok"])
         self.assertEqual([m[0] for m in d.method_calls if m[0] != "get_full_status"],
-                         ["engage", "observe", "locate_3d", "walk_to_reach", "observe", "locate_3d",
+                         ["engage", "observe", "locate_3d", "walk_to_reach",
                           "pick_object", "verify_grasp", "observe", "locate_3d", "place_on"])
+        d.walk_to_reach.assert_called_once_with(target_xyz_pelvis=[.58, .16, .03], preferred_arm="left",
+            max_steps=5, primitive="p1", obj_3d=initial["object_3d"], target_color="blue", backend="auto")
         for i, call in enumerate(d.locate_3d.call_args_list, 1):
             self.assertEqual(call.kwargs["observe_id"], i)
             self.assertTrue(call.kwargs["use_last_observe"])

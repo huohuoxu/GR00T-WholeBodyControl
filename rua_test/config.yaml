@@ -34,6 +34,16 @@ safety:
   comfortable_x_max_m: 0.46
   comfortable_y_inset_m: 0.04  # from each wall of the selected arm's workspace
 
+  # Visual closed-loop walk_to_reach sweet spot & SONIC gait deadband floor
+  min_effective_walk_dur_s: 0.85
+  min_effective_walk_speed_mps: 0.22
+  enable_approach_arm_tuck: true
+  approach_sweet_x_range_m: [0.34, 0.42]
+  approach_sweet_y_tol_m: 0.10
+  enable_low_grasp_squat: true
+  low_grasp_z_thresh_m: -0.005
+  low_grasp_squat_height_m: 0.72
+
   # Upper-body Cartesian workspace envelope in gravity-leveled pelvis frame (meters)
   # (+X forward, +Y left, +Z vertically up from pelvis)
   palm_workspace:

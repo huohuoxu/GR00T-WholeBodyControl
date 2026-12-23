@@ -15,7 +15,7 @@ from rua_test.core.kinematics_ik import (
 )
 from rua_test.core.sonic_zmq_bridge import wrap_angle
 
-from .perception_3d import _recommend, _valid_depth
+from .perception_3d import COLOR_HSV_RANGES, _recommend, _valid_depth
 from .visual_servo import VisualServo
 from .tactile_verify import TactileVerify, _episode_changed, _evidence, _fresh, _grasped, _opposed, _verdict
 
@@ -28,6 +28,27 @@ def _xyz(value):
     if not np.isfinite(p).all():
         raise ValueError("Expected three finite coordinates")
     return p
+
+
+def _has_head_rgbd(frames):
+    if not isinstance(frames, dict):
+        return False
+    bgr, depth = frames.get("ego_view_bgr"), frames.get("ego_depth_mm")
+    return (isinstance(bgr, np.ndarray) and isinstance(depth, np.ndarray)
+            and depth.ndim == 2 and bgr.shape == (*depth.shape, 3))
+
+
+def _shift_plan_z(plan, dz):
+    """Translate the whole plan into a lowered pelvis frame, preserving palm-relative offsets."""
+    shifted = plan.copy()
+    for key in ("pre_grasp_xyz", "grasp_xyz", "lift_xyz"):
+        shifted[key] = (_xyz(plan[key]) + [0, 0, dz]).tolist()
+    if plan["min_z_pelvis"] is not None:
+        shifted["min_z_pelvis"] += dz
+    geom = plan["obj_geom"]
+    if geom is not None:
+        shifted["obj_geom"] = dict(geom, center_xyz_m=(_xyz(geom["center_xyz_m"]) + [0, 0, dz]).tolist())
+    return shifted
 
 
 def _palm_base_rotation(side, wrist_rot):
@@ -182,10 +203,22 @@ class ManipulationSkills(VisualServo, TactileVerify):
                 seed[12:] = ik["upper_body_mj17"]
         return True
 
-    def walk_to_reach(self, target_xyz_pelvis, preferred_arm="auto", max_steps=3, *,
-                      primitive="auto", obj_3d=None):
+    def walk_to_reach(self, target_xyz_pelvis, preferred_arm="auto", max_steps=5, *,
+                      primitive="auto", obj_3d=None, target_color=None, backend="auto", visual_closed_loop=None):
         target = _xyz(target_xyz_pelvis).copy()
         side = ("left" if target[1] >= 0 else "right") if preferred_arm == "auto" else preferred_arm
+        if not isinstance(max_steps, int) or max_steps < 0:
+            raise ValueError("max_steps must be a non-negative integer")
+        obj = obj_3d if isinstance(obj_3d, dict) else {}
+        hint = target_color or obj.get("color") or obj.get("label")
+        use_visual = bool(visual_closed_loop)
+        if visual_closed_loop is None:
+            use_visual = ((target_color is not None or hint) and hasattr(self, "cameras")
+                          and callable(getattr(getattr(self, "perception", None), "locate", None))
+                          and _has_head_rgbd(self.cameras.get_latest()))
+        if use_visual:
+            return self._walk_visual(target, side, max_steps, primitive, obj_3d, hint, backend)
+
         low, high = palm_bounds(side, self.safety)
         x_max = self.safety.get("comfortable_x_max_m", .46)
         inset = self.safety.get("comfortable_y_inset_m", .04)
@@ -196,8 +229,6 @@ class ManipulationSkills(VisualServo, TactileVerify):
         high[1] -= inset
         # Aim slightly off center so the chosen shoulder faces the object.
         aim = np.clip([.38, .16 if side == "left" else -.16], low[:2], high[:2])
-        if not isinstance(max_steps, int) or max_steps < 0:
-            raise ValueError("max_steps must be a non-negative integer")
         choices = (primitive,) if obj_3d is not None or primitive != "auto" else ("p1", "p2")
         steps = []
         for _ in range(max_steps + 1):
@@ -247,6 +278,132 @@ class ManipulationSkills(VisualServo, TactileVerify):
                     steps_taken=len(steps), steps=steps, final_reachability=dict(reachable=reachable, preferred_arm=side,
                     height_in_workspace=height_ok, target_xyz_pelvis=target.tolist(), estimated=bool(steps)),
                     error=None if reachable else "Target outside IK reach after bounded approach")
+
+    def _walk_visual(self, target, side, max_steps, primitive, obj_3d, hint, backend):
+        low, high = palm_bounds(side, self.safety)
+        x_lo, x_hi = self.safety.get("approach_sweet_x_range_m", [.34, .42])
+        y_tol = float(self.safety.get("approach_sweet_y_tol_m", .10))
+        min_dur = float(self.safety.get("min_effective_walk_dur_s", .90))
+        min_spd = float(self.safety.get("min_effective_walk_speed_mps", .18))
+        max_spd = min(.35, float(self.safety["max_walk_speed_mps"]))
+        max_dur = min(3., float(self.safety["max_walk_duration_s"]))
+        aim = np.array([(x_lo + x_hi) * .5, .16 if side == "left" else -.16])
+
+        def _check_visual_reachable(state, target, obj_3d):
+            height_ok = bool(low[2] <= target[2] <= high[2])
+            if not (height_ok and x_lo <= target[0] <= x_hi and abs(target[1] - aim[1]) <= y_tol):
+                return False, height_ok
+            obj = dict(obj_3d or {}, center_xyz_m=target.tolist())
+            choices = (primitive,) if obj_3d is not None or primitive != "auto" else ("p1", "p2")
+            plans = [compute_pregrasp_pose(side, obj, code, self.cfg) for code in choices]
+            reachable = any(self._reachable_path(side, state, plan) for plan in plans)
+            if not reachable and self.safety.get("enable_low_grasp_squat", True):
+                reachable = any(self._reachable_path(side, state, _shift_plan_z(plan, .06))
+                                for plan in plans if plan["palm_mode"] == "side_envelope")
+            return reachable, height_ok
+
+        steps = []
+        pulse_gain = 1.
+        latest_obj = dict(obj_3d) if isinstance(obj_3d, dict) else None
+        reachable, height_ok = _check_visual_reachable(self._state(), target, latest_obj)
+        visual_verified = reachable
+        error = None
+        if (not reachable and height_ok and max_steps > 0
+                and self.safety.get("enable_approach_arm_tuck", True)
+                and callable(getattr(self, "tuck_arms_for_approach", None))):
+            tuck = self.tuck_arms_for_approach()
+            if isinstance(tuck, dict) and tuck.get("ok") is False:
+                error = tuck.get("error", "Arm tuck failed before approach")
+                return dict(ok=False, visual_verified=visual_verified, needs_relocalize=not visual_verified,
+                            already_reachable=False, steps_taken=0, steps=steps,
+                            relocalized_obj_3d=latest_obj, final_reachability=dict(
+                                reachable=False, preferred_arm=side, height_in_workspace=height_ok,
+                                target_xyz_pelvis=target.tolist(), estimated=not visual_verified),
+                            error=error)
+        while not reachable and height_ok and len(steps) < max_steps:
+            turn = wrap_angle(math.atan2(target[1], target[0]) - math.atan2(aim[1], aim[0]))
+            step_min_spd = min(max_spd, min_spd * pulse_gain)
+            step_min_dur = min(max_dur, min_dur * (1.0 + 0.25 * (pulse_gain - 1.0)))
+            if target[0] < x_lo - .01:
+                back_dist = max(.04, float(aim[0] - target[0])) * pulse_gain
+                speed = min(max_spd, max(step_min_spd, back_dist / step_min_dur))
+                dur = min(max_dur, max(step_min_dur, back_dist / speed))
+                cmd = dict(vx=-float(speed), vy=0., duration_s=float(dur),
+                           pulse_gain=round(pulse_gain, 3))
+            elif abs(turn) > math.radians(35):
+                limit = min(self.safety["max_turn_step_deg"], 60.)
+                cmd = dict(turn_deg=float(np.clip(math.degrees(turn), -limit, limit)))
+            else:
+                delta = target[:2] - aim
+                dist = float(np.linalg.norm(delta))
+                if dist < .015:
+                    break
+                eff_dist = dist * pulse_gain
+                speed = min(max_spd, max(step_min_spd, eff_dist / step_min_dur))
+                dur = min(max_dur, max(step_min_dur, eff_dist / speed))
+                velocity = (delta / dist) * speed
+                cmd = dict(vx=float(velocity[0]), vy=float(velocity[1]), duration_s=float(dur),
+                           pulse_gain=round(pulse_gain, 3))
+
+            steps.append(cmd)
+            visual_verified = False
+            try:
+                if "turn_deg" in cmd:
+                    result = self.turn(delta_deg=cmd["turn_deg"])
+                else:
+                    result = self.walk(vx=cmd["vx"], vy=cmd["vy"], duration_s=cmd["duration_s"])
+            finally:
+                with getattr(self, "_observe_lock", nullcontext()):
+                    self._last_observe = None
+            if not result.get("ok"):
+                error = result.get("error", "Locomotion failed")
+                break
+            self._wait(.35)
+            found = self._relocate_after_walk(target, hint, backend)
+            if not found.get("ok"):
+                error = cmd["relocalize_error"] = found.get("error", "Head localization failed")
+                break
+            latest_obj = found["object_3d"]
+            new_target = _xyz(latest_obj["center_xyz_m"]).copy()
+            advance = float(np.linalg.norm(target[:2] - aim) - np.linalg.norm(new_target[:2] - aim))
+            moved = float(np.linalg.norm(new_target[:2] - target[:2]))
+            cmd.update(actual_advance_m=round(advance, 4), actual_moved_m=round(moved, 4),
+                       measured_xy_m=new_target[:2].round(4).tolist())
+            if "pulse_gain" in cmd:
+                if moved < .035:
+                    pulse_gain = min(1.85, pulse_gain * 1.35)
+                    cmd["deadband_boost"] = True
+                elif moved >= .06 and advance < 0.:
+                    pulse_gain = 1.0
+            target = new_target
+            visual_verified = True
+            reachable, height_ok = _check_visual_reachable(self._state(), target, latest_obj)
+
+        return dict(ok=reachable, visual_verified=visual_verified, needs_relocalize=not visual_verified,
+                    already_reachable=reachable and not steps, steps_taken=len(steps), steps=steps,
+                    relocalized_obj_3d=latest_obj, final_reachability=dict(
+                        reachable=reachable, preferred_arm=side, height_in_workspace=height_ok,
+                        target_xyz_pelvis=target.tolist(), estimated=not visual_verified),
+                    error=None if reachable else error or "Target outside IK reach after bounded approach")
+
+    def _relocate_after_walk(self, target, hint, backend):
+        found = self._locate_at_pregrasp(target, hint, backend)
+        error = found.get("error") or ""
+        detect = getattr(self, "detect_color_blobs_3d", None)
+        if (found.get("ok") or hint not in COLOR_HSV_RANGES or not callable(detect)
+                or not (error.startswith("NO_COLOR_MATCH") or "DEPTH" in error.upper())):
+            return found
+        frames = self.cameras.get_latest()
+        if not _has_head_rgbd(frames):
+            return found
+        pose = self._pose_for_frame(frames)
+        if pose.get("sync_ok") is False or pose.get("connected") is False:
+            return found
+        blobs = detect(frames["ego_view_bgr"], frames["ego_depth_mm"], pose, frames.get("head_intrinsics"))
+        match = max((b for b in blobs if b["color"] == hint), key=lambda b: b["area_px"], default=None)
+        if match is None:
+            return found
+        return self.perception.locate(frames, pose, dict(point_uv=match["pixel_uv"], backend=backend))
 
     def _commanded_palm(self, side):
         seed, quat = self._arm_seed()
@@ -569,11 +726,31 @@ class ManipulationSkills(VisualServo, TactileVerify):
             if (cfg.get("enable_pregrasp_relocalize", True) and (tabletop or plan["obj_geom"])
                     and (obj or hint or target_prompt is not None) and hasattr(self, "cameras")
                     and callable(getattr(getattr(self, "perception", None), "locate", None))):
-                frames = self.cameras.get_latest()
-                if isinstance(frames, dict):
-                    bgr, depth = frames.get("ego_view_bgr"), frames.get("ego_depth_mm")
-                    enable_relocalize = (isinstance(bgr, np.ndarray) and isinstance(depth, np.ndarray)
-                                         and depth.ndim == 2 and bgr.shape == (*depth.shape, 3))
+                enable_relocalize = _has_head_rgbd(self.cameras.get_latest())
+
+        use_squat = (tabletop and self.safety.get("enable_low_grasp_squat", True)
+                     and plan["palm_mode"] == "side_envelope"
+                     and grasp[2] < float(self.safety.get("low_grasp_z_thresh_m", -.005))
+                     and callable(getattr(self, "squat", None)) and self._is_live_pose())
+        squat_h = float(self.safety.get("low_grasp_squat_height_m", .72))
+
+        def do_squat():
+            nonlocal plan, pre, grasp, lift, center, table_z, floor, initial_floor
+            result = self.squat(height_m=squat_h)
+            if not result.get("ok"):
+                return result
+            self._squatted_for_pick = True
+            # Keep the same table clearance until the settled head frame refines the plan.
+            dz = max(0., .785 - squat_h)
+            plan = _shift_plan_z(plan, dz)
+            pre, grasp, lift = (_xyz(plan[k]) for k in ("pre_grasp_xyz", "grasp_xyz", "lift_xyz"))
+            center = (_xyz(center) + [0, 0, dz]).tolist()
+            ready[2] += dz
+            if table_z is not None:
+                table_z += dz
+            floor = plan["min_z_pelvis"]
+            initial_floor = floor if floor is not None and start[2] >= floor else None
+            return result
 
         def relocalize():
             nonlocal plan, grasp, lift, center, table_z, floor, remaining, obj
@@ -702,11 +879,13 @@ class ManipulationSkills(VisualServo, TactileVerify):
                                     support_confirmed=True, object_info=None)
             return result
 
-        stages = [
-            ("open", open_hand),
+        stages = [("open", open_hand)]
+        if use_squat:
+            stages.append(("squat", do_squat))
+        stages.extend([
             ("raise", lambda: self.move_arm(side, xyz=ready, min_z_pelvis=initial_floor, **opts)),
             ("pre_grasp", lambda: self.move_arm(side, xyz=pre, linear=True, min_z_pelvis=floor, **opts)),
-        ]
+        ])
         if tabletop:
             stages.append(("pre_shape", lambda: self._pre_shape(side, plan)))
         if enable_relocalize:
@@ -725,6 +904,8 @@ class ManipulationSkills(VisualServo, TactileVerify):
             arm = self._arm_state[side]
             arm.update(action_id=_action_id, epoch=arm["epoch"] + 1)
         result = self._sequence(stages)
+        if use_squat and getattr(self, "_squatted_for_pick", False):
+            result.update(squat_assist=True, squat_height_m=squat_h)
         lift_clamped = None
         for stage in result["stages"]:
             if stage["stage"] == "relocalize":
@@ -749,8 +930,27 @@ class ManipulationSkills(VisualServo, TactileVerify):
                         palm_xy_offset_from_obj_m=(grasp_palm[:2] - np.asarray(center, float)[:2]).tolist())
             self._set_arm_state(side, object_info=held)
             result["held_object"] = held
+            if use_squat:
+                self._restore_pick_height(result)
         return dict(result, plan=plan, action_id=_action_id, execution_granted=True,
                     epoch=st["epoch"], grasp_phase=st["grasp_phase"])
+
+    def _restore_pick_height(self, result):
+        # A failed stand must not erase the confirmed grasp or prevent a later recovery.
+        stand = self._sequence([("stand", lambda: self.squat(height_m=None))])
+        result["stages"].extend(stand["stages"])
+        if stand["ok"]:
+            self._squatted_for_pick = False
+        else:
+            result.update(ok=False, failed_stage="stand", error=stand["error"])
+
+    def safe_recover(self, side, retract_z_m=.10, retract_x_m=-.06, go_home=False,
+                     action_id=None, epoch=None, allow_open=None, force_open=False):
+        result = super().safe_recover(side, retract_z_m, retract_x_m, go_home,
+                                      action_id, epoch, allow_open, force_open)
+        if result["ok"] and getattr(self, "_squatted_for_pick", False):
+            self._restore_pick_height(result)
+        return result
 
     def _verify_release(self, side):
         deadline = time.monotonic() + .8

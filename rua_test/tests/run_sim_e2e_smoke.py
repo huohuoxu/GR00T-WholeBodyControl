@@ -8,6 +8,7 @@ import threading
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from rua_test.agent_api.demo_rua_episode import bottle_after_walk
 from rua_test.rua_cli import call_daemon
 
 
@@ -80,12 +81,11 @@ def run(url, backend, enable_wrist_align=False):
         bottle = locate("blue")
         require(.14 < bottle["extent_xyz_m"][2] < .23, f"Unexpected bottle extent_xyz_m={bottle['extent_xyz_m']}")
         reach = request("/walk_to_reach", dict(target_xyz_pelvis=bottle["center_xyz_m"],
-                                               preferred_arm="left", max_steps=3,
+                                               preferred_arm="left", max_steps=5, target_color="blue", backend=backend,
                                                obj_3d=bottle, primitive="p1"))
         print("Approach", reach, flush=True)
-        if reach["steps_taken"]:
-            bottle = locate("blue")
-            require(.14 < bottle["extent_xyz_m"][2] < .23, f"Lost bottle, extent_xyz_m={bottle['extent_xyz_m']}")
+        bottle = bottle_after_walk(reach, bottle, locate)
+        require(.14 < bottle["extent_xyz_m"][2] < .23, f"Lost bottle, extent_xyz_m={bottle['extent_xyz_m']}")
         pick = request("/pick_object", dict(side="left", target_xyz_or_obj3d=bottle, primitive="p1",
                                            enable_fk_trim=True, enable_wrist_align=enable_wrist_align,
                                            target_color="blue", backend=backend))

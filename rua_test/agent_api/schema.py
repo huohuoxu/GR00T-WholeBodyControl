@@ -39,6 +39,7 @@ _FIELDS = {
     "epoch": dict(type="integer", minimum=0),
     "force_open": dict(type="boolean"),
     "verify_release": dict(type="boolean"),
+    "visual_closed_loop": dict(type="boolean"),
     "max_steps": dict(type="integer", minimum=0),
     "speed_mps": dict(type="number", exclusiveMinimum=0, maximum=.35),
     "height_m": dict(type="number", minimum=.50, maximum=.78),
@@ -64,7 +65,8 @@ def _schema(name):
             spec = _choice(*(["auto"] if name in ("pick_object", "walk_to_reach") else []), *_PRIMITIVES)
             spec["description"] = "P1 bottle, P2 apple, P3 block, P4 card, P5 hook, P6 cup."
         elif key == "backend":
-            spec = _choice("auto", "fallback", "sam2_tiny", "depth_flood" if name == "locate_3d" else "color")
+            extra = "depth_flood" if name in ("locate_3d", "walk_to_reach") else "color"
+            spec = _choice("auto", "fallback", "sam2_tiny", extra)
         else:
             spec = dict(_FIELDS.get(key, dict(type="boolean" if isinstance(default, bool) else "number")))
         if default is Parameter.empty:

@@ -142,14 +142,12 @@ class G1RuaRobot:
         except (TypeError, ValueError, OverflowError) as exc:
             return failure("walk_to", "INVALID_ARGUMENT", exc)
 
-    def walk_to_reach(self, target_xyz_pelvis, preferred_arm="auto", max_steps=3,
-                      primitive="auto", obj_3d=None):
-        """Approach an object within arm reach. Refresh its coordinates after walking."""
-        kwargs = dict(target_xyz_pelvis=target_xyz_pelvis, preferred_arm=preferred_arm,
-                      max_steps=max_steps, primitive=primitive)
-        if obj_3d is not None:
-            kwargs["obj_3d"] = obj_3d
-        return self._call("walk_to_reach", **kwargs)
+    def walk_to_reach(self, target_xyz_pelvis, preferred_arm="auto", max_steps=5,
+                      primitive="auto", obj_3d=None, target_color=None, backend="auto", visual_closed_loop=None):
+        """Approach within arm reach. Supply a color for RGB-D feedback. Refresh if needs_relocalize."""
+        return self._call("walk_to_reach", target_xyz_pelvis=target_xyz_pelvis, preferred_arm=preferred_arm,
+                          max_steps=max_steps, primitive=primitive, obj_3d=obj_3d, target_color=target_color,
+                          backend=backend, visual_closed_loop=visual_closed_loop)
 
     def set_torso_height(self, height_m=None):
         """Squat to the specified height in meters, or stand when omitted."""

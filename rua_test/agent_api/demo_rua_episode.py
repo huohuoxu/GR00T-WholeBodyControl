@@ -1,8 +1,22 @@
 """Move the blue bottle to the purple tray in a fresh edu_u8_rua_bench simulation."""
 import argparse
+import math
 import time
 
 from . import G1RuaRobot, dispatch_tool_call
+
+
+def bottle_after_walk(reach, bottle, locate):
+    """Reuse the final RGB-D measurement when it includes the supporting plane."""
+    obj = reach.get("relocalized_obj_3d")
+    if (isinstance(obj, dict) and not reach.get("needs_relocalize")
+            and obj.get("table_z_m") is not None
+            and all(isinstance(obj.get(k), list) and len(obj[k]) == 3 and all(map(math.isfinite, obj[k]))
+                    for k in ("center_xyz_m", "extent_xyz_m"))):
+        return obj
+    if reach.get("already_reachable"):
+        return bottle
+    return locate("blue")
 
 
 def run(robot, backend="auto"):
@@ -31,14 +45,9 @@ def run(robot, backend="auto"):
         call("engage")
         time.sleep(1.5)
         bottle = locate("blue")
-        # Visual closed-loop walk until the bottle is comfortably inside left-arm reach.
-        for _ in range(3):
-            reach = bottle.get("reachability") or {}
-            if bottle["center_xyz_m"][0] <= 0.46 and reach.get("reachable_left", True):
-                break
-            call("walk_to_reach", target_xyz_pelvis=bottle["center_xyz_m"], preferred_arm="left",
-                 obj_3d=bottle, primitive="p1")
-            bottle = locate("blue")
+        reach = call("walk_to_reach", target_xyz_pelvis=bottle["center_xyz_m"], preferred_arm="left",
+                     max_steps=5, obj_3d=bottle, primitive="p1", target_color="blue", backend=backend)
+        bottle = bottle_after_walk(reach, bottle, locate)
         if not (.14 < bottle["extent_xyz_m"][2] < .23):
             raise RuntimeError("Unexpected bottle geometry")
         call("pick_object", side="left", target_xyz_or_obj3d=bottle, primitive="p1",

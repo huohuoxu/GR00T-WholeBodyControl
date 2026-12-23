@@ -40,6 +40,12 @@ from rua_test.core.kinematics_ik import G1KinematicsIK, clamp_palm, trajectory_d
 from rua_test.skills import COMMANDS, ManipulationSkills
 from rua_test.core.sonic_zmq_bridge import DEFAULT_UPPER17_MUJOCO, SonicZmqBridge, wrap_angle
 
+WALK_CLEAR_UPPER17 = np.array([
+    0.0, 0.0, 0.0,
+    +0.65, +0.32, 0.0, -0.85, 0.0, 0.0, 0.0,
+    +0.65, -0.32, 0.0, -0.85, 0.0, 0.0, 0.0,
+], dtype=np.float64)
+
 
 def _sync_info(state):
     return {key: state[key] for key in ("sync_ok", "pose_image_skew_ms") if key in state}
@@ -753,6 +759,40 @@ class RuaControllerDaemon(ManipulationSkills):
         self._schedule_upper_body(joints, duration_s, "MOVE_BIMANUAL")
         return dict(ik, left_ik_xyz=ik["left_achieved_xyz"], right_ik_xyz=ik["right_achieved_xyz"],
                     measured_fk_after=self.get_full_status()["fk"])
+
+    def tuck_arms_for_approach(self, duration_s: float = 0.8) -> Dict[str, Any]:
+        if not self.engaged:
+            self.engage()
+        rstate = self.sonic.get_robot_state()
+        with self._lock:
+            self._wait()
+            q_cur = self.ub_q_goal.copy() if self.upper_active else (
+                rstate["body_q"][12:29].copy() if rstate["connected"] else DEFAULT_UPPER17_MUJOCO.copy()
+            )
+            already_active = self.upper_active
+            left_st = self._arm_state["left"]
+            right_st = self._arm_state["right"]
+            left_holding = bool(
+                left_st.get("grasp_phase", "IDLE") != "IDLE"
+                or left_st.get("object_info")
+                or left_st.get("holding_confidence", "NONE") not in (None, "NONE")
+            )
+            right_holding = bool(
+                right_st.get("grasp_phase", "IDLE") != "IDLE"
+                or right_st.get("object_info")
+                or right_st.get("holding_confidence", "NONE") not in (None, "NONE")
+            )
+        q_goal = q_cur.copy()
+        if not left_holding and not right_holding:
+            q_goal[0:3] = WALK_CLEAR_UPPER17[0:3]
+        if not left_holding:
+            q_goal[3:10] = WALK_CLEAR_UPPER17[3:10]
+        if not right_holding:
+            q_goal[10:17] = WALK_CLEAR_UPPER17[10:17]
+        if float(np.max(np.abs(q_goal - q_cur))) < 0.08 and already_active:
+            return dict(ok=True, skipped=True)
+        self._schedule_upper_body(q_goal, duration_s, "TUCK_ARMS (table-clear walk)")
+        return dict(ok=True, skipped=False)
 
     def home_arms(self, release_override: bool = False, duration_s: float = 1.6) -> Dict[str, Any]:
         if not self.engaged:
