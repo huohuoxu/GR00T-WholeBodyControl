@@ -40,7 +40,12 @@ from g1_edu_u8.vla_data_collector.layout_46d import (
     resize_with_pad_rgb224,
 )
 from g1_edu_u8.vla_data_collector.lerobot_v21_writer import IncrementalLeRobotV21Writer
-from g1_edu_u8.vla_data_collector.remote_uploader import RemoteDatasetUploader, RemoteTargetConfig
+from g1_edu_u8.vla_data_collector.remote_uploader import (
+    RemoteDatasetUploader,
+    RemoteTargetConfig,
+    _check_remote_overwrite_guard,
+    _safe_unlink_verified_file,
+)
 
 
 class TestLayout46D(unittest.TestCase):
@@ -143,6 +148,7 @@ class TestLeRobotV21WriterAndRemoteConfig(unittest.TestCase):
                 repo_id=repo_id,
                 local_raw_root=raw_root,
                 fps=30,
+                image_format="png",
             )
 
             def _make_ep(n_t: int, seed: int):
@@ -172,7 +178,7 @@ class TestLeRobotV21WriterAndRemoteConfig(unittest.TestCase):
             # Ensure raw `.npz` lives OUTSIDE lerobot dir
             self.assertNotIn(str(lerobot_home), str(info0.raw_npz_abs_path))
 
-            # Re-instantiate writer to test clean resume numbering
+            # Re-instantiate writer with default JPEG q=92 to test clean resume + mixed PNG/JPEG episodes
             writer2 = IncrementalLeRobotV21Writer(
                 local_lerobot_home=lerobot_home,
                 repo_id=repo_id,
@@ -212,6 +218,15 @@ class TestLeRobotV21WriterAndRemoteConfig(unittest.TestCase):
             decoded = np.asarray(Image.open(io.BytesIO(img0_bytes)))
             np.testing.assert_array_equal(decoded, h0[0])
 
+            # Verify ep1 JPEG bytes decode cleanly to (224, 224, 3) RGB uint8
+            tbl1 = pq.read_table(info1.parquet_abs_path)
+            img1_entry = tbl1["head_image_left"][0].as_py()
+            self.assertTrue(img1_entry["path"].endswith(".jpg"))
+            self.assertTrue(img1_entry["bytes"].startswith(b"\xff\xd8"))
+            dec1 = np.asarray(Image.open(io.BytesIO(img1_entry["bytes"])))
+            self.assertEqual(dec1.shape, (224, 224, 3))
+            self.assertEqual(dec1.dtype, np.uint8)
+
             # Verify episodes_stats.jsonl image stat nesting (3, 1, 1)
             stats_lines = (ds_dir / "meta" / "episodes_stats.jsonl").read_text(encoding="utf-8").splitlines()
             self.assertEqual(len(stats_lines), 2)
@@ -222,6 +237,9 @@ class TestLeRobotV21WriterAndRemoteConfig(unittest.TestCase):
 
     def test_remote_target_defaults_and_dynamic_path_updates(self) -> None:
         cfg = RemoteTargetConfig()
+        self.assertFalse(cfg.auto_upload)
+        self.assertFalse(cfg.cleanup_local_after_sync)
+        self.assertAlmostEqual(cfg.max_upload_mbs, 1.5, places=3)
         self.assertEqual(
             cfg.full_remote_lerobot_dir(),
             f"{DEFAULT_REMOTE_LEROBOT_HOME}/{DEFAULT_REPO_ID}",
@@ -238,12 +256,113 @@ class TestLeRobotV21WriterAndRemoteConfig(unittest.TestCase):
                 {
                     "full_remote_lerobot_dir": "/data/nvme/LLM1/xuyan/G1_OpenHLM/datasets/lerobot/g1_brainco_data/g1_brainco_real_shelf46",
                     "remote_password": "secret_in_ram_only",
+                    "cleanup_local_after_sync": True,
                 }
             )
             self.assertEqual(pub["repo_id"], "g1_brainco_data/g1_brainco_real_shelf46")
             self.assertEqual(pub["raw_dataset_name"], "real_shelf46")
+            self.assertTrue(pub["cleanup_local_after_sync"])
             self.assertTrue(pub["has_remote_password"])
             self.assertNotIn("secret_in_ram_only", json.dumps(pub))
+
+            # Verify safe verified unlink: refuses size mismatch and meta/ files, deletes exact-size parquet/npz
+            p_root = Path(tmpdir)
+            meta_file = p_root / "meta" / "info.json"
+            meta_file.parent.mkdir(parents=True, exist_ok=True)
+            meta_file.write_text("{}", encoding="utf-8")
+            pq_file = p_root / "data" / "chunk-000" / "episode_000000.parquet"
+            pq_file.parent.mkdir(parents=True, exist_ok=True)
+            pq_file.write_bytes(b"0123456789")
+            npz_file = p_root / "raw" / "npz" / "episode_000000.npz"
+            npz_file.parent.mkdir(parents=True, exist_ok=True)
+            npz_file.write_bytes(b"abcdef")
+
+            # Must refuse meta/ file even if size matches
+            ok_m, _ = _safe_unlink_verified_file(meta_file, 2)
+            self.assertFalse(ok_m)
+            self.assertTrue(meta_file.exists())
+
+            # Must refuse size mismatch
+            ok_bad, _ = _safe_unlink_verified_file(pq_file, 999)
+            self.assertFalse(ok_bad)
+            self.assertTrue(pq_file.exists())
+
+            # Must delete exact-size .parquet and .npz
+            ok_pq, fb_pq = _safe_unlink_verified_file(pq_file, 10)
+            ok_npz, fb_npz = _safe_unlink_verified_file(npz_file, 6)
+            self.assertTrue(ok_pq and ok_npz)
+            self.assertEqual(fb_pq, 10)
+            self.assertEqual(fb_npz, 6)
+            self.assertFalse(pq_file.exists())
+            self.assertFalse(npz_file.exists())
+            self.assertTrue(meta_file.exists())
+
+    def test_remote_overwrite_guard_blocks_clobber_and_allows_batch_resume(self) -> None:
+        class _FakeSFTPFile:
+            def __init__(self, data: bytes) -> None:
+                self._data = data
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self) -> bytes:
+                return self._data
+
+        class _FakeSFTP:
+            def __init__(self, files: dict[str, bytes]) -> None:
+                self._files = files
+
+            def open(self, path: str, mode: str = "r"):
+                if path not in self._files:
+                    raise OSError(f"No such file: {path}")
+                return _FakeSFTPFile(self._files[path])
+
+            def stat(self, path: str):
+                if path not in self._files:
+                    raise OSError(f"No such file: {path}")
+                return {"size": len(self._files[path])}
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            local_ds = Path(tmpdir) / "ds"
+            (local_ds / "meta").mkdir(parents=True)
+            remote_dir = "/remote/lerobot/g1_brainco_data/real46"
+
+            # Case 1: Fresh machine (local=1) trying to upload ep_0 while remote has 69 episodes -> BLOCK!
+            (local_ds / "meta" / "info.json").write_text(json.dumps({"total_episodes": 1}), encoding="utf-8")
+            sftp_69 = _FakeSFTP(
+                {
+                    f"{remote_dir}/meta/info.json": json.dumps({"total_episodes": 69}).encode("utf-8"),
+                    f"{remote_dir}/data/chunk-000/episode_000000.parquet": b"old_ep0",
+                }
+            )
+            with self.assertRaises(RuntimeError) as ctx1:
+                _check_remote_overwrite_guard(sftp_69, local_ds, remote_dir, "data/chunk-000/episode_000000.parquet", 0)
+            self.assertIn("防覆盖拦截", str(ctx1.exception))
+            self.assertIn("69", str(ctx1.exception))
+
+            # Case 2: Fresh machine with 80 offline episodes trying to upload ep_0 (already on remote) -> BLOCK!
+            (local_ds / "meta" / "info.json").write_text(json.dumps({"total_episodes": 80}), encoding="utf-8")
+            with self.assertRaises(RuntimeError) as ctx2:
+                _check_remote_overwrite_guard(sftp_69, local_ds, remote_dir, "data/chunk-000/episode_000000.parquet", 0)
+            self.assertIn("防覆盖拦截", str(ctx2.exception))
+            self.assertIn("episode_000000.parquet", str(ctx2.exception))
+
+            # Case 3: Normal same-machine batch upload (local=71, ep_69 already uploaded so remote info=71,
+            # now uploading ep_70 which does not exist on remote yet) -> ALLOW!
+            (local_ds / "meta" / "info.json").write_text(json.dumps({"total_episodes": 71}), encoding="utf-8")
+            sftp_batch = _FakeSFTP(
+                {
+                    f"{remote_dir}/meta/info.json": json.dumps({"total_episodes": 71}).encode("utf-8"),
+                    f"{remote_dir}/data/chunk-000/episode_000069.parquet": b"ep69",
+                }
+            )
+            _check_remote_overwrite_guard(sftp_batch, local_ds, remote_dir, "data/chunk-000/episode_000070.parquet", 70)
+
+            # Case 4: Brand-new remote directory (empty) -> ALLOW!
+            _check_remote_overwrite_guard(_FakeSFTP({}), local_ds, remote_dir, "data/chunk-000/episode_000000.parquet", 0)
 
 
 if __name__ == "__main__":

@@ -202,12 +202,12 @@
         <div class="controls-bar">
           <button id="btnStart" class="btn-start" onclick="actStart()">▶ 开始采集 [Space]</button>
           <button id="btnStop" class="btn-stop" onclick="actStop()" disabled>⏹ 停止采集 [S]</button>
-          <button id="btnIngest" class="btn-ingest" onclick="actIngest()" disabled>⬆ 入库并上传 .150 [Enter]</button>
+          <button id="btnIngest" class="btn-ingest" onclick="actIngest()" disabled>💾 本地极速入库 [Enter]</button>
           <button id="btnDiscard" class="btn-discard" onclick="actDiscard()" disabled>🗑 丢弃本轮 [Backspace]</button>
         </div>
 
         <div id="recBanner" class="hint" style="margin-top:8px;">
-          工作流：按下「开始采集」→ 遥操员执行任务 → 按下「停止采集」体检 → 按下「入库并上传 .150」→ 遥操员带 G1 复位准备下一轮。
+          工作流：按下「开始采集」→ 遥操员执行任务 → 按下「停止采集」体检 → 按下「入库」（默认仅本地落盘避免与 PICO 抢 Wi-Fi，批间点右侧「一键同步 .150」统一上传）。
         </div>
 
         <div id="reviewBox" class="review-box">
@@ -295,10 +295,22 @@
             <label class="fld">跳板机 (留空则直连 .150)</label>
             <input type="text" id="inJumpHost" />
           </div>
-          <div style="display:flex; align-items:flex-end; gap:10px; padding-bottom:4px;">
-            <label style="font-size:12px;"><input type="checkbox" id="inAutoUpload" checked /> 入库自动传 .150</label>
-            <label style="font-size:12px;"><input type="checkbox" id="inSyncRaw" checked /> 同步 raw .npz</label>
+          <div>
+            <label class="fld">后台上传限速 MB/s（默认 1.5 防挤占 PICO，0=不限速）</label>
+            <input type="text" id="inMaxUploadMbs" value="1.5" />
           </div>
+        </div>
+
+        <div class="form-row-1" style="display:flex; flex-wrap:wrap; gap:12px; padding:2px 0;">
+          <label style="font-size:12px;" title="遥操期间建议关闭，待采完一批休息时点下方一键同步，避免与 PICO 抢占同一 Wi-Fi">
+            <input type="checkbox" id="inAutoUpload" /> 边采边自动上传 .150（建议关闭，防头显断流）
+          </label>
+          <label style="font-size:12px;">
+            <input type="checkbox" id="inSyncRaw" checked /> 同步 raw .npz
+          </label>
+          <label style="font-size:12px;" title="每条上传到 .150 并核验远端文件字节大小完全一致后，自动删除本机该条 .parquet/.npz，仅保留 meta/ 用于无缝续采">
+            <input type="checkbox" id="inCleanupLocal" /> 同步 .150 成功后自动清理本地 .parquet/.npz（仅留 meta/）
+          </label>
         </div>
 
         <div class="form-row">
@@ -316,7 +328,9 @@
           <button class="btn-sm" style="background:#1f6feb; border-color:#388bfd;" onclick="saveConfig()">💾 保存配置/切换路径</button>
           <button class="btn-sm" onclick="testRemote()">🔌 测试 .150 连接</button>
           <button class="btn-sm" onclick="pullRemoteMeta()" title="本地为空但 .150 已有分集时拉取 meta 续采">⬇ 拉取 .150 元数据续采</button>
-          <button class="btn-sm" onclick="syncPending()">🔄 补传待同步分集</button>
+          <button id="btnSyncPending" class="btn-sm" style="background:#238636; border-color:#2ea043;" onclick="syncPending(false)" title="按限速后台同步待传分集（遥操期间安全）">🔄 限速同步待传到 .150</button>
+          <button id="btnSyncFast" class="btn-sm" onclick="syncPending(true)" title="休息/停机时全速上传所有待传分集">⚡ 全速批量上传（休息时用）</button>
+          <button class="btn-sm" onclick="cleanupSyncedLocal()" title="逐条核验 .150 文件字节大小一致后，清理之前已同步的本地 .parquet/.npz，仅保留 meta/">🧹 清理已同步本地文件</button>
         </div>
         <div id="remoteProbeMsg" class="hint" style="margin-top:6px;"></div>
       </div>
@@ -400,6 +414,8 @@ function collectConfigPatch() {
     jump_host: jmp.host,
     auto_upload: document.getElementById("inAutoUpload").checked,
     sync_raw_npz: document.getElementById("inSyncRaw").checked,
+    cleanup_local_after_sync: document.getElementById("inCleanupLocal").checked,
+    max_upload_mbs: parseFloat(document.getElementById("inMaxUploadMbs").value) || 0,
   };
   const rpwd = document.getElementById("inRemotePwd").value;
   const jpwd = document.getElementById("inJumpPwd").value;
@@ -438,12 +454,26 @@ async function pullRemoteMeta() {
   } catch (e) { showToast("拉取失败：" + e.message, true); }
 }
 
-async function syncPending() {
+async function syncPending(unlimited = false) {
   try {
-    const res = await apiPost("/api/remote/sync_pending", {});
+    const patch = collectConfigPatch();
+    patch.unlimited_speed = !!unlimited;
+    const res = await apiPost("/api/remote/sync_pending", patch);
     renderStatus(res.status);
-    showToast(`已将 ${res.queued} 条待同步分集加入上传队列`);
+    showToast(`已将 ${res.queued} 条待同步分集加入${unlimited ? "全速" : "限速"}上传队列`);
   } catch (e) { showToast("同步失败：" + e.message, true); }
+}
+
+async function cleanupSyncedLocal() {
+  if (!confirm("将连接 .150 逐条核验远端文件字节大小一致后，删除本机已同步的 .parquet 和 .npz（保留 meta/ 以便续采）。确认继续？")) {
+    return;
+  }
+  try {
+    showToast("正在核验 .150 并清理已同步本地大文件...");
+    const res = await apiPost("/api/remote/cleanup_synced", collectConfigPatch());
+    renderStatus(res.status);
+    showToast(res.cleanup.message || "清理完成");
+  } catch (e) { showToast("清理失败：" + e.message, true); }
 }
 
 async function actStart() {
@@ -471,7 +501,8 @@ async function actIngest() {
     const res = await apiPost("/api/record/ingest", {});
     renderStatus(res.status);
     const info = res.ingested;
-    showToast(`ep_${String(info.episode_index).padStart(6, "0")} 已本地写完 (${info.write_s}s) 并加入 .150 上传队列！`);
+    const suffix = info.auto_upload ? "并加入限速上传队列" : "（已本地保存，休息时点右侧一键同步 .150）";
+    showToast(`ep_${String(info.episode_index).padStart(6, "0")} 入库完成 (${info.write_s}s, ${Math.round(info.parquet_kb / 102.4) / 10}MB) ${suffix}`);
   } catch (e) { showToast("入库失败：" + e.message, true); }
 }
 
@@ -580,7 +611,13 @@ function renderStatus(st) {
     ? `${rc.remote_user}@${rc.remote_host}:${rc.full_remote_raw_npz_dir}`
     : "已关闭 raw .npz 远端同步（仅本地保留）";
   document.getElementById("epCountBadge").textContent =
-    `本地 ${st.dataset.total_episodes} 条 (${st.dataset.total_frames}帧) | 已同步 ${st.remote.synced_episodes}`;
+    `本地 ${st.dataset.total_episodes} 条 | 已同步 ${st.remote.synced_episodes} | 待传 ${st.remote.pending_episodes}`;
+  const btnIng = document.getElementById("btnIngest");
+  btnIng.textContent = rc.auto_upload ? "⬆ 入库并限速上传 .150 [Enter]" : "💾 本地极速入库 [Enter]";
+  const btnSync = document.getElementById("btnSyncPending");
+  btnSync.textContent = st.remote.pending_episodes > 0
+    ? `🔄 限速同步待传 (${st.remote.pending_episodes}条)`
+    : "🔄 限速同步待传到 .150";
   document.getElementById("localDirHint").textContent = st.dataset.dataset_dir;
   document.getElementById("remoteProbeMsg").textContent =
     (probe.checked_at ? `[${probe.checked_at}] ` : "") + (probe.message || "") +
@@ -599,6 +636,8 @@ function renderStatus(st) {
     document.getElementById("inJumpHost").value = rc.jump_host ? `${rc.jump_user}@${rc.jump_host}` : "";
     document.getElementById("inAutoUpload").checked = !!rc.auto_upload;
     document.getElementById("inSyncRaw").checked = !!rc.sync_raw_npz;
+    document.getElementById("inCleanupLocal").checked = !!rc.cleanup_local_after_sync;
+    document.getElementById("inMaxUploadMbs").value = String(rc.max_upload_mbs ?? 1.5);
     if (rc.has_remote_password) document.getElementById("inRemotePwd").placeholder = "已加载会话密码（内存中）";
     if (rc.has_jump_password) document.getElementById("inJumpPwd").placeholder = "已加载跳板密码（内存中）";
   }
@@ -641,9 +680,13 @@ function renderStatus(st) {
   } else {
     tbody.innerHTML = eps.map(e => {
       let stTag = `<span class="badge">${e.status}</span>`;
-      if (e.status === "synced") stTag = `<span class="badge ok">已同步 ✅ ${e.upload_s ?? ""}s</span>`;
+      if (e.status === "synced") {
+        const cleanedHint = e.local_cleaned ? " · 已清本地" : "";
+        stTag = `<span class="badge ok">已同步 ✅ ${e.upload_s ?? ""}s${cleanedHint}</span>`;
+      }
       else if (e.status === "uploading") stTag = `<span class="badge warn">上传中 ⏳</span>`;
       else if (e.status === "queued") stTag = `<span class="badge warn">排队中</span>`;
+      else if (e.status === "local_only") stTag = `<span class="badge warn">待同步 .150</span>`;
       else if (e.status === "failed") stTag = `<span class="badge err" title="${(e.error || "").replace(/"/g, "&quot;")}">失败 ⚠️</span>`;
       return `<tr>
         <td class="mono">#${String(e.episode_index).padStart(4, "0")}</td>
@@ -678,7 +721,7 @@ async function poll() {
     const resp = await fetch("/api/status", { cache: "no-store" });
     if (resp.ok) renderStatus(await resp.json());
   } catch (_) {}
-  setTimeout(poll, 450);
+  setTimeout(poll, 800);
 }
 poll();
 </script>

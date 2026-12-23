@@ -11,6 +11,7 @@ Runs a zero-external-CDN ThreadingHTTPServer (default http://127.0.0.1:8088) pro
 from __future__ import annotations
 
 import argparse
+import gc
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -186,6 +187,8 @@ class DataCollectionController:
             raw_sidecar=payload["raw_sidecar"],
         )
         write_s = round(time.monotonic() - t0, 2)
+        del payload
+        gc.collect()
         self.uploader.enqueue_episode(ep_info, writer.dataset_dir)
         with self._lock:
             self._last_ingest_info = {
@@ -205,17 +208,22 @@ class DataCollectionController:
         probe = self.uploader.test_connection()
         return {"ok": bool(probe.get("connected")), "probe": probe, "status": self.status_dict()}
 
-    def sync_pending(self) -> Dict[str, Any]:
+    def sync_pending(self, *, unlimited_speed: bool = False) -> Dict[str, Any]:
         cfg = self.uploader.get_config()
         writer = self._get_writer(cfg.repo_id, cfg.resolved_raw_name())
-        n = self.uploader.sync_all_pending(cfg.repo_id, writer.dataset_dir)
-        return {"ok": True, "queued": n, "status": self.status_dict()}
+        n = self.uploader.sync_all_pending(cfg.repo_id, writer.dataset_dir, unlimited_speed=unlimited_speed)
+        return {"ok": True, "queued": n, "unlimited_speed": unlimited_speed, "status": self.status_dict()}
 
     def pull_remote_meta(self) -> Dict[str, Any]:
         cfg = self.uploader.get_config()
         writer = self._get_writer(cfg.repo_id, cfg.resolved_raw_name())
         res = self.uploader.pull_remote_meta_to_local(writer.dataset_dir)
         return {"ok": bool(res.get("ok")), "pull": res, "status": self.status_dict()}
+
+    def cleanup_synced_local(self) -> Dict[str, Any]:
+        cfg = self.uploader.get_config()
+        res = self.uploader.cleanup_synced_local_files(cfg.repo_id)
+        return {"ok": bool(res.get("ok")), "cleanup": res, "status": self.status_dict()}
 
     def status_dict(self) -> Dict[str, Any]:
         cfg = self.uploader.get_config()
@@ -350,10 +358,21 @@ def make_http_server(
                     self._send_json(controller.test_remote_connection())
                     return
                 if path == "/api/remote/sync_pending":
-                    self._send_json(controller.sync_pending())
+                    if body:
+                        controller.uploader.update_config(body)
+                    self._send_json(
+                        controller.sync_pending(unlimited_speed=bool(body.get("unlimited_speed", False)))
+                    )
                     return
                 if path == "/api/remote/pull_meta":
+                    if body:
+                        controller.uploader.update_config(body)
                     self._send_json(controller.pull_remote_meta())
+                    return
+                if path == "/api/remote/cleanup_synced":
+                    if body:
+                        controller.uploader.update_config(body)
+                    self._send_json(controller.cleanup_synced_local())
                     return
                 if path == "/api/hand/config":
                     res = controller.hand_poller.post_bridge_json("/config", body)
@@ -393,6 +412,22 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--repo-id", default=DEFAULT_REPO_ID)
     p.add_argument("--prompt", default=DEFAULT_TASK_PROMPT)
     p.add_argument("--fps", type=int, default=DEFAULT_FPS)
+    p.add_argument(
+        "--auto-upload",
+        action="store_true",
+        help="Auto-upload immediately after each ingest (default: off to keep PICO Wi-Fi congestion-free)",
+    )
+    p.add_argument(
+        "--max-upload-mbs",
+        type=float,
+        default=1.5,
+        help="Background SFTP bandwidth cap in MB/s (0=unlimited, default: 1.5 MB/s)",
+    )
+    p.add_argument(
+        "--cleanup-local-after-sync",
+        action="store_true",
+        help="Auto-delete local .parquet/.npz (keeping meta/) after verified upload to .150",
+    )
     return p.parse_args()
 
 
@@ -406,6 +441,9 @@ def main() -> None:
         remote_lerobot_home=args.remote_lerobot_home,
         remote_raw_root=args.remote_raw_root,
         repo_id=args.repo_id,
+        auto_upload=bool(args.auto_upload),
+        max_upload_mbs=float(args.max_upload_mbs),
+        cleanup_local_after_sync=bool(args.cleanup_local_after_sync),
     )
     controller = DataCollectionController(
         local_data_root=Path(args.local_data_root),

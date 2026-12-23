@@ -107,10 +107,15 @@ def _atomic_write_text(path: Path, text: str) -> None:
     os.replace(tmp, path)
 
 
-def _encode_rgb_png_bytes(img_rgb: np.ndarray) -> bytes:
+def _encode_rgb_image_bytes(img_rgb: np.ndarray, *, image_format: str = "jpeg", jpeg_quality: int = 92) -> Tuple[bytes, str]:
     buf = io.BytesIO()
-    Image.fromarray(img_rgb, mode="RGB").save(buf, format="PNG", compress_level=1)
-    return buf.getvalue()
+    fmt = str(image_format or "jpeg").strip().lower()
+    pil_img = Image.fromarray(img_rgb, mode="RGB")
+    if fmt == "png":
+        pil_img.save(buf, format="PNG", compress_level=1)
+        return buf.getvalue(), "png"
+    pil_img.save(buf, format="JPEG", quality=int(jpeg_quality), optimize=False)
+    return buf.getvalue(), "jpg"
 
 
 def _compute_image_stats(images_rgb: np.ndarray, max_samples: int = 100) -> Dict[str, Any]:
@@ -183,6 +188,8 @@ class IncrementalLeRobotV21Writer:
         local_raw_root: Optional[Path | str] = None,
         raw_dataset_name: Optional[str] = None,
         fps: int = DEFAULT_FPS,
+        image_format: str = "jpeg",
+        jpeg_quality: int = 92,
     ) -> None:
         self._lock = threading.Lock()
         self.local_lerobot_home = Path(local_lerobot_home).expanduser().resolve()
@@ -192,6 +199,8 @@ class IncrementalLeRobotV21Writer:
         self.dataset_dir = self.local_lerobot_home / self.repo_id
         self.meta_dir = self.dataset_dir / "meta"
         self.fps = int(fps)
+        self.image_format = "png" if str(image_format).strip().lower() == "png" else "jpeg"
+        self.jpeg_quality = int(max(60, min(98, jpeg_quality)))
 
         self.raw_dataset_name = (
             str(raw_dataset_name).strip() if raw_dataset_name else derive_raw_dataset_name(self.repo_id)
@@ -293,17 +302,18 @@ class IncrementalLeRobotV21Writer:
 
         prompt_clean = str(prompt or "").strip() or "Perform the manipulation task."
 
-        # Heavy work (PNG encoding + stats) happens BEFORE taking the short metadata lock?
-        # Keep PNG encoding outside metadata writes, but inside lock so episode indices stay strictly contiguous.
-        head_structs = [
-            {"bytes": _encode_rgb_png_bytes(head[i]), "path": f"frame_{i:06d}.png"} for i in range(n_t)
-        ]
-        lw_structs = [
-            {"bytes": _encode_rgb_png_bytes(lw[i]), "path": f"frame_{i:06d}.png"} for i in range(n_t)
-        ]
-        rw_structs = [
-            {"bytes": _encode_rgb_png_bytes(rw[i]), "path": f"frame_{i:06d}.png"} for i in range(n_t)
-        ]
+        def _encode_seq(imgs: np.ndarray) -> List[Dict[str, Any]]:
+            out = []
+            for i in range(n_t):
+                raw_b, ext = _encode_rgb_image_bytes(
+                    imgs[i], image_format=self.image_format, jpeg_quality=self.jpeg_quality
+                )
+                out.append({"bytes": raw_b, "path": f"frame_{i:06d}.{ext}"})
+            return out
+
+        head_structs = _encode_seq(head)
+        lw_structs = _encode_seq(lw)
+        rw_structs = _encode_seq(rw)
 
         img_stats_head = _compute_image_stats(head)
         img_stats_lw = _compute_image_stats(lw)

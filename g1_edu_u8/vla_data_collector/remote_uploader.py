@@ -51,7 +51,14 @@ class RemoteTargetConfig:
     repo_id: str = DEFAULT_REPO_ID
     raw_dataset_name: str = ""
     sync_raw_npz: bool = True
-    auto_upload: bool = True
+    # Default False so live PICO 90 Hz tracking & 3.5 Mbps FPV on shared Wi-Fi NEVER suffer SFTP bufferbloat.
+    # Operator syncs accumulated episodes to .150 between batches (or enables throttled auto_upload).
+    auto_upload: bool = False
+    # Software bandwidth cap in MB/s for background SFTP uploads (0 = unlimited; 1.5 MB/s protects PICO Wi-Fi).
+    max_upload_mbs: float = 1.5
+    # If True, after uploading to .150 and verifying remote file byte sizes match, delete local .parquet/.npz
+    # while keeping local `meta/` untouched so incremental episode numbering continues seamlessly.
+    cleanup_local_after_sync: bool = False
     # Kept strictly in RAM; never written to disk!
     remote_password: str = ""
     jump_password: str = ""
@@ -85,6 +92,8 @@ class RemoteTargetConfig:
             "full_remote_raw_npz_dir": self.full_remote_raw_npz_dir(),
             "sync_raw_npz": self.sync_raw_npz,
             "auto_upload": self.auto_upload,
+            "max_upload_mbs": self.max_upload_mbs,
+            "cleanup_local_after_sync": self.cleanup_local_after_sync,
             "has_remote_password": bool(self.remote_password),
             "has_jump_password": bool(self.jump_password),
         }
@@ -168,11 +177,38 @@ def _sftp_mkdir_p(sftp: paramiko.SFTPClient, remote_dir: str) -> None:
                 pass
 
 
-def _sftp_put_atomic(sftp: paramiko.SFTPClient, local_path: Path, remote_path: str) -> None:
+def _sftp_put_atomic(
+    sftp: paramiko.SFTPClient,
+    local_path: Path,
+    remote_path: str,
+    *,
+    max_upload_mbs: float = 0.0,
+) -> None:
     parent = str(PurePosixPath(remote_path).parent)
     _sftp_mkdir_p(sftp, parent)
     tmp_remote = remote_path + ".tmp"
-    sftp.put(str(local_path), tmp_remote)
+    rate_bps = max(0.0, float(max_upload_mbs)) * 1024.0 * 1024.0
+    if rate_bps <= 0.0:
+        sftp.put(str(local_path), tmp_remote)
+    else:
+        chunk_bytes = 65536
+        sent_total = 0
+        t_start = time.monotonic()
+        with open(local_path, "rb") as src_f, sftp.open(tmp_remote, "wb") as dst_f:
+            try:
+                dst_f.set_pipelined(True)
+            except Exception:
+                pass
+            while True:
+                buf = src_f.read(chunk_bytes)
+                if not buf:
+                    break
+                dst_f.write(buf)
+                sent_total += len(buf)
+                expected_t = sent_total / rate_bps
+                actual_t = time.monotonic() - t_start
+                if expected_t > actual_t:
+                    time.sleep(min(0.25, expected_t - actual_t))
     try:
         sftp.posix_rename(tmp_remote, remote_path)
     except Exception:
@@ -181,6 +217,84 @@ def _sftp_put_atomic(sftp: paramiko.SFTPClient, local_path: Path, remote_path: s
         except OSError:
             pass
         sftp.rename(tmp_remote, remote_path)
+
+
+def _safe_unlink_verified_file(local_path: Optional[Path], remote_size: Optional[int]) -> Tuple[bool, int]:
+    """Delete a local episode `.parquet`/`.npz` file ONLY if remote byte size matches exactly.
+
+    Never touches anything inside `meta/`. Returns `(deleted, freed_bytes)`.
+    """
+    if local_path is None or remote_size is None:
+        return False, 0
+    p = Path(local_path)
+    if p.suffix.lower() not in (".parquet", ".npz"):
+        return False, 0
+    if "meta" in p.parts:
+        return False, 0
+    if not p.exists() or not p.is_file():
+        return False, 0
+    local_size = p.stat().st_size
+    if local_size <= 0 or int(remote_size) != int(local_size):
+        return False, 0
+    p.unlink()
+    return True, int(local_size)
+
+
+def _check_remote_overwrite_guard(
+    sftp: paramiko.SFTPClient,
+    local_dataset_dir: Path,
+    remote_lerobot_dir: str,
+    parquet_rel: str,
+    episode_index: int,
+) -> None:
+    """Prevent an uninitialized/stale local workspace from overwriting existing `.150` episodes.
+
+    Raises RuntimeError if:
+      1. Remote `meta/info.json` has strictly MORE episodes than local `meta/info.json`
+         (uploading local `meta/info.json` would truncate remote history); OR
+      2. Remote target `data/chunk-XXX/episode_XXXXXX.parquet` already exists on `.150`
+         (e.g., another machine started from episode_000000 without pulling remote metadata).
+    Allows normal same-machine batch uploads (`ep_69, ep_70, ...` where `local_total >= remote_total`
+    and each target parquet does not yet exist on remote) and retries after partial `.tmp` failures.
+    """
+    local_info_path = Path(local_dataset_dir) / "meta" / "info.json"
+    local_total = 0
+    if local_info_path.exists():
+        try:
+            local_total = int(json.loads(local_info_path.read_text(encoding="utf-8")).get("total_episodes", 0))
+        except Exception:
+            local_total = 0
+
+    remote_total = 0
+    remote_info_path = f"{remote_lerobot_dir.rstrip('/')}/meta/info.json"
+    try:
+        with sftp.open(remote_info_path, "r") as rf:
+            remote_info = json.loads(rf.read().decode("utf-8"))
+        remote_total = int(remote_info.get("total_episodes", 0))
+    except OSError:
+        remote_total = 0
+    except Exception:
+        remote_total = 0
+
+    if remote_total > local_total:
+        raise RuntimeError(
+            f"防覆盖拦截：远端 .150 已有 {remote_total} 条分集，多于本地当前 {local_total} 条！"
+            f"请先点击「⬇ 拉取 .150 元数据续采」接续编号，或更换新的 repo_id，禁止直接覆盖远端历史数据。"
+        )
+
+    remote_parquet = f"{remote_lerobot_dir.rstrip('/')}/{parquet_rel.lstrip('/')}"
+    remote_parquet_exists = False
+    try:
+        sftp.stat(remote_parquet)
+        remote_parquet_exists = True
+    except OSError:
+        remote_parquet_exists = False
+
+    if remote_parquet_exists:
+        raise RuntimeError(
+            f"防覆盖拦截：远端已存在 {parquet_rel}（.150 当前共 {remote_total} 条，尝试上传 ep_{episode_index:06d}）。"
+            f"若为新设备续采，请先点击「⬇ 拉取 .150 元数据续采」或更换新的 repo_id！"
+        )
 
 
 def _exec_remote_text(client: paramiko.SSHClient, command: str, timeout: float = 10.0) -> Tuple[int, str, str]:
@@ -278,9 +392,11 @@ class RemoteDatasetUploader:
             for int_key in ("remote_port", "jump_port"):
                 if int_key in patch and patch[int_key] is not None:
                     setattr(self._cfg, int_key, int(patch[int_key]))
-            for bool_key in ("sync_raw_npz", "auto_upload"):
+            for bool_key in ("sync_raw_npz", "auto_upload", "cleanup_local_after_sync"):
                 if bool_key in patch and patch[bool_key] is not None:
                     setattr(self._cfg, bool_key, bool(patch[bool_key]))
+            if "max_upload_mbs" in patch and patch["max_upload_mbs"] is not None:
+                self._cfg.max_upload_mbs = max(0.0, float(patch["max_upload_mbs"]))
             # Passwords updated only when non-empty string explicitly provided (allow clearing with empty if flag set)
             if "remote_password" in patch and patch["remote_password"] is not None:
                 pw = str(patch["remote_password"])
@@ -445,8 +561,14 @@ class RemoteDatasetUploader:
                 }
             )
 
-    def sync_all_pending(self, repo_id: str, local_dataset_dir: Path) -> int:
-        queued = 0
+    def sync_all_pending(
+        self,
+        repo_id: str,
+        local_dataset_dir: Path,
+        *,
+        unlimited_speed: bool = False,
+    ) -> int:
+        queued_keys: List[str] = []
         with self._lock:
             journal = self._load_journal(repo_id)
             for ep_key, rec in sorted(journal["episodes"].items()):
@@ -454,23 +576,30 @@ class RemoteDatasetUploader:
                     rec["status"] = "queued"
                     rec["error"] = ""
                     rec["local_dataset_dir"] = str(local_dataset_dir)
-                    queued += 1
+                    queued_keys.append(ep_key)
             self._save_journal(repo_id, journal)
-        for ep_key in sorted(self._load_journal(repo_id)["episodes"].keys()):
-            rec = self._load_journal(repo_id)["episodes"][ep_key]
-            if rec.get("status") == "queued":
-                self._queue.put(
-                    {
-                        "repo_id": repo_id,
-                        "ep_key": ep_key,
-                        "local_dataset_dir": str(local_dataset_dir),
-                    }
-                )
-        return queued
+        for ep_key in queued_keys:
+            self._queue.put(
+                {
+                    "repo_id": repo_id,
+                    "ep_key": ep_key,
+                    "local_dataset_dir": str(local_dataset_dir),
+                    "unlimited_speed": bool(unlimited_speed),
+                }
+            )
+        return len(queued_keys)
 
-    def upload_episode_blocking(self, repo_id: str, ep_key: str, local_dataset_dir: Path) -> Dict[str, Any]:
+    def upload_episode_blocking(
+        self,
+        repo_id: str,
+        ep_key: str,
+        local_dataset_dir: Path,
+        *,
+        unlimited_speed: bool = False,
+    ) -> Dict[str, Any]:
         """Synchronously upload one episode's Parquet + current `meta/*` (+ optional raw `.npz`) to `.150`."""
         cfg = self.get_config()
+        rate_cap = 0.0 if unlimited_speed else float(cfg.max_upload_mbs)
         # Use job's repo_id so switching repo_id mid-queue still uploads to the right folder
         remote_lerobot_dir = f"{cfg.remote_lerobot_home.rstrip('/')}/{repo_id.strip('/')}"
 
@@ -496,20 +625,53 @@ class RemoteDatasetUploader:
             jump_c, target_c = _connect_paramiko_dual_hop(cfg, timeout=10.0)
             sftp = target_c.open_sftp()
             try:
-                # 1. Upload Parquet episode atomically
+                # 0. Overwrite protection before touching any remote data or metadata
+                _check_remote_overwrite_guard(
+                    sftp=sftp,
+                    local_dataset_dir=Path(local_dataset_dir),
+                    remote_lerobot_dir=remote_lerobot_dir,
+                    parquet_rel=parquet_rel,
+                    episode_index=int(rec.get("episode_index", int(ep_key))),
+                )
+
+                # 1. Upload Parquet episode atomically (throttled when rate_cap > 0)
                 remote_parquet = f"{remote_lerobot_dir}/{parquet_rel}"
-                _sftp_put_atomic(sftp, parquet_abs, remote_parquet)
+                _sftp_put_atomic(sftp, parquet_abs, remote_parquet, max_upload_mbs=rate_cap)
 
                 # 2. Upload meta/* atomically (info.json last as commit point)
                 local_meta = Path(local_dataset_dir) / "meta"
                 for fname in ("tasks.jsonl", "episodes.jsonl", "episodes_stats.jsonl", "info.json"):
                     lp = local_meta / fname
                     if lp.exists():
-                        _sftp_put_atomic(sftp, lp, f"{remote_lerobot_dir}/meta/{fname}")
+                        _sftp_put_atomic(sftp, lp, f"{remote_lerobot_dir}/meta/{fname}", max_upload_mbs=0.0)
 
                 # 3. Optionally upload separated raw `.npz` sidecar
+                remote_npz: Optional[str] = None
                 if cfg.sync_raw_npz and raw_npz_abs is not None and raw_npz_abs.exists():
-                    _sftp_put_atomic(sftp, raw_npz_abs, f"{remote_raw_npz_dir}/{raw_npz_abs.name}")
+                    remote_npz = f"{remote_raw_npz_dir}/{raw_npz_abs.name}"
+                    _sftp_put_atomic(sftp, raw_npz_abs, remote_npz, max_upload_mbs=rate_cap)
+
+                # 4. Optional verified local cleanup (only after remote byte size matches; NEVER touches meta/)
+                cleaned_parquet = False
+                cleaned_npz = False
+                freed_bytes = 0
+                if cfg.cleanup_local_after_sync:
+                    try:
+                        rem_pq_size = sftp.stat(remote_parquet).st_size
+                    except OSError:
+                        rem_pq_size = None
+                    ok_pq, fb_pq = _safe_unlink_verified_file(parquet_abs, rem_pq_size)
+                    cleaned_parquet = ok_pq
+                    freed_bytes += fb_pq
+
+                    if remote_npz is not None and raw_npz_abs is not None:
+                        try:
+                            rem_npz_size = sftp.stat(remote_npz).st_size
+                        except OSError:
+                            rem_npz_size = None
+                        ok_npz, fb_npz = _safe_unlink_verified_file(raw_npz_abs, rem_npz_size)
+                        cleaned_npz = ok_npz
+                        freed_bytes += fb_npz
             finally:
                 sftp.close()
 
@@ -521,13 +683,18 @@ class RemoteDatasetUploader:
                 rec["remote_target"] = remote_lerobot_dir
                 rec["remote_raw_dir"] = remote_raw_npz_dir if cfg.sync_raw_npz else None
                 rec["upload_s"] = elapsed_s
+                if cleaned_parquet:
+                    rec["local_cleaned"] = True
+                if cleaned_npz:
+                    rec["local_raw_cleaned"] = True
                 rec["error"] = ""
                 rec["updated_at"] = time.strftime("%H:%M:%S")
                 self._save_journal(repo_id, journal)
+                clean_note = f", 已清本地 {freed_bytes / 1048576.0:.1f}MB" if freed_bytes > 0 else ""
                 self._last_probe = {
                     **self._last_probe,
                     "connected": True,
-                    "message": f"最近同步成功 (ep_{ep_key}, {elapsed_s}s)",
+                    "message": f"最近同步成功 (ep_{ep_key}, {elapsed_s}s{clean_note})",
                     "checked_at": time.strftime("%H:%M:%S"),
                     "remote_lerobot_dir": remote_lerobot_dir,
                     "remote_raw_npz_dir": remote_raw_npz_dir,
@@ -555,6 +722,100 @@ class RemoteDatasetUploader:
             if jump_c is not None:
                 jump_c.close()
 
+    def cleanup_synced_local_files(self, repo_id: str) -> Dict[str, Any]:
+        """Verify already-synced episodes exist with matching byte size on `.150`, then delete local
+        `.parquet`/`.npz` copies while keeping local `meta/` untouched for seamless resume.
+        """
+        cfg = self.get_config()
+        remote_lerobot_dir = f"{cfg.remote_lerobot_home.rstrip('/')}/{repo_id.strip('/')}"
+        with self._lock:
+            journal = self._load_journal(repo_id)
+            candidates = [
+                (ep_key, dict(rec))
+                for ep_key, rec in sorted(journal["episodes"].items())
+                if rec.get("status") == "synced"
+            ]
+
+        deleted_pq = 0
+        deleted_npz = 0
+        freed_bytes = 0
+        skipped = 0
+        cleaned_pq_keys: List[str] = []
+        cleaned_npz_keys: List[str] = []
+
+        if not candidates:
+            return {
+                "ok": True,
+                "deleted_parquet": 0,
+                "deleted_npz": 0,
+                "freed_mb": 0.0,
+                "skipped": 0,
+                "message": "没有可清理的已同步本地文件",
+            }
+
+        jump_c = None
+        target_c = None
+        try:
+            jump_c, target_c = _connect_paramiko_dual_hop(cfg, timeout=10.0)
+            sftp = target_c.open_sftp()
+            try:
+                for ep_key, rec in candidates:
+                    pq_abs = Path(rec["parquet_abs_path"]) if rec.get("parquet_abs_path") else None
+                    pq_rel = rec.get("parquet_rel_path", "")
+                    if pq_abs is not None and pq_abs.exists() and pq_rel:
+                        rem_base = str(rec.get("remote_target") or remote_lerobot_dir).rstrip("/")
+                        try:
+                            rem_size = sftp.stat(f"{rem_base}/{pq_rel}").st_size
+                        except OSError:
+                            rem_size = None
+                        ok, fb = _safe_unlink_verified_file(pq_abs, rem_size)
+                        if ok:
+                            deleted_pq += 1
+                            freed_bytes += fb
+                            cleaned_pq_keys.append(ep_key)
+                        else:
+                            skipped += 1
+
+                    npz_abs = Path(rec["raw_npz_abs_path"]) if rec.get("raw_npz_abs_path") else None
+                    rem_raw_dir = rec.get("remote_raw_dir")
+                    if npz_abs is not None and npz_abs.exists() and rem_raw_dir:
+                        try:
+                            rem_npz_size = sftp.stat(f"{str(rem_raw_dir).rstrip('/')}/{npz_abs.name}").st_size
+                        except OSError:
+                            rem_npz_size = None
+                        ok_n, fb_n = _safe_unlink_verified_file(npz_abs, rem_npz_size)
+                        if ok_n:
+                            deleted_npz += 1
+                            freed_bytes += fb_n
+                            cleaned_npz_keys.append(ep_key)
+            finally:
+                sftp.close()
+        finally:
+            if target_c is not None:
+                target_c.close()
+            if jump_c is not None:
+                jump_c.close()
+
+        with self._lock:
+            journal = self._load_journal(repo_id)
+            for ep_key in cleaned_pq_keys:
+                if ep_key in journal["episodes"]:
+                    journal["episodes"][ep_key]["local_cleaned"] = True
+            for ep_key in cleaned_npz_keys:
+                if ep_key in journal["episodes"]:
+                    journal["episodes"][ep_key]["local_raw_cleaned"] = True
+            self._save_journal(repo_id, journal)
+
+        freed_mb = round(freed_bytes / 1048576.0, 1)
+        return {
+            "ok": True,
+            "deleted_parquet": deleted_pq,
+            "deleted_npz": deleted_npz,
+            "freed_mb": freed_mb,
+            "skipped": skipped,
+            "message": f"已核验 .150 并清理本地 {deleted_pq} 个 Parquet + {deleted_npz} 个 NPZ，释放 {freed_mb} MB（meta/ 已保留）",
+        }
+
     def _upload_loop(self) -> None:
         while self._running:
             try:
@@ -568,6 +829,7 @@ class RemoteDatasetUploader:
                     repo_id=str(job["repo_id"]),
                     ep_key=str(job["ep_key"]),
                     local_dataset_dir=Path(job["local_dataset_dir"]),
+                    unlimited_speed=bool(job.get("unlimited_speed", False)),
                 )
             except Exception:
                 pass

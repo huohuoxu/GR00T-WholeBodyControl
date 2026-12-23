@@ -27,14 +27,19 @@ while [ $# -gt 0 ]; do
     esac
 done
 
-# 优先使用 .venv_sim（含 pyarrow + pillow + paramiko + cv2 + zmq + msgpack），兼容 .venv_teleop / conda sonic
+# 优先使用指定 Python / .venv_sim / .venv_teleop / conda sonic / 当前激活环境
 PYTHON_BIN=""
+ACTIVE_PY="$(command -v python || true)"
+CONDA_ENV_NAME="${SONIC_CONDA_ENV:-sonic}"
 for cand in \
     "${VLA_CONSOLE_PYTHON:-}" \
     "$REPO_ROOT/.venv_sim/bin/python" \
-    "$REPO_ROOT/.venv_teleop/bin/python"; do
+    "$REPO_ROOT/.venv_teleop/bin/python" \
+    "$HOME/miniconda3/envs/$CONDA_ENV_NAME/bin/python" \
+    "$HOME/anaconda3/envs/$CONDA_ENV_NAME/bin/python" \
+    "$ACTIVE_PY"; do
     if [ -n "$cand" ] && [ -x "$cand" ]; then
-        if "$cand" -c "import cv2, zmq, msgpack, PIL, pyarrow, paramiko" >/dev/null 2>&1; then
+        if "$cand" -c "import cv2, zmq, msgpack, msgpack_numpy, scipy, PIL, pyarrow, paramiko" >/dev/null 2>&1; then
             PYTHON_BIN="$cand"
             break
         fi
@@ -42,8 +47,9 @@ for cand in \
 done
 
 if [ -z "$PYTHON_BIN" ]; then
-    echo "[ERROR] 未找到具备 cv2/zmq/msgpack/PIL/pyarrow/paramiko 的 Python 环境！" >&2
-    echo "        请运行: uv pip install --python .venv_sim/bin/python pillow pyarrow paramiko" >&2
+    echo "[ERROR] 未找到具备 cv2/zmq/msgpack/msgpack_numpy/scipy/PIL/pyarrow/paramiko 的 Python 环境！" >&2
+    echo "        请按 g1_edu_u8/vla_data_collector/README.md 安装依赖（注意 pyarrow<20 兼容 numpy 1.26）：" >&2
+    echo "        uv pip install --python .venv_sim/bin/python -i https://pypi.tuna.tsinghua.edu.cn/simple \"pyarrow<20\" pillow paramiko" >&2
     exit 1
 fi
 
@@ -55,7 +61,15 @@ if [ "$OPEN_BROWSER" -eq 1 ] && command -v xdg-open >/dev/null 2>&1; then
 fi
 
 cd "$REPO_ROOT"
-exec "$PYTHON_BIN" -u g1_edu_u8/vla_data_collector/web_console.py \
+# 低 CPU/IO 优先级 + 单线程 BLAS，严格让路给 SONIC 50Hz / pico_manager / FPV 推流
+export OMP_NUM_THREADS=1
+export OPENBLAS_NUM_THREADS=1
+export MKL_NUM_THREADS=1
+PRIO_PREFIX=(nice -n 12)
+if command -v ionice >/dev/null 2>&1; then
+    PRIO_PREFIX=(ionice -c 2 -n 7 nice -n 12)
+fi
+exec "${PRIO_PREFIX[@]}" "$PYTHON_BIN" -u g1_edu_u8/vla_data_collector/web_console.py \
     --host "$HOST" \
     --port "$PORT" \
     "${EXTRA_ARGS[@]}"
