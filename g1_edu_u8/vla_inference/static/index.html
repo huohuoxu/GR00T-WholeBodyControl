@@ -1,0 +1,626 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>G1 EDU U8 真机双 Expert VLA 闭环推理控制台</title>
+<style>
+  :root {
+    --bg: #0d1117; --panel: #161b22; --panel-2: #1c222b; --border: #30363d;
+    --text: #e6edf3; --muted: #8b949e;
+    --green: #2ea043; --green-soft: rgba(46,160,67,0.16);
+    --red: #f85149; --red-soft: rgba(248,81,73,0.18);
+    --amber: #d29922; --amber-soft: rgba(210,153,34,0.16);
+    --blue: #2f81f7; --blue-soft: rgba(47,129,247,0.16);
+    --purple: #8957e5;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--bg); color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+    font-size: 14px; line-height: 1.45;
+  }
+  .wrap { max-width: 1600px; margin: 0 auto; padding: 12px 18px 28px; }
+  .topbar {
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+    gap: 10px; padding: 12px 16px; background: var(--panel);
+    border: 1px solid var(--border); border-radius: 10px; margin-bottom: 10px;
+  }
+  .title { font-size: 18px; font-weight: 700; display: flex; align-items: center; gap: 10px; }
+  .badge {
+    display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px;
+    border-radius: 999px; font-size: 12px; font-weight: 600; border: 1px solid var(--border);
+    background: var(--panel-2);
+  }
+  .badge.ok { border-color: var(--green); background: var(--green-soft); color: #7ee787; }
+  .badge.warn { border-color: var(--amber); background: var(--amber-soft); color: #f2cc60; }
+  .badge.err { border-color: var(--red); background: var(--red-soft); color: #ff7b72; }
+  .badge.act { border-color: var(--green); background: var(--green); color: #fff; animation: pulse 1.2s infinite; }
+  @keyframes pulse { 0%,100% { opacity: 1; } 50% { opacity: 0.65; } }
+
+  .safety-banner {
+    background: rgba(248, 81, 73, 0.10); border: 1px solid rgba(248, 81, 73, 0.45);
+    border-radius: 8px; padding: 8px 14px; margin-bottom: 12px; font-size: 13px;
+    display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px;
+  }
+  .grid-main { display: grid; grid-template-columns: 1.85fr 1fr; gap: 12px; }
+  @media (max-width: 1180px) { .grid-main { grid-template-columns: 1fr; } }
+
+  .card {
+    background: var(--panel); border: 1px solid var(--border); border-radius: 10px;
+    padding: 12px 14px; margin-bottom: 12px;
+  }
+  .card.active-vla { border-color: var(--green); box-shadow: 0 0 0 2px rgba(46,160,67,0.32); }
+  .card-hd {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    margin-bottom: 10px; font-weight: 700; font-size: 14px;
+  }
+  .cams-layout { display: grid; grid-template-columns: 1.45fr 1fr; gap: 10px; }
+  .wrists-col { display: grid; grid-template-rows: 1fr 1fr; gap: 10px; }
+  .cam-box {
+    position: relative; background: #000; border: 1px solid var(--border);
+    border-radius: 8px; overflow: hidden; display: flex; align-items: center; justify-content: center;
+  }
+  .cam-box.head { aspect-ratio: 16 / 9; min-height: 330px; }
+  .cam-box.wrist { aspect-ratio: 4 / 3; min-height: 160px; }
+  .cam-box img { width: 100%; height: 100%; object-fit: contain; display: block; transition: transform 0.15s; }
+  .cam-box.rot180 img { transform: rotate(180deg); }
+  .cam-label {
+    position: absolute; top: 8px; left: 8px; background: rgba(13,17,23,0.78);
+    padding: 3px 8px; border-radius: 6px; font-size: 12px; font-weight: 600;
+    border: 1px solid rgba(255,255,255,0.14);
+  }
+  .cam-fps {
+    position: absolute; top: 8px; right: 8px; background: rgba(13,17,23,0.78);
+    padding: 3px 8px; border-radius: 6px; font-size: 12px; font-family: monospace;
+  }
+  .pad-guide {
+    position: absolute; inset: 0; pointer-events: none; display: none;
+    border: 2px dashed rgba(47,129,247,0.85);
+  }
+  .show-guide .pad-guide { display: block; }
+
+  .controls-bar {
+    display: grid; grid-template-columns: repeat(5, 1fr); gap: 8px; margin-top: 10px;
+  }
+  button {
+    cursor: pointer; border: 1px solid var(--border); border-radius: 8px;
+    padding: 10px 10px; font-size: 13px; font-weight: 700; color: var(--text);
+    background: var(--panel-2); transition: all 0.12s;
+  }
+  button:hover:not(:disabled) { filter: brightness(1.12); }
+  button:disabled { opacity: 0.42; cursor: not-allowed; }
+  .btn-dry { background: #6e40c9; border-color: #8957e5; }
+  .btn-stand { background: #1f6feb; border-color: #388bfd; }
+  .btn-vla { background: #238636; border-color: #2ea043; }
+  .btn-pause { background: #d29922; border-color: #e3b341; color: #0d1117; }
+  .btn-hand { background: #30363d; border-color: #6e7681; }
+  .btn-sm { padding: 6px 10px; font-size: 12px; font-weight: 600; }
+
+  .form-row { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-bottom: 8px; }
+  .form-row-3 { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 8px; margin-bottom: 8px; }
+  .form-row-1 { margin-bottom: 8px; }
+  label.fld { display: block; font-size: 12px; color: var(--muted); margin-bottom: 3px; }
+  input[type="text"], input[type="number"], input[type="password"], select {
+    width: 100%; padding: 7px 9px; border-radius: 6px; border: 1px solid var(--border);
+    background: #0d1117; color: var(--text); font-size: 13px; font-family: ui-monospace, SFMono-Regular, monospace;
+  }
+  input[type="text"].prose { font-family: inherit; }
+
+  .kv-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; margin-top: 6px; }
+  .kv { background: #0d1117; border: 1px solid var(--border); border-radius: 6px; padding: 6px 8px; }
+  .kv .k { font-size: 11px; color: var(--muted); }
+  .kv .v { font-size: 14px; font-weight: 700; font-family: monospace; }
+
+  .finger-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-top: 8px; }
+  .f-row { display: flex; align-items: center; gap: 6px; font-size: 11px; font-family: monospace; margin-bottom: 4px; }
+  .f-name { width: 58px; color: var(--muted); }
+  .f-track { flex: 1; height: 10px; background: #0d1117; border: 1px solid var(--border); border-radius: 4px; position: relative; overflow: hidden; }
+  .f-meas { height: 100%; background: rgba(47,129,247,0.65); }
+  .f-cmd { position: absolute; top: 0; bottom: 0; width: 3px; background: #7ee787; }
+  .f-val { width: 72px; text-align: right; }
+
+  .toast {
+    position: fixed; bottom: 18px; right: 18px; z-index: 999;
+    padding: 10px 14px; border-radius: 8px; background: #1f2937;
+    border: 1px solid var(--blue); color: #fff; font-weight: 600;
+    box-shadow: 0 8px 24px rgba(0,0,0,0.45); display: none; max-width: 480px;
+  }
+  .toast.show { display: block; }
+  .hint { font-size: 12px; color: var(--muted); }
+  .toggle-row { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; font-size: 12px; }
+  .toggle-row label { display: inline-flex; align-items: center; gap: 5px; cursor: pointer; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="topbar">
+    <div class="title">
+      <span>G1 EDU U8 + Revo2 真机双 Action Expert VLA 闭环控制台</span>
+      <span id="modeBadge" class="badge">DISARMED 未上力</span>
+    </div>
+    <div style="display:flex; flex-wrap:wrap; gap:8px;">
+      <span id="pillVLA" class="badge">.150 VLA --</span>
+      <span id="pillSonic" class="badge">SONIC :5557 --</span>
+      <span id="pillCams" class="badge">Orin 三摄 --</span>
+      <span id="pillHand" class="badge">Revo2 --</span>
+    </div>
+  </div>
+
+  <div class="safety-banner">
+    <span>⚠️ <b>真机安全铁律</b>：挂好吊绳兜底！运控终端全程保持前台焦点，紧急停机在运控终端按字母 <b>【o】</b> 软阻尼退出（严禁 Ctrl+C），宇树遥控器 <b>【L2 + B】</b> 随时兜底。</span>
+    <span class="hint">快捷键：<b>[Space]</b> 启动 VLA | <b>[P]</b> 暂停回站立</span>
+  </div>
+
+  <div class="grid-main">
+    <!-- Left: Live 3 Cameras + 4-State Control Bar + Body/Hand Live HUD -->
+    <div>
+      <div id="camCard" class="card">
+        <div class="card-hd">
+          <span>实时三摄画面（左：头部 Gemini 335 | 右：左右腕掌内相机）</span>
+          <div class="toggle-row">
+            <label><input type="checkbox" id="chkRotWrist" /> 仅预览旋转双腕 180°</label>
+            <label><input type="checkbox" id="chkPadGuide" /> 显示 224×224 视野框</label>
+            <span class="badge ok">送入 VLA 固定 0° 原始方向（与 62 条训练集一致）</span>
+          </div>
+        </div>
+
+        <div id="camsContainer" class="cams-layout">
+          <div class="cam-box head">
+            <img src="/stream/head.mjpeg" alt="Head Camera" />
+            <div class="cam-label">头部相机 head_image_left</div>
+            <div id="fpsHead" class="cam-fps">-- fps</div>
+            <div class="pad-guide"></div>
+          </div>
+          <div class="wrists-col">
+            <div id="boxLW" class="cam-box wrist">
+              <img src="/stream/left_wrist.mjpeg" alt="Left Wrist Camera" />
+              <div class="cam-label">左腕相机 left_wrist_image</div>
+              <div id="fpsLW" class="cam-fps">-- fps</div>
+              <div class="pad-guide"></div>
+            </div>
+            <div id="boxRW" class="cam-box wrist">
+              <img src="/stream/right_wrist.mjpeg" alt="Right Wrist Camera" />
+              <div class="cam-label">右腕相机 right_wrist_image</div>
+              <div id="fpsRW" class="cam-fps">-- fps</div>
+              <div class="pad-guide"></div>
+            </div>
+          </div>
+        </div>
+
+        <div class="controls-bar">
+          <button id="btnDry" class="btn-dry" onclick="actDryToggle()">🔍 干跑测试 VLA（不动电机）</button>
+          <button id="btnStand" class="btn-stand" onclick="actStand()">① 站立就绪 (PLANNER)</button>
+          <button id="btnVLA" class="btn-vla" onclick="actStartVLA()">② ▶ 启动 VLA 闭环 [Space]</button>
+          <button id="btnPause" class="btn-pause" onclick="actPause()">③ ⏸ 暂停回站立 [P]</button>
+          <button id="btnOpenHand" class="btn-hand" onclick="actOpenHands()">④ 🖐 双手张开</button>
+        </div>
+        <div id="errLine" style="margin-top:8px; font-size:12px; color:#ff7b72;"></div>
+      </div>
+
+      <div class="card">
+        <div class="card-hd">
+          <span>VLA 闭环输出 vs 真机实测遥测（蓝条 = 实测位置 | 绿线 = VLA 指令目标）</span>
+          <span id="chunkInfo" class="badge">Chunk --</span>
+        </div>
+        <div class="kv-grid">
+          <div class="kv"><div class="k">VLA 推理延迟 (最新 / EMA)</div><div id="kvInferMs" class="v">--</div></div>
+          <div class="kv"><div class="k">机身姿态 R/P/Y | 累计偏航</div><div id="kvBodyPose" class="v">--</div></div>
+          <div class="kv"><div class="k">预测臂幅 Δ (左臂 / 右臂)</div><div id="kvArmDelta" class="v">--</div></div>
+          <div class="kv"><div class="k">触觉峰值 / 电流 (L | R)</div><div id="kvTactile" class="v">--</div></div>
+        </div>
+
+        <div class="finger-grid">
+          <div>
+            <div class="hint" style="margin-bottom:4px; font-weight:700;">左手 Revo2 6-DoF (0=开 .. 1=合)</div>
+            <div id="barsLeft"></div>
+          </div>
+          <div>
+            <div class="hint" style="margin-bottom:4px; font-weight:700;">右手 Revo2 6-DoF (0=开 .. 1=合)</div>
+            <div id="barsRight"></div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Right: Task Prompt + .150 VLA Endpoint & Checkpoint Switcher + Safety Params -->
+    <div>
+      <div class="card">
+        <div class="card-hd">
+          <span>.150 OpenHLM VLA 大脑连接与权重热切换</span>
+          <span id="routeBadge" class="badge">未连接</span>
+        </div>
+
+        <div class="form-row-1">
+          <label class="fld">任务语言指令 (Task Prompt)</label>
+          <input type="text" id="inPrompt" class="prose" />
+        </div>
+
+        <div class="form-row-3">
+          <div>
+            <label class="fld">VLA 服务器 IP</label>
+            <input type="text" id="inVlaHost" />
+          </div>
+          <div>
+            <label class="fld">VLA 端口</label>
+            <input type="number" id="inVlaPort" />
+          </div>
+          <div>
+            <label class="fld">连接路由</label>
+            <select id="inTunnelMode">
+              <option value="auto">自动 (直连优先→双跳隧道)</option>
+              <option value="direct">仅局域网直连</option>
+              <option value="tunnel">强制 SSH 双跳隧道</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="form-row">
+          <div>
+            <label class="fld">.172 跳板密码（仅内存，免密留空）</label>
+            <input type="password" id="inJumpPwd" placeholder="daji@172.17.27.172" autocomplete="off" />
+          </div>
+          <div>
+            <label class="fld">.150 密码（仅内存，免密留空）</label>
+            <input type="password" id="inRemotePwd" placeholder="LLM1@172.17.27.150" autocomplete="off" />
+          </div>
+        </div>
+
+        <div style="display:flex; flex-wrap:wrap; gap:8px; margin-bottom:10px;">
+          <button class="btn-sm" style="background:#1f6feb; border-color:#388bfd;" onclick="connectVLA()">🔌 连接 .150 VLA</button>
+          <button class="btn-sm" style="background:#6e40c9; border-color:#8957e5;" onclick="dryOnce()">⚡ 单次干跑测延迟</button>
+          <button class="btn-sm" onclick="saveParams()">💾 应用参数</button>
+        </div>
+
+        <div style="border-top:1px solid var(--border); padding-top:10px; margin-top:6px;">
+          <label class="fld">一键切换 .150 H200 上的微调权重 (`s3_real_teleop_bs64_7k/*`)</label>
+          <div style="display:flex; gap:6px; flex-wrap:wrap;">
+            <select id="selCkpt" style="flex:1; min-width:160px;">
+              <option value="5000">step 5000 (~5.8 ep, 推荐首选)</option>
+              <option value="7000">step 7000 (~8.2 ep, 收敛最细)</option>
+              <option value="4000">step 4000 (~4.7 ep, 强泛化)</option>
+              <option value="6000">step 6000 (~7.0 ep)</option>
+              <option value="3000">step 3000 (~3.5 ep)</option>
+              <option value="2000">step 2000 (~2.3 ep)</option>
+              <option value="1000">step 1000 (~1.2 ep)</option>
+              <option value="/data/nvme/LLM1/xuyan/G1_OpenHLM/models/runs/brainco_dual_s2_openhlm/s2_brainco_bs32/40000">基座 s2_brainco_40000 (未微调对照)</option>
+            </select>
+            <button id="btnSwitchCkpt" class="btn-sm" onclick="switchCkpt()">🔄 通知 .150 切换权重</button>
+          </div>
+          <div id="switchHint" class="hint" style="margin-top:4px;">切换后 .150 H200 重新加载约需 20~35 秒，后台将自动等待并重连（就绪后自动变绿，无需再手动点连接）。</div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-hd"><span>闭环运动平滑与安全限幅参数（在线热更新）</span></div>
+        <div class="form-row-3">
+          <div>
+            <label class="fld">重规划周期 (s)</label>
+            <input type="number" step="0.05" min="0.20" max="1.40" id="inReplanS" />
+          </div>
+          <div>
+            <label class="fld">切入渐入时长 (s)</label>
+            <input type="number" step="0.10" min="0.50" max="3.50" id="inRampS" />
+          </div>
+          <div>
+            <label class="fld">关节角速度上限 (rad/s)</label>
+            <input type="number" step="0.10" min="0.40" max="5.00" id="inMaxVel" />
+          </div>
+        </div>
+        <div class="form-row">
+          <div>
+            <label class="fld">强脑灵巧手执行模式</label>
+            <select id="inHandMode">
+              <option value="direct_6dof">6-DoF 连续直驱 (Hand Expert 原生输出)</option>
+              <option value="primitive_p1">P1 圆柱触觉电流保压辅助 (防滑加强)</option>
+            </select>
+          </div>
+          <div>
+            <label class="fld">手指电机速度 (80~900)</label>
+            <input type="number" step="20" min="80" max="900" id="inHandSpd" />
+          </div>
+        </div>
+        <button class="btn-sm" style="width:100%;" onclick="saveParams()">应用控制参数</button>
+      </div>
+
+      <div class="card">
+        <div class="card-hd"><span>真机标准上机测试步骤</span></div>
+        <ol class="hint" style="margin:0; padding-left:18px; line-height:1.65;">
+          <li><b>先零风险核验</b>：填好会话密码 → 点「连接 .150 VLA」→ 点「单次干跑测延迟」，确认推理 `~40-80ms` 且手指/手臂目标正常；</li>
+          <li><b>启动底层 SONIC</b>：另开前台独立终端运行 <code>./g1_edu_u8/scripts/start_pc_sonic_control.sh</code>，确认顶部 `SONIC :5557` 变绿 50Hz；</li>
+          <li><b>站立就绪</b>：挂好吊绳，点 <b>「① 站立就绪」</b>，确认 G1 平稳站立、双手张开，把瓶子和盘子摆到桌面位置；</li>
+          <li><b>启动闭环</b>：点 <b>「② 启动 VLA 闭环 [Space]」</b> 观察自主抓放；一轮结束后按 <b>「③ 暂停回站立 [P]」</b> + <b>「④ 双手张开」</b> 即可摆回瓶子测下一轮。</li>
+        </ol>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div id="toast" class="toast"></div>
+
+<script>
+const FINGER_NAMES = ["拇指屈", "拇指摆", "食指", "中指", "无名指", "小指"];
+let initialized = false;
+let currentMode = "DISARMED";
+let prevSwitching = false;
+
+function showToast(msg, isErr = false) {
+  const el = document.getElementById("toast");
+  el.textContent = msg;
+  el.style.borderColor = isErr ? "#f85149" : "#2ea043";
+  el.classList.add("show");
+  clearTimeout(el._t);
+  el._t = setTimeout(() => el.classList.remove("show"), 3800);
+}
+
+async function apiPost(url, body = {}) {
+  const resp = await fetch(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  const data = await resp.json();
+  if (!resp.ok || data.ok === false) throw new Error(data.error || ("HTTP " + resp.status));
+  return data;
+}
+
+function collectPatch() {
+  const patch = {
+    task_prompt: document.getElementById("inPrompt").value.trim(),
+    vla_host: document.getElementById("inVlaHost").value.trim(),
+    vla_port: parseInt(document.getElementById("inVlaPort").value, 10) || 8012,
+    use_ssh_tunnel: document.getElementById("inTunnelMode").value,
+    replan_interval_s: parseFloat(document.getElementById("inReplanS").value) || 0.50,
+    entry_ramp_s: parseFloat(document.getElementById("inRampS").value) || 1.50,
+    max_joint_vel_rad_s: parseFloat(document.getElementById("inMaxVel").value) || 2.20,
+    hand_driver_mode: document.getElementById("inHandMode").value,
+    hand_speed_1000: parseInt(document.getElementById("inHandSpd").value, 10) || 420,
+  };
+  const jpwd = document.getElementById("inJumpPwd").value;
+  const rpwd = document.getElementById("inRemotePwd").value;
+  if (jpwd) patch.jump_password = jpwd;
+  if (rpwd) patch.remote_password = rpwd;
+  return patch;
+}
+
+async function saveParams() {
+  try {
+    const st = await apiPost("/api/config", collectPatch());
+    renderStatus(st);
+    showToast("控制与连接参数已更新");
+  } catch (e) { showToast("保存失败：" + e.message, true); }
+}
+
+async function connectVLA() {
+  try {
+    showToast("正在连接 .150 OpenHLM VLA 推理服...");
+    const st = await apiPost("/api/vla/connect", collectPatch());
+    renderStatus(st);
+    showToast(`VLA 已连接 (${st.vla.route_mode})`);
+  } catch (e) { showToast("VLA 连接失败：" + e.message, true); }
+}
+
+async function dryOnce() {
+  try {
+    const st = await apiPost("/api/vla/dry_once", collectPatch());
+    renderStatus(st);
+    showToast(`干跑推理成功！耗时 ${st.vla.last_infer_ms} ms`);
+  } catch (e) { showToast("干跑失败：" + e.message, true); }
+}
+
+async function switchCkpt() {
+  try {
+    const ck = document.getElementById("selCkpt").value;
+    const p = collectPatch();
+    p.checkpoint = ck;
+    showToast(`正在通知 .150 切换至权重 ${ck}...`);
+    const res = await apiPost("/api/vla/switch_checkpoint", p);
+    renderStatus(res.bridge_status);
+    showToast(res.message);
+  } catch (e) { showToast("切换失败：" + e.message, true); }
+}
+
+async function actDryToggle() {
+  try {
+    if (currentMode === "DRY_RUN") {
+      renderStatus(await apiPost("/api/mode/disarm", {}));
+      showToast("已停止连续干跑，回到 DISARMED");
+    } else {
+      await apiPost("/api/config", collectPatch());
+      renderStatus(await apiPost("/api/mode/dry_run", { enabled: true }));
+      showToast("已开启连续 Dry-Run（零电机输出，仅实时推理预览）");
+    }
+  } catch (e) { showToast(e.message, true); }
+}
+
+async function actStand() {
+  try {
+    renderStatus(await apiPost("/api/mode/stand", { open_hands: true }));
+    showToast("已切入 PLANNER_STAND 原地站立模式（双手张开）");
+  } catch (e) { showToast("站立启动失败：" + e.message, true); }
+}
+
+async function actStartVLA() {
+  try {
+    const st = await apiPost("/api/mode/vla_start", collectPatch());
+    renderStatus(st);
+    showToast("▶ 已切入 VLA 闭环推理控制（1.5s 余弦平滑渐入）！");
+  } catch (e) { showToast("无法启动 VLA：" + e.message, true); }
+}
+
+async function actPause() {
+  try {
+    renderStatus(await apiPost("/api/mode/pause", {}));
+    showToast("⏸ 已暂停 VLA 并切回 PLANNER 原地站稳！");
+  } catch (e) { showToast("暂停异常：" + e.message, true); }
+}
+
+async function actOpenHands() {
+  try {
+    renderStatus(await apiPost("/api/hand/open", {}));
+    showToast("已发送双手全张开 [0,0,0,0,0,0]");
+  } catch (e) { showToast("张手失败：" + e.message, true); }
+}
+
+function renderFingerBars(containerId, meas6, cmd6) {
+  const el = document.getElementById(containerId);
+  el.innerHTML = FINGER_NAMES.map((name, i) => {
+    const m = Math.max(0, Math.min(1, meas6[i] || 0));
+    const c = Math.max(0, Math.min(1, cmd6[i] || 0));
+    return `<div class="f-row">
+      <span class="f-name">${name}</span>
+      <div class="f-track">
+        <div class="f-meas" style="width:${(m * 100).toFixed(1)}%"></div>
+        <div class="f-cmd" style="left:calc(${(c * 100).toFixed(1)}% - 1.5px)"></div>
+      </div>
+      <span class="f-val">${m.toFixed(2)}/${c.toFixed(2)}</span>
+    </div>`;
+  }).join("");
+}
+
+function renderStatus(st) {
+  currentMode = st.mode;
+  const mb = document.getElementById("modeBadge");
+  const camCard = document.getElementById("camCard");
+  if (st.mode === "VLA_ACTIVE") {
+    mb.className = "badge act";
+    mb.textContent = "● VLA 闭环执行中" + (st.watchdog_stalled ? " (等待新块)" : ` (${st.sonic_send_hz}Hz)`);
+    camCard.classList.add("active-vla");
+  } else if (st.mode === "PLANNER_STAND") {
+    mb.className = "badge ok";
+    mb.textContent = `站立就绪 PLANNER (${st.sonic_send_hz}Hz)`;
+    camCard.classList.remove("active-vla");
+  } else if (st.mode === "DRY_RUN") {
+    mb.className = "badge warn";
+    mb.textContent = "连续干跑 DRY_RUN（零电机动作）";
+    camCard.classList.remove("active-vla");
+  } else {
+    mb.className = "badge";
+    mb.textContent = "DISARMED 未上力";
+    camCard.classList.remove("active-vla");
+  }
+
+  document.getElementById("btnDry").textContent = st.mode === "DRY_RUN" ? "⏹ 停止干跑" : "🔍 干跑测试 VLA（不动电机）";
+  document.getElementById("btnDry").disabled = (st.mode === "PLANNER_STAND" || st.mode === "VLA_ACTIVE");
+  document.getElementById("btnPause").disabled = st.mode !== "VLA_ACTIVE";
+
+  // Pills
+  const pVLA = document.getElementById("pillVLA");
+  const swBtn = document.getElementById("btnSwitchCkpt");
+  const swHint = document.getElementById("switchHint");
+  if (st.vla.switching) {
+    pVLA.className = "badge warn";
+    pVLA.textContent = `.150 切换权重中 (${st.vla.config.active_checkpoint})...`;
+    if (swBtn) swBtn.disabled = true;
+    if (swHint) swHint.textContent = st.vla.switch_message || "正在等待 .150 加载新权重并自动重连...";
+  } else if (st.vla.connected) {
+    pVLA.className = "badge ok";
+    pVLA.textContent = `.150 VLA 在线 (${st.vla.infer_ms_ema || st.vla.last_infer_ms}ms)`;
+    if (swBtn) swBtn.disabled = false;
+    if (prevSwitching) {
+      showToast(`✅ 权重 ${st.vla.config.active_checkpoint} 已加载并自动重连成功！`);
+    }
+    if (swHint) swHint.textContent = `当前已自动连接权重 ${st.vla.config.active_checkpoint}；切换其他权重后同样会自动重连。`;
+  } else {
+    pVLA.className = "badge warn";
+    pVLA.textContent = ".150 VLA 未连接";
+    if (swBtn) swBtn.disabled = false;
+  }
+  prevSwitching = !!st.vla.switching;
+
+  const pSonic = document.getElementById("pillSonic");
+  pSonic.className = st.sonic.online ? "badge ok" : "badge warn";
+  pSonic.textContent = st.sonic.online ? `SONIC :5557 ${st.sonic.hz}Hz` : "SONIC :5557 未启动";
+
+  const cams = st.cameras;
+  const nCam = ["head", "left_wrist", "right_wrist"].filter(k => cams[k].online).length;
+  const pCams = document.getElementById("pillCams");
+  pCams.className = nCam === 3 ? "badge ok" : "badge err";
+  pCams.textContent = `Orin 三摄 ${nCam}/3`;
+  document.getElementById("fpsHead").textContent = cams.head.online ? `${cams.head.fps} fps` : "OFFLINE";
+  document.getElementById("fpsLW").textContent = cams.left_wrist.online ? `${cams.left_wrist.fps} fps` : "OFFLINE";
+  document.getElementById("fpsRW").textContent = cams.right_wrist.online ? `${cams.right_wrist.fps} fps` : "OFFLINE";
+
+  const pHand = document.getElementById("pillHand");
+  pHand.className = st.hand.online ? "badge ok" : "badge err";
+  pHand.textContent = st.hand.online ? `Revo2 ${st.hand.hz}Hz` : "Revo2 离线";
+
+  const rb = document.getElementById("routeBadge");
+  if (st.vla.switching) {
+    rb.className = "badge warn";
+    rb.textContent = `切换中: ckpt=${st.vla.config.active_checkpoint} (自动重连中...)`;
+  } else {
+    rb.className = st.vla.connected ? "badge ok" : "badge warn";
+    rb.textContent = st.vla.connected
+      ? `路由: ${st.vla.route_mode} | ckpt=${st.vla.config.active_checkpoint}`
+      : "未连接";
+  }
+
+  document.getElementById("errLine").textContent = st.bridge_error || st.vla.last_error || "";
+
+  // KVs & Chunk
+  document.getElementById("chunkInfo").textContent = st.chunk
+    ? `Chunk #${st.chunk.chunk_id} (${st.chunk.step_of_50}/50 | ${st.chunk.infer_ms}ms)`
+    : `累计推理 ${st.vla.total_inferences} 次`;
+  document.getElementById("kvInferMs").textContent = st.vla.total_inferences > 0
+    ? `${st.vla.last_infer_ms} / ${st.vla.infer_ms_ema} ms` : "--";
+  document.getElementById("kvBodyPose").textContent = st.sonic.rpy_deg
+    ? `${st.sonic.rpy_deg.map(x => x.toFixed(1)).join("/")}° | Δψ ${st.accumulated_yaw_deg}°`
+    : "SONIC 离线";
+  const lp = st.last_prediction;
+  document.getElementById("kvArmDelta").textContent = lp
+    ? `L:${lp.left_arm_delta_rad}r / R:${lp.right_arm_delta_rad}r` : "--";
+  document.getElementById("kvTactile").textContent = st.hand.online
+    ? `F:${st.hand.left_touch_max}/${st.hand.right_touch_max} | I:${st.hand.left_current_max}/${st.hand.right_current_max}mA`
+    : "--";
+
+  const measL = st.hand.online ? (st.hand.left_pos_norm || [0,0,0,0,0,0]) : [0,0,0,0,0,0];
+  const measR = st.hand.online ? (st.hand.right_pos_norm || [0,0,0,0,0,0]) : [0,0,0,0,0,0];
+  const cmd12 = (st.mode === "VLA_ACTIVE")
+    ? (st.cmd_hand_norm_12 || [0,0,0,0,0,0,0,0,0,0,0,0])
+    : (lp ? [...(lp.left_hand_pred_end || [0,0,0,0,0,0]), ...(lp.right_hand_pred_end || [0,0,0,0,0,0])] : [0,0,0,0,0,0,0,0,0,0,0,0]);
+  renderFingerBars("barsLeft", measL, cmd12.slice(0, 6));
+  renderFingerBars("barsRight", measR, cmd12.slice(6, 12));
+
+  if (!initialized) {
+    initialized = true;
+    document.getElementById("inPrompt").value = st.params.task_prompt || "";
+    document.getElementById("inVlaHost").value = st.vla.config.vla_host || "172.17.27.150";
+    document.getElementById("inVlaPort").value = st.vla.config.vla_port || 8012;
+    document.getElementById("inTunnelMode").value = st.vla.config.use_ssh_tunnel || "auto";
+    document.getElementById("inReplanS").value = st.params.replan_interval_s;
+    document.getElementById("inRampS").value = st.params.entry_ramp_s;
+    document.getElementById("inMaxVel").value = st.params.max_joint_vel_rad_s;
+    document.getElementById("inHandMode").value = st.params.hand_driver_mode;
+    document.getElementById("inHandSpd").value = st.params.hand_speed_1000;
+    if (st.vla.config.has_jump_password) document.getElementById("inJumpPwd").placeholder = "已加载跳板密码（内存中）";
+    if (st.vla.config.has_remote_password) document.getElementById("inRemotePwd").placeholder = "已加载 .150 密码（内存中）";
+  }
+}
+
+document.getElementById("chkRotWrist").addEventListener("change", (e) => {
+  document.getElementById("boxLW").classList.toggle("rot180", e.target.checked);
+  document.getElementById("boxRW").classList.toggle("rot180", e.target.checked);
+});
+document.getElementById("chkPadGuide").addEventListener("change", (e) => {
+  document.getElementById("camsContainer").classList.toggle("show-guide", e.target.checked);
+});
+
+window.addEventListener("keydown", (e) => {
+  const tag = (e.target && e.target.tagName || "").toUpperCase();
+  if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+  if (e.code === "Space" && currentMode === "PLANNER_STAND") { e.preventDefault(); actStartVLA(); }
+  else if ((e.key === "p" || e.key === "P") && currentMode === "VLA_ACTIVE") { e.preventDefault(); actPause(); }
+});
+
+async function poll() {
+  try {
+    const r = await fetch("/api/status", { cache: "no-store" });
+    if (r.ok) renderStatus(await r.json());
+  } catch (_) {}
+  setTimeout(poll, 350);
+}
+poll();
+</script>
+</body>
+</html>
