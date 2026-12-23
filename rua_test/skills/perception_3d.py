@@ -15,6 +15,15 @@ from rua_test.core.kinematics_ik import G1KinematicsIK
 
 RUNTIME = Path(__file__).resolve().parents[1] / "runtime"
 TEXT_ERROR = "TEXT_DETECTOR_UNAVAILABLE: pass point_uv or bbox_xyxy from VLM/Skydive"
+COLOR_HSV_RANGES = {
+    "yellow": [((20, 160, 80), (36, 255, 255))],
+    "orange": [((7, 155, 80), (19, 255, 255))],
+    "cardboard": [((10, 55, 50), (26, 155, 235))],
+    "red": [((0, 110, 70), (11, 255, 255)), ((168, 110, 70), (180, 255, 255))],
+    "blue": [((100, 165, 60), (132, 255, 255))],
+    "purple": [((133, 70, 60), (160, 255, 255))],
+    "green": [((40, 90, 60), (85, 255, 255))],
+}
 
 
 def _valid_depth(depth, cfg, allow_empty=False):
@@ -26,17 +35,21 @@ def _valid_depth(depth, cfg, allow_empty=False):
     return valid
 
 
-def _color_box(image, prompt):
-    hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
-    hue, saturation, value = cv2.split(hsv)
-    if prompt in ("brown", "cardboard box", "cardboard"):
-        selected = (hue >= 7) & (hue <= 29)
-    elif prompt == "red":
-        selected = (hue <= 6) | (hue >= 170)
-    else:
+def color_mask(hsv, color):
+    mask = np.zeros(hsv.shape[:2], dtype=np.uint8)
+    for lower, upper in COLOR_HSV_RANGES[color]:
+        mask |= cv2.inRange(hsv, lower, upper)
+    return mask
+
+
+def _color_box(image, prompt, foreground=None):
+    color = "cardboard" if prompt in ("brown", "cardboard box") else prompt
+    if color not in COLOR_HSV_RANGES:
         raise ValueError(TEXT_ERROR)
-    selected &= (saturation >= 65) & (value >= 40)
-    contours, _ = cv2.findContours(selected.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    selected = color_mask(cv2.cvtColor(image, cv2.COLOR_BGR2HSV), color)
+    if foreground is not None:
+        selected &= foreground
+    contours, _ = cv2.findContours(selected, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     if not contours or max(map(cv2.contourArea, contours)) < 16:
         raise ValueError(f"NO_COLOR_MATCH: {prompt}")
     x, y, w, h = cv2.boundingRect(max(contours, key=cv2.contourArea))
@@ -187,13 +200,15 @@ class SegmenterBackend:
         point = _pixel(point_uv, w, h) if point_uv is not None else None
         negative = [_pixel(p, w, h) for p in (negative_points or [])]
         box = None
+        color_prompt = False
         if text_prompt and point is None and bbox_xyxy is None:
             if not isinstance(text_prompt, str):
                 raise ValueError("text_prompt must be a string")
-            resolver = self.text_detector or _color_box
-            bbox_xyxy = resolver(ego_bgr, text_prompt.strip().lower())
+            if self.text_detector is not None:
+                bbox_xyxy = self.text_detector(ego_bgr, text_prompt)
             if bbox_xyxy is None:
-                raise ValueError(TEXT_ERROR)
+                bbox_xyxy = _color_box(ego_bgr, text_prompt.strip().lower(), foreground)
+                color_prompt = True
         if bbox_xyxy is not None:
             x, y, x2, y2 = bbox_xyxy
             box = (*_pixel((x, y), w, h), *_pixel((x2, y2), w, h))
@@ -217,6 +232,8 @@ class SegmenterBackend:
             u, v = point or ((box[0] + box[2]) // 2, (box[1] + box[3]) // 2)
             if foreground[v, u] or not valid[v, u]:
                 valid &= foreground
+            if color_prompt and valid[v, u] and foreground[v, u]:
+                point, box = (u, v), None
         mask = self._flood(depth_mm, valid, point, negative, box)
         return mask, 0., "depth_flood", (perf_counter() - start) * 1000
 
@@ -350,6 +367,10 @@ class Geometry3DEstimator:
         hidden backs, infer thickness from lateral span. A nearby support plane
         can bound the unseen bottom. Never extrapolate a large box's hidden back.
         """
+        rows, _ = np.nonzero(mask)
+        bottom_clipped = rows.size > 0 and rows.max() >= mask.shape[0] - 3
+        if bottom_clipped and rows.min() <= 2:
+            raise ValueError("OBJECT_VERTICAL_SPAN_CLIPPED: step back to view full object")
         cloud = self.mask_to_cloud(mask, depth_mm, projection)
         lo, hi = np.percentile(cloud, [.5, 99.5], axis=0)
         visible = cloud.mean(axis=0)
@@ -370,7 +391,10 @@ class Geometry3DEstimator:
             x, y = (lo[:2] + hi[:2]) / 2
             support = plane["table_z_m"] - (nx * x + ny * y) / nz
             height = float(hi[2] - support)
-            if 0 < lo[2] - support < .028:
+            if bottom_clipped and hi[2] > support + .02:
+                lo[2] = support
+                compensated.append("bottom_border_clamped")
+            elif 0 < lo[2] - support < .028:
                 lo[2] = support
                 compensated.append("support_bottom")
         extent = hi - lo

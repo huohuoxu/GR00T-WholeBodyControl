@@ -32,6 +32,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from g1_edu_u8.revo2_hand.primitives import resolve_primitive_name
+from rua_test.skills.perception_3d import COLOR_HSV_RANGES, color_mask
 from rua_test.skills.perception_worker import PerceptionWorker
 from rua_test.core.camera_client import UnifiedCameraClient
 from rua_test.core.hand_client import UnifiedHandClient, primitive_snapshot, run_hand_call
@@ -435,25 +436,15 @@ class RuaControllerDaemon(ManipulationSkills):
         rstate: Dict[str, Any],
         head_intrinsics: Optional[Dict[str, float]] = None,
     ) -> List[Dict[str, Any]]:
-        """Non-privileged visual helper: detects prominent red/blue/green foreground regions in ego_view RGB
-        and back-projects their pixel centroids via Head Z16 Depth!"""
+        """Detect color regions in ego_view and back-project their centroids using head depth."""
         hsv = cv2.cvtColor(ego_bgr, cv2.COLOR_BGR2HSV)
-        color_ranges = {
-            "cardboard": [((12, 70, 60), (27, 235, 245))],
-            "red": [((0, 110, 70), (11, 255, 255)), ((168, 110, 70), (180, 255, 255))],
-            "blue": [((100, 165, 60), (132, 255, 255))],
-            "purple": [((133, 70, 60), (160, 255, 255))],
-            "green": [((40, 90, 60), (85, 255, 255))],
-        }
         detections: List[Dict[str, Any]] = []
-        for cname, ranges in color_ranges.items():
-            mask = np.zeros(hsv.shape[:2], dtype=np.uint8)
-            for lo, hi in ranges:
-                mask |= cv2.inRange(hsv, np.array(lo, dtype=np.uint8), np.array(hi, dtype=np.uint8))
+        for cname in COLOR_HSV_RANGES:
+            mask = color_mask(hsv, cname)
             cnts, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
             for c in sorted(cnts, key=cv2.contourArea, reverse=True)[:2]:
                 area = cv2.contourArea(c)
-                if area < 120:
+                if area < 60:
                     continue
                 x, y, w, h = cv2.boundingRect(c)
                 M = cv2.moments(c)
@@ -479,6 +470,8 @@ class RuaControllerDaemon(ManipulationSkills):
                         item["depth_m"] = p3d["depth_m"]
                         item["xyz_pelvis_m"] = p3d["xyz_pelvis_m"]
                         item["horizontal_dist_m"] = p3d["horizontal_dist_m"]
+                if area < 120 and item.get("depth_m", 0.) <= .70:
+                    continue
                 detections.append(item)
         return detections
 
