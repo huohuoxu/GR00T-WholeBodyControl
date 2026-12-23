@@ -41,6 +41,7 @@ _FIELDS = {
     "verify_release": dict(type="boolean"),
     "visual_closed_loop": dict(type="boolean"),
     "max_steps": dict(type="integer", minimum=0),
+    "max_retries": dict(type="integer", minimum=0),
     "speed_mps": dict(type="number", exclusiveMinimum=0, maximum=.35),
     "height_m": dict(type="number", minimum=.50, maximum=.78),
     "retract_x_m": dict(type="number", maximum=0),

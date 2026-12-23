@@ -109,7 +109,7 @@ def compute_pregrasp_pose(side, obj_3d, primitive="auto", cfg=None, *, lift_m=.1
             # For short cylinders, approach around the vertical axis to keep
             # the wrist level within the pitch cap. Rotate the whole pocket
             # so the cylinder and the hand retain the same relative pose.
-            if extent is not None and extent[2] / 2 <= clearance:
+            if extent is not None and extent[2] / 2 <= clearance + .015:
                 rot = rpy_to_rotmat(0., 0., sign * math.radians(15))
                 grasp = center + rot @ (grasp - center)
                 offset = rot @ offset
@@ -375,6 +375,29 @@ class ManipulationSkills(VisualServo, TactileVerify):
                 break
             self._wait(.35)
             found = self._relocate_after_walk(target, hint, backend)
+            if (not found.get("ok") and "NO_COLOR_MATCH" in str(found.get("error", ""))
+                    and cmd.get("vx", 0.) > 0. and len(steps) < max_steps):
+                back_spd = min(max_spd, max(min_spd * 1.28, .28))
+                back_dur = min(max_dur, max(min_dur, .90))
+                back_cmd = dict(vx=-float(back_spd), vy=0., duration_s=float(back_dur), fov_recovery=True)
+                steps.append(back_cmd)
+                try:
+                    back_res = self.walk(vx=back_cmd["vx"], vy=0., duration_s=back_cmd["duration_s"])
+                finally:
+                    with getattr(self, "_observe_lock", nullcontext()):
+                        self._last_observe = None
+                pulse_gain = 1.0
+                if not back_res.get("ok"):
+                    error = back_res.get("error", "Locomotion failed")
+                    break
+                self._wait(.35)
+                found = self._relocate_after_walk(target, hint, backend)
+                if found.get("ok"):
+                    latest_obj = found["object_3d"]
+                    target = _xyz(latest_obj["center_xyz_m"]).copy()
+                    visual_verified = True
+                    reachable, height_ok = _check_visual_reachable(self._state(), target, latest_obj)
+                    continue
             if not found.get("ok"):
                 error = cmd["relocalize_error"] = found.get("error", "Head localization failed")
                 break
@@ -388,7 +411,7 @@ class ManipulationSkills(VisualServo, TactileVerify):
                 if moved < .035:
                     pulse_gain = min(1.85, pulse_gain * 1.35)
                     cmd["deadband_boost"] = True
-                elif moved >= .06 and advance < 0.:
+                elif moved >= .06 and (cmd.get("vx", 0.) < 0. or advance < 0.):
                     pulse_gain = 1.0
             target = new_target
             visual_verified = True
@@ -503,7 +526,10 @@ class ManipulationSkills(VisualServo, TactileVerify):
                 return dict(info, reason="FK trim step limit")
             prev_dist, prev_angle = dist, angle
             start, rot = self._commanded_palm(side)
-            low, high = palm_bounds(side, self.safety, floor)
+            lag_z = float(np.clip(.55 * (measured[2] - start[2]), 0., .014)) if live else 0.
+            cmd_floor = None if floor is None else floor - lag_z
+            cmd_table_z = None if table_z is None else table_z - lag_z
+            low, high = palm_bounds(side, self.safety, cmd_floor)
             if (start < low).any() or (start > high).any() or (high - low <= .002).any():
                 return dict(info, reason="No workspace for FK trim")
             goal = np.clip(start + np.clip(error, -.035, .035), low + .001, high - .001)
@@ -525,11 +551,17 @@ class ManipulationSkills(VisualServo, TactileVerify):
                     goal_rot = rot
                 if guarded:
                     _, reason = self._checked_hand_pose(side, seed, quat, xyz, goal_rot, "custom_rot",
-                                                        floor, hand_q6_1000, table_z, obj_geom)
+                                                        cmd_floor, hand_q6_1000, cmd_table_z, obj_geom)
                     if reason:
                         continue
-                move = self.move_arm(side, xyz=xyz, palm_mode="custom_rot", target_rot=goal_rot,
-                                     duration_s=.8, linear=True, allow_waist=True, min_z_pelvis=floor)
+                move_guard = nullcontext()
+                if guarded and hasattr(self, "kin") and callable(getattr(self.kin, "guard_hand_approach", None)):
+                    ctx = self.kin.guard_hand_approach(side, hand_q6_1000, cmd_table_z, obj_geom)
+                    if hasattr(ctx, "__enter__") and hasattr(ctx, "__exit__"):
+                        move_guard = ctx
+                with move_guard:
+                    move = self.move_arm(side, xyz=xyz, palm_mode="custom_rot", target_rot=goal_rot,
+                                         duration_s=.8, linear=True, allow_waist=True, min_z_pelvis=cmd_floor)
                 if move["ok"]:
                     info.update(applied=True, steps_taken=step + 1, command_delta_m=(scale * delta).tolist())
                     break
@@ -605,16 +637,22 @@ class ManipulationSkills(VisualServo, TactileVerify):
 
     def _sequence(self, stages):
         log = []
-        for name, action in stages:
-            try:
-                self._state()
-                result = action()
-            except Exception as exc:
-                result = dict(ok=False, error=str(exc))
-            log.append(dict(stage=name, result=result))
-            if not result.get("ok"):
-                return dict(ok=False, failed_stage=name, error=result.get("error", name), stages=log)
-        return dict(ok=True, stages=log)
+        try:
+            for idx, (name, action) in enumerate(stages, 1):
+                with self._arm_lock():
+                    self._active_progress = dict(stage=name, index=idx, total=len(stages), started_at=time.time())
+                try:
+                    self._state()
+                    result = action()
+                except Exception as exc:
+                    result = dict(ok=False, error=str(exc))
+                log.append(dict(stage=name, result=result))
+                if not result.get("ok"):
+                    return dict(ok=False, failed_stage=name, error=result.get("error", name), stages=log)
+            return dict(ok=True, stages=log)
+        finally:
+            with self._arm_lock():
+                self._active_progress = None
 
     def _pre_shape(self, side, plan):
         allowed, reason = self._check_release_allowed(side)
@@ -693,12 +731,15 @@ class ManipulationSkills(VisualServo, TactileVerify):
 
     def pick_object(self, side, target_xyz_or_obj3d, primitive="auto", lift_m=.14, force_scale=1., table_z=None,
                     enable_fk_trim=None, enable_wrist_align=None, target_color=None, target_prompt=None,
-                    backend="auto", force_open=False, *, enable_relocalize=None, _action_id=None):
+                    backend="auto", force_open=False, *, enable_relocalize=None, max_retries=0, _action_id=None):
+        if type(max_retries) is not int or max_retries < 0:
+            raise ValueError("max_retries must be a non-negative integer")
         st = self._get_arm_state(side)
         allowed, reason = self._check_release_allowed(side, allow_force=force_open)
         if not allowed:
             return dict(ok=False, failed_stage="open", error=reason, execution_granted=_action_id is not None,
-                        action_id=_action_id, epoch=st["epoch"], grasp_phase=st["grasp_phase"])
+                        action_id=_action_id, epoch=st["epoch"], grasp_phase=st["grasp_phase"],
+                        retry_count=0, retries=[])
         plan = compute_pregrasp_pose(side, target_xyz_or_obj3d, primitive, self.cfg,
                                     lift_m=lift_m, table_z=table_z)
         name = plan["resolved_primitive"]
@@ -719,12 +760,16 @@ class ManipulationSkills(VisualServo, TactileVerify):
         if tabletop:
             other = self._get_arm_state("right" if side == "left" else "left")
             if other["grasp_phase"] != "IDLE":
-                return dict(ok=False, failed_stage="raise", error="Tabletop pick requires a free opposite arm")
+                return dict(ok=False, failed_stage="raise", error="Tabletop pick requires a free opposite arm",
+                            retry_count=0, retries=[])
             opts["target_rot"] = plan["target_rot"]
         floor = plan["min_z_pelvis"]
         # Raise on the robot side of the edge before extending over the table.
         start, _ = self._palm(side)
         ready = [min(.26, pre[0]), start[1], max(.06, pre[2], (floor or 0.) + .02)]
+        if tabletop and plan["palm_mode"] == "side_envelope" and start[2] > .14:
+            sign = 1. if side == "left" else -1.
+            ready = [.22, sign * max(.28, abs(float(pre[1]))), max(.14, float(pre[2]))]
         initial_floor = floor if floor is not None and start[2] >= floor else None
         cfg = self.cfg["wrist_servo"]
         if enable_fk_trim is None:
@@ -739,12 +784,11 @@ class ManipulationSkills(VisualServo, TactileVerify):
         obj = target_xyz_or_obj3d if isinstance(target_xyz_or_obj3d, dict) else {}
         hint = target_color or (target_prompt if isinstance(target_prompt, str) else None)
         hint = hint or obj.get("color") or obj.get("label")
-        if enable_relocalize is None:
-            enable_relocalize = False
-            if (cfg.get("enable_pregrasp_relocalize", True) and (tabletop or plan["obj_geom"])
-                    and (obj or hint or target_prompt is not None) and hasattr(self, "cameras")
-                    and callable(getattr(getattr(self, "perception", None), "locate", None))):
-                enable_relocalize = _has_head_rgbd(self.cameras.get_latest())
+        auto_relocalize = (enable_relocalize is None and cfg.get("enable_pregrasp_relocalize", True)
+                           and hasattr(self, "cameras")
+                           and callable(getattr(getattr(self, "perception", None), "locate", None)))
+        if auto_relocalize and (tabletop or plan["obj_geom"]) and (obj or hint or target_prompt is not None):
+            enable_relocalize = _has_head_rgbd(self.cameras.get_latest())
 
         use_squat = (tabletop and self.safety.get("enable_low_grasp_squat", True)
                      and plan["palm_mode"] == "side_envelope"
@@ -773,6 +817,9 @@ class ManipulationSkills(VisualServo, TactileVerify):
 
         def relocalize():
             nonlocal plan, grasp, lift, center, table_z, floor, remaining, obj, yaw_at_reloc
+            # A retry can acquire RGB-D even if the first attempt had only XYZ.
+            if not enable_relocalize and not _has_head_rgbd(self.cameras.get_latest()):
+                return dict(ok=True, relocalized=False, relocalize_status="unavailable")
             settle = self._wait_settled(side, timeout_s=1.5)
             report = dict(ok=False, relocalized=False, settle=settle)
             if not settle["ok"]:
@@ -834,7 +881,7 @@ class ManipulationSkills(VisualServo, TactileVerify):
             return result
 
         def approach():
-            nonlocal grasp
+            nonlocal grasp, lift, floor
             guard = nullcontext()
             if tabletop and (table_z is not None or plan["obj_geom"] is not None):
                 guard = self.kin.guard_hand_approach(side, plan["preshape_pos_1000"], table_z,
@@ -853,6 +900,16 @@ class ManipulationSkills(VisualServo, TactileVerify):
                     if not via["ok"]:
                         return via
                     result = dict(reach_grasp(), via_pre_grasp=via)
+                elif (not result["ok"] and str(result.get("error", "")).startswith("Unsafe table clearance")
+                      and tabletop and plan["palm_mode"] == "side_envelope" and self._is_live_pose()):
+                    bump = .008
+                    extent = obj.get("extent_xyz_m")
+                    if extent is None or grasp[2] + bump <= _xyz(center)[2] + float(extent[2]) / 2. - .025:
+                        grasp = grasp + np.array([0., 0., bump])
+                        lift = lift + np.array([0., 0., bump])
+                        if floor is not None:
+                            floor = floor + bump
+                        result = dict(reach_grasp(), table_clearance_bump_m=bump)
             # Express the stationary grasp pocket in the new pelvis heading before trim.
             if result["ok"] and yaw_at_reloc is not None and self._is_live_pose():
                 cur_yaw = float(self._state().get("yaw_rel_init_rad", yaw_at_reloc))
@@ -864,8 +921,8 @@ class ManipulationSkills(VisualServo, TactileVerify):
                     result = dict(result, approach_yaw_comp_deg=round(math.degrees(dyaw), 3))
 
             # Integral compliance trim intentionally commands past the virtual grasp
-            # pocket to cancel SONIC steady-state lag; keep table-only protection here
-            # while initial pre_grasp -> grasp retains full table + object protection.
+            # pocket to cancel SONIC steady-state lag; _fk_trim enforces true table_z
+            # on the physical hand while shifting the virtual command guard by lag_z.
             if result["ok"] and enable_fk_trim:
                 trim_guard = (self.kin.guard_hand_approach(side, plan["preshape_pos_1000"], table_z, None)
                               if tabletop and table_z is not None else nullcontext())
@@ -921,25 +978,45 @@ class ManipulationSkills(VisualServo, TactileVerify):
                 baseline.update(result)
             return result
 
-        def open_hand():
-            result = self._open_hand(side, allow_force=force_open)
+        def open_hand(allow_force=False):
+            result = self._open_hand(side, allow_force=allow_force)
             if result.get("ok"):
                 self._set_arm_state(side, grasp_phase="PRE_GRASP", holding_confidence="NONE",
                                     support_confirmed=True, object_info=None)
             return result
 
-        stages = [("open", open_hand)]
+        def retreat():
+            # Reverse the approach to the latest pre-grasp without repeating squat or raise.
+            nonlocal pre
+            pre = _xyz(plan["pre_grasp_xyz"])
+            guard = nullcontext()
+            if table_z is not None:
+                retreat_table_z = table_z
+                if self._is_live_pose():
+                    retreat_table_z -= float(np.clip(
+                        self._palm(side)[0][2] - self._commanded_palm(side)[0][2], 0., .014))
+                guard = self.kin.guard_hand_approach(side, PRIMITIVE_SPECS["open"]["preshape_pos"],
+                                                     retreat_table_z, None)
+            with guard:
+                return self.move_arm(side, xyz=pre, linear=True, min_z_pelvis=floor, **opts)
+
+        initial = [("open", lambda: open_hand(force_open))]
         if use_squat:
-            stages.append(("squat", do_squat))
-        stages.extend([
+            initial.append(("squat", do_squat))
+        initial.extend([
             ("raise", lambda: self.move_arm(side, xyz=ready, min_z_pelvis=initial_floor, **opts)),
             ("pre_grasp", lambda: self.move_arm(side, xyz=pre, linear=True, min_z_pelvis=floor, **opts)),
         ])
+        retry = [("open", open_hand), ("retreat", retreat)]
         if tabletop:
-            stages.append(("pre_shape", lambda: self._pre_shape(side, plan)))
+            shape = ("pre_shape", lambda: self._pre_shape(side, plan))
+            initial.append(shape)
+            retry.append(shape)
         if enable_relocalize:
-            stages.append(("relocalize", relocalize))
-        stages.append(("approach", approach))
+            initial.append(("relocalize", relocalize))
+        if enable_relocalize or auto_relocalize:
+            retry.append(("relocalize", relocalize))
+        stages = [("approach", approach)]
         if enable_wrist_align:
             stages.append(("wrist_align", align))
         stages.extend([("close", close), ("hold", hold)])
@@ -952,7 +1029,19 @@ class ManipulationSkills(VisualServo, TactileVerify):
                 _action_id = self._next_action_id
             arm = self._arm_state[side]
             arm.update(action_id=_action_id, epoch=arm["epoch"] + 1)
-        result = self._sequence(stages)
+        retries = []
+        result = self._sequence(initial + stages)
+        while not result["ok"] and len(retries) < max_retries:
+            st = self._get_arm_state(side)
+            if (result.get("failed_stage") not in ("approach", "hold")
+                    or st["grasp_phase"] not in ("PRE_GRASP", "CLOSED_ON_SUPPORT")
+                    or not st["support_confirmed"]):
+                break
+            retries.append(dict(failed_stage=result["failed_stage"], grasp_phase=st["grasp_phase"],
+                                error=result.get("error"), stages=result["stages"]))
+            baseline.clear()
+            result = self._sequence(retry + stages)
+        result.update(retry_count=len(retries), retries=retries)
         if use_squat and getattr(self, "_squatted_for_pick", False):
             result.update(squat_assist=True, squat_height_m=squat_h)
         lift_clamped = None

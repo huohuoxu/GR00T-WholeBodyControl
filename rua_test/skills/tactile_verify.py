@@ -155,7 +155,9 @@ class TactileVerify:
 
     def _contact_sample(self, side, primitive):
         self._state()
-        state = self._hand_call(self.hands.get_state)
+        epoch = getattr(self, "_hand_cache_epoch", 0)
+        call = getattr(self, "_hand_call", None)
+        state = call(self.hands.get_state) if call else self.hands.get_state()
         status = state["primitive_status"][side]
         active = resolve_primitive_name(status["primitive"])
         name = resolve_primitive_name(primitive) if primitive else active
@@ -183,6 +185,11 @@ class TactileVerify:
         # Older primitive snapshots supply net_normal only.
         not_empty = below or (any(contacts) and (external is not None or len(pos) == 0))
         holding = active == name and name != "open" and status["stage"] == "FORCE_HOLD"
+        # Only publish valid telemetry from the same cache epoch as the request.
+        with getattr(self, "_hand_lock", None) or nullcontext():
+            if epoch == getattr(self, "_hand_cache_epoch", 0):
+                self._cached_hand_state = state
+                self._hand_cache_ts = time.monotonic()
         return dict(mode=state.get("mode"), sample_seq=state.get("sample_seq"),
                     sim_time=state.get("sim_time"), episode_id=state.get("episode_id"),
                     blocked_channels=blocked, status=status, primitive=name, stage=status["stage"], touch_net=list(touch),

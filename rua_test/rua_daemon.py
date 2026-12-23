@@ -42,8 +42,8 @@ from rua_test.core.sonic_zmq_bridge import DEFAULT_UPPER17_MUJOCO, SonicZmqBridg
 
 WALK_CLEAR_UPPER17 = np.array([
     0.0, 0.0, 0.0,
-    +0.65, +0.32, 0.0, -0.85, 0.0, 0.0, 0.0,
-    +0.65, -0.32, 0.0, -0.85, 0.0, 0.0, 0.0,
+    -0.05, +0.40, 0.0, -0.55, 0.0, 0.0, 0.0,
+    -0.05, -0.40, 0.0, -0.55, 0.0, 0.0, 0.0,
 ], dtype=np.float64)
 
 
@@ -113,6 +113,7 @@ class RuaControllerDaemon(ManipulationSkills):
         )
 
         self._lock = threading.Lock()
+        self._active_progress = None
         self._ensure_arm_state()
         self._cancel = threading.Event()
         self._hand_commands = ThreadPoolExecutor(1, thread_name_prefix="hand-rpc")
@@ -139,7 +140,7 @@ class RuaControllerDaemon(ManipulationSkills):
         self.ub_t0: float = 0.0
         self.ub_dur: float = 0.0
 
-        # Cached hand state (polled at ~8 Hz in background so 50 Hz loop never blocks)
+        # Cached hand state (polled at ~25 Hz in background so 50 Hz loop never blocks)
         self._cached_hand_state: Dict[str, Any] = {
             "mode": mode,
             "touch_unit": "N" if mode == "sim" else "raw",
@@ -186,7 +187,7 @@ class RuaControllerDaemon(ManipulationSkills):
                         self._hand_cache_ts = time.monotonic()
             except Exception:
                 pass
-            time.sleep(0.15)
+            time.sleep(0.04)
 
     def get_cached_hand_state(self) -> Dict[str, Any]:
         with self._hand_lock:
@@ -338,6 +339,7 @@ class RuaControllerDaemon(ManipulationSkills):
             engaged = self.engaged
             banner = self.action_banner
             ub_active = self.upper_active
+            progress = getattr(self, "_active_progress", None)
             heading_deg = round(math.degrees(self.target_heading_rad), 2)
         return {
             "ok": True,
@@ -349,6 +351,7 @@ class RuaControllerDaemon(ManipulationSkills):
             "camera_age_s": frames["age_s"],
             "has_depth": frames["ego_depth_mm"] is not None,
             "action_banner": banner,
+            "active_progress": progress.copy() if progress is not None else None,
             "upper_body_override_active": ub_active,
             "yaw_rel_init_deg": round(math.degrees(rstate["yaw_rel_init_rad"]), 2),
             "target_heading_deg": heading_deg,
@@ -559,7 +562,20 @@ class RuaControllerDaemon(ManipulationSkills):
             rstate = RuaControllerDaemon._pose_for_frame(self, frames)
         if rstate.get("sync_ok") is False:
             return dict(ok=False, error="Head frame and SONIC pose out of sync", **_sync_info(rstate))
-        return dict(self.perception.locate(frames, rstate, request), **_sync_info(rstate))
+        result = dict(self.perception.locate(frames, rstate, request), **_sync_info(rstate))
+        # Console clicks have no text prompt. Sample the same RGB frame used for localization.
+        point = request.get("point_uv")
+        image = frames.get("ego_view_bgr")
+        if result.get("ok") and request.get("return_jpeg") and point is not None and image is not None:
+            u, v = map(round, point)
+            patch = image[max(0, v-2):v+3, max(0, u-2):u+3]
+            if patch.size:
+                hsv = cv2.cvtColor(patch, cv2.COLOR_BGR2HSV)
+                for color in ("blue", "yellow", "orange", "red", "green", "purple"):
+                    if cv2.countNonZero(color_mask(hsv, color)) > hsv.shape[0] * hsv.shape[1] / 2:
+                        result["target_color"] = color
+                        break
+        return result
 
     def pixel_to_3d(self, u: float, v: float) -> Dict[str, Any]:
         frames = self.cameras.get_latest()
@@ -726,18 +742,26 @@ class RuaControllerDaemon(ManipulationSkills):
         target = np.asarray(xyz if xyz is not None else start + delta_xyz, float).reshape(3)
         goal = clamp_palm(side, target, self.safety, min_z_pelvis)
         count = max(2, math.ceil(np.linalg.norm(goal - start) / .025)) if linear else 1
+        escape_floor = None
+        if (min_z_pelvis is not None and 0 < min_z_pelvis - start[2] <= .025
+                and target[2] >= start[2]):
+            escape_floor = min(min_z_pelvis, float(start[2]) - .001)
         path = []
+        prev_z = float(start[2])
         for point in np.linspace(start, goal, count + 1)[1:]:
             self._wait()
+            wp_floor = (escape_floor if (escape_floor is not None and min(prev_z, float(point[2])) < min_z_pelvis)
+                        else min_z_pelvis)
             ik = self.kin.solve_arm_ik(
                 side, point, seed, quat, grasp_style, rpy, use_palm_center, allow_waist,
-                palm_mode=palm_mode, target_rot=target_rot, min_z_pelvis=min_z_pelvis, cancel=self._cancel)
+                palm_mode=palm_mode, target_rot=target_rot, min_z_pelvis=wp_floor, cancel=self._cancel)
             joints = ik.pop("upper_body_mj17")
-            error = ik["error"] or self.kin.check_path(seed, quat, joints, [side], min_z_pelvis)
+            error = ik["error"] or self.kin.check_path(seed, quat, joints, [side], wp_floor)
             if error:
                 return dict(ik, ok=False, error=error, requested_xyz=target.tolist())
             path.append(joints)
             seed[12:] = joints
+            prev_z = float(ik["achieved_xyz"][2])
         self._schedule_upper_body(np.array(path), duration_s, f"MOVE_ARM {side} -> {goal.round(3)}")
         return dict(ok=True, requested_xyz=target.tolist(), clamped_xyz=goal.tolist(),
                     ik_predicted_xyz=ik["achieved_xyz"], ik_pos_err_m=ik["pos_err_m"],

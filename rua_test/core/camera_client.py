@@ -123,6 +123,7 @@ class UnifiedCameraClient:
             "right_wrist_bgr": None,
             "ego_depth_mm": None,
             "timestamp": 0.0,
+            "decode_ms": 0.0,
         }
         self._running = True
         self._ctx: Optional[zmq.Context] = None
@@ -158,6 +159,8 @@ class UnifiedCameraClient:
                         break
                 if packed is None:
                     continue
+                recv_wall = time.time()
+                recv_mono = time.monotonic()
                 msg = msgpack.unpackb(packed, raw=False)
                 imgs = msg.get("images", {})
                 # Note: MuJoCo rendered RGB -> cv2.imencode -> cv2.imdecode gives RGB in channels 0..2!
@@ -176,9 +179,10 @@ class UnifiedCameraClient:
                         right_wrist_bgr=cv2.cvtColor(rw_rgb, cv2.COLOR_RGB2BGR) if rw_rgb is not None else None,
                         ego_depth_mm=_aligned_depth(dep_pack, ego_rgb),
                         timestamps=msg.get("timestamps", {}),
-                        timestamp=time.time(),
+                        timestamp=recv_wall,
+                        decode_ms=round((time.monotonic() - recv_mono) * 1000.0, 3),
                     )
-                    self._received_at = time.monotonic()
+                    self._received_at = recv_mono
             except Exception:
                 time.sleep(0.05)
 
@@ -187,11 +191,14 @@ class UnifiedCameraClient:
         while self._running:
             try:
                 with self._direct_opener.open(url, timeout=2.5) as resp:
-                    data = json.loads(resp.read().decode("utf-8"))
-                frames = _decode_snapshot(data)
+                    payload = resp.read()
+                recv_wall = time.time()
+                recv_mono = time.monotonic()
+                frames = _decode_snapshot(json.loads(payload))
+                frames.update(timestamp=recv_wall, decode_ms=round((time.monotonic() - recv_mono) * 1000.0, 3))
                 with self._lock:
                     self._frames = frames
-                    self._received_at = time.monotonic()
+                    self._received_at = recv_mono
                 time.sleep(0.05)
             except Exception as exc:
                 with self._lock:

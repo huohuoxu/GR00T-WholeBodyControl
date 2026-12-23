@@ -51,7 +51,7 @@ def run(robot, backend="auto"):
         if not (.14 < bottle["extent_xyz_m"][2] < .23):
             raise RuntimeError("Unexpected bottle geometry")
         call("pick_object", side="left", target_xyz_or_obj3d=bottle, primitive="p1",
-             enable_wrist_align=False, target_color="blue", backend=backend)
+             enable_wrist_align=False, target_color="blue", backend=backend, max_retries=1)
         call("verify_grasp", side="left", primitive="p1", test_lift_m=0.)
         # Re-locate the tray after picking so pelvis drift/yaw during pick does not stale it.
         tray = locate("purple")

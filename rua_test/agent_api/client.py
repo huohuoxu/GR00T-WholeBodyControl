@@ -178,12 +178,15 @@ class G1RuaRobot:
 
     def pick_object(self, side, target_xyz_or_obj3d, primitive="auto", lift_m=.14, force_scale=1.,
                     table_z=None, enable_fk_trim=None, enable_wrist_align=None, target_color=None,
-                    target_prompt=None, backend="auto"):
-        """Pick a fresh object_3d or XYZ center, lift and check sustained tactile contact."""
+                    target_prompt=None, backend="auto", *, max_retries=0):
+        """Pick a fresh object_3d or XYZ center. Optional retries cover approach or hold failures before lift."""
+        if type(max_retries) is not int or max_retries < 0:
+            return failure("pick_object", "INVALID_ARGUMENT", "max_retries must be a non-negative integer")
         return self._call("pick_object", side=side, target_xyz_or_obj3d=target_xyz_or_obj3d,
                           primitive=primitive, lift_m=lift_m, force_scale=force_scale, table_z=table_z,
                           enable_fk_trim=enable_fk_trim, enable_wrist_align=enable_wrist_align,
-                          target_color=target_color, target_prompt=target_prompt, backend=backend)
+                          target_color=target_color, target_prompt=target_prompt, backend=backend,
+                          max_retries=max_retries)
 
     def place_on(self, side, target_xyz, table_z=None, hover_m=.10, release_clearance_m=.05,
                  force_open=False, *, verify_release=False):

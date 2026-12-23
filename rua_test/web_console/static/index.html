@@ -65,6 +65,7 @@ input{accent-color:var(--green)}
   <div class="logo"><span>G1</span> RUA Console</div>
   <strong class="tag" id="mode">—</strong><span class="tag" id="sonic">SONIC · —</span>
   <span class="tag" id="engaged">—</span><span class="mono" id="tilt">Tilt —</span>
+  <span class="tag good" id="progress" role="status" hidden></span>
   <div class="grow"></div>
   <button id="engage" data-tool="engage">Engage</button>
   <button id="soft">Soft Stop</button><button id="stop">ABORT E-STOP <kbd>Esc</kbd></button>
@@ -174,8 +175,9 @@ function clearTarget(){
 }
 function target(r,u,v){
   obj=r.object_3d;
+  if(r.target_color)obj.color=r.target_color;
   const reach=obj.reachability, arms=sides.filter(s=>reach['reachable_'+s]);
-  $('target').textContent='Pixel '+u+', '+v+' · '+r.backend_used;
+  $('target').textContent='Pixel '+u+', '+v+' · '+r.backend_used+(obj.color?' · '+obj.color:'');
   $('reach').className=arms.length?'good':'warn';
   $('reach').textContent=arms.length?'In reach · '+arms.join(' / '):'Out of reach';
   $('recommend').textContent=obj.recommended_primitive.toUpperCase();
@@ -213,6 +215,9 @@ async function poll(){
   $('tilt').textContent='Tilt '+(s.base_tilt_deg?.toFixed(1)??'—')+'°';
   $('age').textContent=fresh?Math.round(s.camera_age_s*1000)+' ms':'RGB-D unavailable or stale';
   $('banner').textContent=s.action_banner || s.error || 'Daemon offline';
+  const progress=s.active_progress;
+  $('progress').hidden=!progress;
+  $('progress').textContent=progress?progress.stage.replaceAll('_',' ')+' · '+progress.index+'/'+progress.total:'';
   const hands=s.hands || {};
   for(const side of sides){
     const hand=hands.primitive_status?.[side];
@@ -271,9 +276,9 @@ function action(b){
   if(d.walk){tool='walk_to';const [dx_m,dy_m]=d.walk.split(',').map(Number);args={dx_m,dy_m}}
   if(d.height)args.height_m=+d.height;
   if(d.axis){tool='nudge_hand';args={side,['d'+d.axis]:+d.delta}}
-  if(tool==='walk_to_reach')args={target_xyz_pelvis:xyz,preferred_arm:$('arm').value,obj_3d:obj,primitive};
+  if(tool==='walk_to_reach')args={target_xyz_pelvis:xyz,preferred_arm:$('arm').value,obj_3d:obj,primitive,target_color:obj.color};
   if(tool==='pick_object'){
-    args={side,target_xyz_or_obj3d:obj,primitive,enable_wrist_align:$('useWrist').checked};
+    args={side,target_xyz_or_obj3d:obj,primitive,enable_wrist_align:$('useWrist').checked,max_retries: 1};
   }
   if(tool==='place_on')args={side,target_xyz:xyz};
   if(tool==='wrist_align')args={side,target_xyz_pelvis:xyz};

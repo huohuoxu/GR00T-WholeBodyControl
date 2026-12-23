@@ -41,7 +41,7 @@ safety:
   approach_sweet_x_range_m: [0.34, 0.42]
   approach_sweet_y_tol_m: 0.10
   enable_low_grasp_squat: true
-  low_grasp_z_thresh_m: -0.005
+  low_grasp_z_thresh_m: -0.018
   low_grasp_squat_height_m: 0.72
 
   # Stage 10: SONIC-aware waist/wrist IK bounds & regularization
