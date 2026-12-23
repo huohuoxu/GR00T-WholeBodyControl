@@ -168,7 +168,7 @@ class ManipulationSkills(VisualServo, TactileVerify):
 
     def _is_live_pose(self):
         state = self._state()
-        return any(key in state for key in ("body_dq", "debug_ts", "index"))
+        return isinstance(state, dict) and any(key in state for key in ("body_dq", "debug_ts", "index"))
 
     def _wait_settled(self, side, timeout_s=1.5):
         start = time.monotonic()
@@ -567,7 +567,7 @@ class ManipulationSkills(VisualServo, TactileVerify):
     def push_along(self, side, axis_xyz, distance_m, duration_s=1.5):
         return self._along(side, axis_xyz, distance_m, duration_s)
 
-    def _tactile(self, side, primitive, timeout):
+    def _tactile(self, side, primitive, timeout, *, obj_diameter_m=None):
         deadline = time.monotonic() + timeout
         window = []
         while True:
@@ -580,10 +580,12 @@ class ManipulationSkills(VisualServo, TactileVerify):
                 sustained = [all(values) for values in zip(*map(_evidence, window))]
                 if (len(window) == 3 and all(map(_grasped, window))
                         and _opposed(sample["primitive"], sustained)):
-                    return dict(sample, ok=True, samples=len(window))
+                    return _verdict(side, window[0], sample, sustained, False, True, len(window),
+                                    obj_diameter_m=obj_diameter_m)
             if time.monotonic() >= deadline:
                 return _verdict(side, window[0], window[-1], sustained, False,
-                                any(any(s["contacts"]) for s in window), len(window), stable=False)
+                                any(any(s["contacts"]) for s in window), len(window), stable=False,
+                                obj_diameter_m=obj_diameter_m)
             self._wait(.05)
 
     def _open_hand(self, side, allow_force=False):
@@ -732,6 +734,7 @@ class ManipulationSkills(VisualServo, TactileVerify):
         if table_z is None and isinstance(target_xyz_or_obj3d, dict):
             table_z = target_xyz_or_obj3d.get("table_z_m")
         baseline = {}
+        grasp_rot = None
 
         obj = target_xyz_or_obj3d if isinstance(target_xyz_or_obj3d, dict) else {}
         hint = target_color or (target_prompt if isinstance(target_prompt, str) else None)
@@ -821,11 +824,13 @@ class ManipulationSkills(VisualServo, TactileVerify):
                         updated_grasp_xyz=grasp.tolist(), updated_lift_xyz=lift.tolist())
 
         def close():
+            nonlocal grasp_rot
             self._set_arm_state(side, grasp_phase="CLOSING")
             result = self._hand_call(self.hands.set_primitive, side, name, progress=1., force_scale=force_scale,
                                      idle_pose=plan["preshape_idle_pose"])
             if result.get("ok"):
                 self._set_arm_state(side, grasp_phase="CLOSED_ON_SUPPORT", support_confirmed=True)
+                _, grasp_rot = self._palm(side)
             return result
 
         def approach():
@@ -871,6 +876,14 @@ class ManipulationSkills(VisualServo, TactileVerify):
                 result["fk_trim"] = trim
                 if not trim["ok"]:
                     return dict(result, ok=False, error=trim.get("error", "FK trim failed"))
+            if result["ok"] and not enable_wrist_align and self._is_live_pose():
+                measured, _ = self._palm(side)
+                dx, dy, dz = (grasp - _xyz(measured)).tolist()
+                xy_error = math.hypot(dx, dy)
+                if xy_error > .022 or abs(dz) > .018:
+                    return dict(result, ok=False, error_code="APPROACH_TRACKING_SHORTFALL",
+                                error=f"APPROACH_TRACKING_SHORTFALL: XY {xy_error:.4f} m, Z {dz:.4f} m",
+                                palm_err_m=[dx, dy, dz])
             return result
 
         def align():
@@ -879,8 +892,12 @@ class ManipulationSkills(VisualServo, TactileVerify):
                                     desired_obj_in_palm_m=plan["desired_obj_in_palm_m"],
                                     obj_geom=plan["obj_geom"], hand_q6_1000=plan["preshape_pos_1000"])
 
+        def object_diameter():
+            extent = obj.get("extent_xyz_m")
+            return float(max(extent[:2])) if extent is not None else None
+
         def hold():
-            baseline.update(self._tactile(side, name, 3.))
+            baseline.update(self._tactile(side, name, 3., obj_diameter_m=object_diameter()))
             return baseline.copy()
 
         def lift_hand(distance, *, final=False):
@@ -895,7 +912,7 @@ class ManipulationSkills(VisualServo, TactileVerify):
 
         def verify():
             return self.verify_grasp(side, name, 0., self.cfg["grasp_verify"]["hold_check_s"],
-                                     _baseline=baseline)
+                                     obj_diameter_m=object_diameter(), _baseline=baseline)
 
         def verify_trial():
             result = verify()
@@ -954,11 +971,18 @@ class ManipulationSkills(VisualServo, TactileVerify):
                 bottom = float(center[2]) - float(extent[2]) / 2
             # Undo both lift motions, retaining any FK trim and wrist nudges.
             grasp_palm = grasp if lift_clamped is None else _xyz(lift_clamped) - [0, 0, trial + remaining]
+            if grasp_rot is None:
+                grasp_rot = plan["target_rot"]
+            pre_offset = _xyz(plan["pre_grasp_xyz"]) - _xyz(plan["grasp_xyz"])
+            local = _palm_base_rotation(side, grasp_rot).T @ pre_offset
+            norm = np.linalg.norm(local)
+            backoff_dir = (local / norm).tolist() if norm > 1e-4 else [-1., 0., 0.]
             held = dict(primitive=name, extent_xyz_m=_xyz(extent).tolist() if extent is not None else None,
                         table_z_m=float(table_z) if table_z is not None else None,
                         obj_bottom_to_palm_z_m=float(grasp_palm[2] - bottom) if bottom is not None else None,
                         obj_center_in_palm_local_m=plan["desired_obj_in_palm_m"],
-                        palm_rot_at_grasp=plan["target_rot"],
+                        palm_rot_at_grasp=np.asarray(grasp_rot).tolist(),
+                        backoff_dir_palm_local=backoff_dir,
                         palm_xy_offset_from_obj_m=(grasp_palm[:2] - np.asarray(center, float)[:2]).tolist())
             self._set_arm_state(side, object_info=held)
             result["held_object"] = held
@@ -1023,6 +1047,10 @@ class ManipulationSkills(VisualServo, TactileVerify):
             goal[:2] -= center_offset[:2]
             goal[2] += float(held["obj_bottom_to_palm_z_m"]) + .008
             source = "server_held_object"
+        if isinstance(held, dict) and held.get("extent_xyz_m") is not None:
+            ext = held["extent_xyz_m"]
+            tilt_margin = min(.010, .15 * max(float(ext[0]), float(ext[1])) / 2.)
+            goal[2] += tilt_margin
         goal = clamp_palm(side, goal, self.safety, floor)
         above = clamp_palm(side, goal + [0, 0, hover_m], self.safety, floor)
         if above[2] <= goal[2]:
@@ -1054,6 +1082,11 @@ class ManipulationSkills(VisualServo, TactileVerify):
         stages = [("above", move_above), ("lower", lower), ("release", release)]
         if verify_release:
             stages.append(("verify_release", lambda: self._verify_release(side)))
+        if isinstance(held, dict):
+            backoff_local = np.asarray(held.get("backoff_dir_palm_local", [-1., 0., 0.]), dtype=float)
+            delta = .045 * (_palm_base_rotation(side, rot) @ backoff_local) + np.array([0., 0., .015])
+            backoff = clamp_palm(side, goal + delta, self.safety, floor)
+            stages.append(("backoff", lambda: move(backoff)))
         stages.append(("retract", lambda: move(above)))
         return dict(self._sequence(stages), transform_source=source, computed_release_xyz=goal.tolist(),
                     support_point_xyz=support.tolist())

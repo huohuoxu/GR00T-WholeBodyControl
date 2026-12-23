@@ -318,7 +318,8 @@ class TestDaemon(unittest.TestCase):
         self.check_hand_approach(pick["plan"])
         release_x = .615 - SETTLED_X - pick["plan"]["desired_obj_in_palm_m"][2]
         place = self.cli(f"place_on --side left --xyz {release_x} -.042 .045 --table-z -.065")
-        self.assertEqual([s["stage"] for s in place["stages"]], ["above", "lower", "release", "retract"])
+        self.assertEqual([s["stage"] for s in place["stages"]],
+                         ["above", "lower", "release", "backoff", "retract"])
         self.assertEqual([c.args[1] for c in self.daemon.hands.set_primitive.call_args_list],
                          ["open", "cylinder_power", "cylinder_power", "open"])
         nudge = self.cli("nudge_hand --side left --dx -1")

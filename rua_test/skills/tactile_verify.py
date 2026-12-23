@@ -58,12 +58,30 @@ def _grasped(sample):
             and _opposed(sample["primitive"], sample["contacts"], sample.get("blocked_channels")))
 
 
-def _verdict(side, first, sample, sustained, lost, any_touch, count, lift=None, stable=True):
+def _seating_ok(sample, obj_diameter_m=None):
+    """Check the depth of a large side grasp when finger positions are available."""
+    pos = sample.get("pos_1000")
+    if obj_diameter_m is None or obj_diameter_m < .045 or pos is None or len(pos) != 6:
+        return True
+    name = resolve_primitive_name(sample["primitive"])
+    if name not in ("cylinder_power", "soft_adaptive"):
+        return True
+    contacts = sample["contacts"]
+    # Touch has one thumb channel, position has two. Only a contacted
+    # index, middle or ring finger can establish seating depth.
+    return (_opposed(name, contacts, sample.get("blocked_channels"))
+            and any(contacts[i] and pos[i + 1] <= 560 for i in (1, 2, 3)))
+
+
+def _verdict(side, first, sample, sustained, lost, any_touch, count, lift=None, stable=True,
+             obj_diameter_m=None):
     opposed = _opposed(first["primitive"], sustained)
     not_empty = sample["not_empty_air"] and (
         sample["below_endstop"] or any(sustained))
     if lost or (_grasped(first) and not opposed):
         verdict, hint = "SLIPPED", "SWITCH_PRIMITIVE"
+    elif any_touch and not _seating_ok(dict(sample, contacts=sustained), obj_diameter_m):
+        verdict, hint = "PARTIAL_CONTACT", "RETRY_NUDGE_CLOSER"
     elif not any_touch or not not_empty:
         verdict, hint = "EMPTY_GRASP", "RETRY_NUDGE_CLOSER"
     elif not (stable and _grasped(first) and opposed and sample["holding"]):
@@ -173,7 +191,8 @@ class TactileVerify:
                     stiffness_class=status.get("stiffness_class", "unknown"),
                     contacts=contacts, holding=holding, not_empty_air=not_empty, below_endstop=below)
 
-    def verify_grasp(self, side, primitive=None, test_lift_m=.05, hold_check_s=.35, *, _baseline=None):
+    def verify_grasp(self, side, primitive=None, test_lift_m=.05, hold_check_s=.35, *,
+                     obj_diameter_m=None, _baseline=None):
         palm_bounds(side, self.safety)
         if (not math.isfinite(test_lift_m) or test_lift_m < 0
                 or not math.isfinite(hold_check_s) or hold_check_s < 0):
@@ -182,6 +201,9 @@ class TactileVerify:
         # A standalone verification can itself lift the object. Protect it even
         # if the motion or a subsequent telemetry read raises.
         if test_lift_m > 0 and _grasped(first):
+            if not _seating_ok(first, obj_diameter_m):
+                return _verdict(side, first, first, _evidence(first), False, True, 1,
+                                obj_diameter_m=obj_diameter_m)
             self._record_hand_change(side)
             self._begin_lift(side)
             confirmed = False
@@ -189,14 +211,15 @@ class TactileVerify:
                 lift = self._along(side, [0, 0, 1], test_lift_m, 1.2)
                 if not lift["ok"] or lift["distance_m"] <= 0:
                     return dict(ok=False, error=lift.get("error") or "No test lift clearance", lift=lift)
-                result = self._verify_contacts(side, first, hold_check_s, True, lift)
+                result = self._verify_contacts(side, first, hold_check_s, True, lift, obj_diameter_m)
                 confirmed = result["ok"]
                 return result
             finally:
                 self._finish_lift(side, confirmed)
-        return self._verify_contacts(side, first, hold_check_s, _baseline is not None)
+        return self._verify_contacts(side, first, hold_check_s, _baseline is not None,
+                                     obj_diameter_m=obj_diameter_m)
 
-    def _verify_contacts(self, side, first, hold_check_s, resample, lift=None):
+    def _verify_contacts(self, side, first, hold_check_s, resample, lift=None, obj_diameter_m=None):
         cfg = self.cfg["grasp_verify"]
         name = first["primitive"]
         sustained = _evidence(first)
@@ -232,7 +255,7 @@ class TactileVerify:
                 lost = True
         clocked = last.get("sample_seq") is not None or last.get("sim_time") is not None
         return _verdict(side, first, last, sustained, lost, any_touch, count, lift,
-                        stable=count >= (3 if clocked else 1))
+                        stable=count >= (3 if clocked else 1), obj_diameter_m=obj_diameter_m)
 
     def safe_recover(self, side, retract_z_m=.10, retract_x_m=-.06, go_home=False,
                      action_id=None, epoch=None, allow_open=None, force_open=False):

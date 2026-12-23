@@ -104,7 +104,11 @@ class TestApproachYaw(unittest.TestCase):
                 d._validate_relocalized_plan = Mock(return_value=None)
                 d.kin = Mock()
                 d.kin.guard_hand_approach.side_effect = lambda *args: nullcontext()
-                d._fk_trim = Mock(return_value=dict(ok=True))
+                def trim(side, goal, *args, **kwargs):
+                    d._palm.return_value = (np.array(goal, float), np.eye(3))
+                    return dict(ok=True)
+
+                d._fk_trim = Mock(side_effect=trim)
                 d.hands = Mock()
                 d._hand_call = Mock(return_value=dict(ok=False, error="Stop after trim"))
 

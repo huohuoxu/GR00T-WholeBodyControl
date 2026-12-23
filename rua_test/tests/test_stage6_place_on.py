@@ -94,7 +94,7 @@ class TestPlaceOn(unittest.TestCase):
         self.assertEqual(held["obj_center_in_palm_local_m"], result["plan"]["desired_obj_in_palm_m"])
         self.assertEqual(held["palm_rot_at_grasp"], result["plan"]["target_rot"])
         place = d.place_on("left", [.4, .1, SURFACE], table_z=SURFACE)
-        np.testing.assert_allclose(place["computed_release_xyz"], [.384, .126, SURFACE + .104])
+        np.testing.assert_allclose(place["computed_release_xyz"], [.384, .126, SURFACE + .104 + .0042])
 
     def test_failed_final_hold_never_records_object(self):
         d = self.d
@@ -142,16 +142,19 @@ class TestPlaceOn(unittest.TestCase):
                         self.assertTrue(result["ok"], result)
                         self.assertEqual(result["transform_source"], "server_held_object")
                         self.assertEqual(result["support_point_xyz"], support.tolist())
-                        goal = support + turn @ [dx, sign * dy, height + .008]
+                        tilt_margin = min(.010, .15 * max(extent[:2]) / 2)
+                        goal = support + turn @ [dx, sign * dy, height + .008 + tilt_margin]
                         np.testing.assert_allclose(result["computed_release_xyz"], goal)
-                        above, lower, retract = self.d.move_arm.call_args_list
+                        above, lower, backoff, retract = self.d.move_arm.call_args_list
                         np.testing.assert_allclose(lower.kwargs["xyz"], goal)
                         for move in (above, retract):
                             np.testing.assert_allclose(move.kwargs["xyz"], goal + [0, 0, .1])
                         base = lower.kwargs["target_rot"] @ mount
+                        delta = .045 * (base @ held["backoff_dir_palm_local"]) + [0, 0, .015]
+                        np.testing.assert_allclose(backoff.kwargs["xyz"], goal + delta)
                         center = lower.kwargs["xyz"] + base @ held["obj_center_in_palm_local_m"]
                         np.testing.assert_allclose(center[:2], support[:2])
-                        self.assertAlmostEqual(center[2] - extent[2] / 2, SURFACE + .008)
+                        self.assertAlmostEqual(center[2] - extent[2] / 2, SURFACE + .008 + tilt_margin)
 
     def test_precheck_and_force_override(self):
         d = self.d
@@ -211,7 +214,7 @@ class TestPlaceOn(unittest.TestCase):
         result = d.place_on("left", [.4, .1, SURFACE], verify_release=True)
         self.assertTrue(result["ok"], result)
         self.assertEqual([s["stage"] for s in result["stages"]],
-                         ["above", "lower", "release", "verify_release", "retract"])
+                         ["above", "lower", "release", "verify_release", "backoff", "retract"])
 
     def test_verify_stage_fallback_and_persistent_grip(self):
         d = self.d
