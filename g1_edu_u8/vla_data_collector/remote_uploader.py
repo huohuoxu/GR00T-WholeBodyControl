@@ -246,16 +246,22 @@ def _check_remote_overwrite_guard(
     remote_lerobot_dir: str,
     parquet_rel: str,
     episode_index: int,
-) -> None:
+    *,
+    local_parquet_bytes: Optional[int] = None,
+    allow_verified_same_size: bool = False,
+) -> bool:
     """Prevent an uninitialized/stale local workspace from overwriting existing `.150` episodes.
+
+    Returns:
+      True  -> exact same-size remote parquet already exists and caller permitted idempotent reconciliation
+               (e.g., resuming after a mid-upload network drop before meta/info.json committed).
+      False -> remote parquet does not exist yet; safe to upload normally.
 
     Raises RuntimeError if:
       1. Remote `meta/info.json` has strictly MORE episodes than local `meta/info.json`
          (uploading local `meta/info.json` would truncate remote history); OR
       2. Remote target `data/chunk-XXX/episode_XXXXXX.parquet` already exists on `.150`
-         (e.g., another machine started from episode_000000 without pulling remote metadata).
-    Allows normal same-machine batch uploads (`ep_69, ep_70, ...` where `local_total >= remote_total`
-    and each target parquet does not yet exist on remote) and retries after partial `.tmp` failures.
+         with a different size (or caller disallowed idempotent same-size reconciliation).
     """
     local_info_path = Path(local_dataset_dir) / "meta" / "info.json"
     local_total = 0
@@ -284,17 +290,28 @@ def _check_remote_overwrite_guard(
 
     remote_parquet = f"{remote_lerobot_dir.rstrip('/')}/{parquet_rel.lstrip('/')}"
     remote_parquet_exists = False
+    remote_parquet_size: Optional[int] = None
     try:
-        sftp.stat(remote_parquet)
+        st = sftp.stat(remote_parquet)
         remote_parquet_exists = True
+        remote_parquet_size = int(getattr(st, "st_size", st["size"] if isinstance(st, dict) else -1))
     except OSError:
         remote_parquet_exists = False
 
     if remote_parquet_exists:
+        if (
+            allow_verified_same_size
+            and local_parquet_bytes is not None
+            and local_parquet_bytes > 0
+            and remote_parquet_size == int(local_parquet_bytes)
+        ):
+            return True
         raise RuntimeError(
             f"防覆盖拦截：远端已存在 {parquet_rel}（.150 当前共 {remote_total} 条，尝试上传 ep_{episode_index:06d}）。"
             f"若为新设备续采，请先点击「⬇ 拉取 .150 元数据续采」或更换新的 repo_id！"
         )
+
+    return False
 
 
 def _exec_remote_text(client: paramiko.SSHClient, command: str, timeout: float = 10.0) -> Tuple[int, str, str]:
@@ -321,6 +338,8 @@ class RemoteDatasetUploader:
             self._cfg.remote_password = os.environ["VLA_REMOTE_PASSWORD"]
 
         self._queue: "queue.Queue[Dict[str, Any]]" = queue.Queue()
+        self._inflight: set[Tuple[str, str]] = set()
+        self._unlimited_overrides: set[Tuple[str, str]] = set()
         self._running = False
         self._worker: Optional[threading.Thread] = None
 
@@ -495,11 +514,19 @@ class RemoteDatasetUploader:
     def pull_remote_meta_to_local(self, local_dataset_dir: Path) -> Dict[str, Any]:
         """Pull `meta/{info.json, tasks.jsonl, episodes.jsonl, episodes_stats.jsonl}` from `.150`
         so a fresh local directory can seamlessly resume numbering after existing remote episodes.
+        Refuses to clobber local `meta/` when local already has strictly MORE episodes than remote.
         """
         cfg = self.get_config()
         remote_meta = cfg.full_remote_lerobot_dir().rstrip("/") + "/meta"
         local_meta = Path(local_dataset_dir) / "meta"
         local_meta.mkdir(parents=True, exist_ok=True)
+        local_total = 0
+        local_info_p = local_meta / "info.json"
+        if local_info_p.exists():
+            try:
+                local_total = int(json.loads(local_info_p.read_text(encoding="utf-8")).get("total_episodes", 0))
+            except Exception:
+                local_total = 0
         jump_c = None
         target_c = None
         pulled: List[str] = []
@@ -507,6 +534,17 @@ class RemoteDatasetUploader:
             jump_c, target_c = _connect_paramiko_dual_hop(cfg, timeout=8.0)
             sftp = target_c.open_sftp()
             try:
+                remote_total = 0
+                try:
+                    with sftp.open(f"{remote_meta}/info.json", "r") as rf:
+                        remote_total = int(json.loads(rf.read().decode("utf-8")).get("total_episodes", 0))
+                except OSError:
+                    remote_total = 0
+                if local_total > remote_total:
+                    raise RuntimeError(
+                        f"拉取拦截：本地已有 {local_total} 条分集，多于远端 .150 的 {remote_total} 条！"
+                        f"直接拉取会覆盖丢失本地未同步分集的元数据，请先同步待传分集。"
+                    )
                 for fname in ("info.json", "tasks.jsonl", "episodes.jsonl", "episodes_stats.jsonl"):
                     rpath = f"{remote_meta}/{fname}"
                     lpath = local_meta / fname
@@ -551,8 +589,14 @@ class RemoteDatasetUploader:
                 "updated_at": time.strftime("%H:%M:%S"),
             }
             self._save_journal(ep_info.repo_id, journal)
+            should_enqueue = False
+            if cfg.auto_upload:
+                job_id = (ep_info.repo_id, ep_key)
+                if job_id not in self._inflight:
+                    self._inflight.add(job_id)
+                    should_enqueue = True
 
-        if cfg.auto_upload:
+        if should_enqueue:
             self._queue.put(
                 {
                     "repo_id": ep_info.repo_id,
@@ -572,11 +616,22 @@ class RemoteDatasetUploader:
         with self._lock:
             journal = self._load_journal(repo_id)
             for ep_key, rec in sorted(journal["episodes"].items()):
-                if rec.get("status") not in ("synced", "uploading"):
-                    rec["status"] = "queued"
-                    rec["error"] = ""
-                    rec["local_dataset_dir"] = str(local_dataset_dir)
-                    queued_keys.append(ep_key)
+                job_id = (repo_id, ep_key)
+                st = rec.get("status")
+                if st == "synced":
+                    continue
+                if st in ("uploading", "queued") or job_id in self._inflight:
+                    # Already queued or uploading: never enqueue a duplicate job; optionally upgrade to full speed.
+                    if unlimited_speed:
+                        self._unlimited_overrides.add(job_id)
+                    continue
+                rec["status"] = "queued"
+                rec["error"] = ""
+                rec["local_dataset_dir"] = str(local_dataset_dir)
+                self._inflight.add(job_id)
+                if unlimited_speed:
+                    self._unlimited_overrides.add(job_id)
+                queued_keys.append(ep_key)
             self._save_journal(repo_id, journal)
         for ep_key in queued_keys:
             self._queue.put(
@@ -599,15 +654,22 @@ class RemoteDatasetUploader:
     ) -> Dict[str, Any]:
         """Synchronously upload one episode's Parquet + current `meta/*` (+ optional raw `.npz`) to `.150`."""
         cfg = self.get_config()
-        rate_cap = 0.0 if unlimited_speed else float(cfg.max_upload_mbs)
+        job_id = (repo_id, ep_key)
         # Use job's repo_id so switching repo_id mid-queue still uploads to the right folder
         remote_lerobot_dir = f"{cfg.remote_lerobot_home.rstrip('/')}/{repo_id.strip('/')}"
 
         with self._lock:
+            if job_id in self._unlimited_overrides:
+                unlimited_speed = True
+                self._unlimited_overrides.discard(job_id)
+            rate_cap = 0.0 if unlimited_speed else float(cfg.max_upload_mbs)
             journal = self._load_journal(repo_id)
             rec = journal["episodes"].get(ep_key)
             if rec is None:
                 raise KeyError(f"Episode {ep_key} not found in sync journal for {repo_id}")
+            if rec.get("status") == "synced":
+                # Idempotent guard: already synced cleanly; never re-upload or overwrite status with error.
+                return dict(rec)
             rec["status"] = "uploading"
             rec["error"] = ""
             rec["updated_at"] = time.strftime("%H:%M:%S")
@@ -616,8 +678,12 @@ class RemoteDatasetUploader:
             parquet_abs = Path(rec["parquet_abs_path"])
             raw_npz_abs = Path(rec["raw_npz_abs_path"]) if rec.get("raw_npz_abs_path") else None
             raw_name = rec.get("raw_dataset_name") or derive_raw_dataset_name(repo_id)
+            expected_pq_kb = float(rec.get("parquet_kb") or 0.0)
+            already_cleaned_locally = bool(rec.get("local_cleaned"))
+            ep_idx = int(rec.get("episode_index", int(ep_key)))
 
         remote_raw_npz_dir = f"{cfg.remote_raw_root.rstrip('/')}/{raw_name}/npz"
+        local_pq_bytes = parquet_abs.stat().st_size if parquet_abs.exists() else None
         t0 = time.monotonic()
         jump_c = None
         target_c = None
@@ -625,18 +691,32 @@ class RemoteDatasetUploader:
             jump_c, target_c = _connect_paramiko_dual_hop(cfg, timeout=10.0)
             sftp = target_c.open_sftp()
             try:
-                # 0. Overwrite protection before touching any remote data or metadata
-                _check_remote_overwrite_guard(
-                    sftp=sftp,
-                    local_dataset_dir=Path(local_dataset_dir),
-                    remote_lerobot_dir=remote_lerobot_dir,
-                    parquet_rel=parquet_rel,
-                    episode_index=int(rec.get("episode_index", int(ep_key))),
-                )
-
-                # 1. Upload Parquet episode atomically (throttled when rate_cap > 0)
                 remote_parquet = f"{remote_lerobot_dir}/{parquet_rel}"
-                _sftp_put_atomic(sftp, parquet_abs, remote_parquet, max_upload_mbs=rate_cap)
+                # If a previously synced & locally cleaned episode was somehow re-queued, reconcile directly
+                # by verifying the exact remote file still exists with matching size.
+                if local_pq_bytes is None and already_cleaned_locally:
+                    st_rem = sftp.stat(remote_parquet)
+                    rem_sz = int(getattr(st_rem, "st_size", st_rem["size"] if isinstance(st_rem, dict) else 0))
+                    if expected_pq_kb > 0.0 and abs(rem_sz / 1024.0 - expected_pq_kb) <= 0.25:
+                        already_on_remote = True
+                    else:
+                        raise RuntimeError(f"本地已清理 {parquet_rel} 且远端文件大小不匹配 ({rem_sz} B)")
+                else:
+                    # 0. Overwrite protection before touching any remote data or metadata.
+                    #    Allows idempotent reconciliation ONLY when exact local byte size matches remote.
+                    already_on_remote = _check_remote_overwrite_guard(
+                        sftp=sftp,
+                        local_dataset_dir=Path(local_dataset_dir),
+                        remote_lerobot_dir=remote_lerobot_dir,
+                        parquet_rel=parquet_rel,
+                        episode_index=ep_idx,
+                        local_parquet_bytes=local_pq_bytes,
+                        allow_verified_same_size=True,
+                    )
+
+                # 1. Upload Parquet episode atomically (skip if exact byte-identical copy already on .150)
+                if not already_on_remote:
+                    _sftp_put_atomic(sftp, parquet_abs, remote_parquet, max_upload_mbs=rate_cap)
 
                 # 2. Upload meta/* atomically (info.json last as commit point)
                 local_meta = Path(local_dataset_dir) / "meta"
@@ -645,11 +725,20 @@ class RemoteDatasetUploader:
                     if lp.exists():
                         _sftp_put_atomic(sftp, lp, f"{remote_lerobot_dir}/meta/{fname}", max_upload_mbs=0.0)
 
-                # 3. Optionally upload separated raw `.npz` sidecar
+                # 3. Optionally upload separated raw `.npz` sidecar (skip if exact byte-identical copy exists)
                 remote_npz: Optional[str] = None
                 if cfg.sync_raw_npz and raw_npz_abs is not None and raw_npz_abs.exists():
                     remote_npz = f"{remote_raw_npz_dir}/{raw_npz_abs.name}"
-                    _sftp_put_atomic(sftp, raw_npz_abs, remote_npz, max_upload_mbs=rate_cap)
+                    need_put_npz = True
+                    try:
+                        st_n = sftp.stat(remote_npz)
+                        rem_n_sz = int(getattr(st_n, "st_size", st_n["size"] if isinstance(st_n, dict) else -1))
+                        if rem_n_sz == raw_npz_abs.stat().st_size:
+                            need_put_npz = False
+                    except OSError:
+                        need_put_npz = True
+                    if need_put_npz:
+                        _sftp_put_atomic(sftp, raw_npz_abs, remote_npz, max_upload_mbs=rate_cap)
 
                 # 4. Optional verified local cleanup (only after remote byte size matches; NEVER touches meta/)
                 cleaned_parquet = False
@@ -824,16 +913,20 @@ class RemoteDatasetUploader:
                 continue
             if job.get("_stop"):
                 break
+            job_id = (str(job["repo_id"]), str(job["ep_key"]))
             try:
                 self.upload_episode_blocking(
-                    repo_id=str(job["repo_id"]),
-                    ep_key=str(job["ep_key"]),
+                    repo_id=job_id[0],
+                    ep_key=job_id[1],
                     local_dataset_dir=Path(job["local_dataset_dir"]),
                     unlimited_speed=bool(job.get("unlimited_speed", False)),
                 )
             except Exception:
                 pass
             finally:
+                with self._lock:
+                    self._inflight.discard(job_id)
+                    self._unlimited_overrides.discard(job_id)
                 self._queue.task_done()
 
     def status_dict(self, repo_id: str) -> Dict[str, Any]:

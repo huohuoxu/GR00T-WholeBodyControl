@@ -362,7 +362,66 @@ class TestLeRobotV21WriterAndRemoteConfig(unittest.TestCase):
             _check_remote_overwrite_guard(sftp_batch, local_ds, remote_dir, "data/chunk-000/episode_000070.parquet", 70)
 
             # Case 4: Brand-new remote directory (empty) -> ALLOW!
-            _check_remote_overwrite_guard(_FakeSFTP({}), local_ds, remote_dir, "data/chunk-000/episode_000000.parquet", 0)
+            self.assertFalse(
+                _check_remote_overwrite_guard(_FakeSFTP({}), local_ds, remote_dir, "data/chunk-000/episode_000000.parquet", 0)
+            )
+
+            # Case 5: Interrupted retry where exact same-size parquet already exists on remote -> idempotent True!
+            self.assertTrue(
+                _check_remote_overwrite_guard(
+                    sftp_batch,
+                    local_ds,
+                    remote_dir,
+                    "data/chunk-000/episode_000069.parquet",
+                    69,
+                    local_parquet_bytes=len(b"ep69"),
+                    allow_verified_same_size=True,
+                )
+            )
+            # Different byte size still blocked even with allow_verified_same_size=True!
+            with self.assertRaises(RuntimeError):
+                _check_remote_overwrite_guard(
+                    sftp_batch,
+                    local_ds,
+                    remote_dir,
+                    "data/chunk-000/episode_000069.parquet",
+                    69,
+                    local_parquet_bytes=999999,
+                    allow_verified_same_size=True,
+                )
+
+    def test_sync_all_pending_deduplicates_queued_jobs(self) -> None:
+        from g1_edu_u8.vla_data_collector.lerobot_v21_writer import IngestedEpisodeInfo
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            ds_dir = root / "ds"
+            ds_dir.mkdir()
+            up = RemoteDatasetUploader(local_state_dir=root / "state")
+            ep = IngestedEpisodeInfo(
+                episode_index=118,
+                chunk_index=0,
+                num_frames=683,
+                duration_s=22.77,
+                prompt="test",
+                mask_mode="wbt",
+                repo_id="g1_brainco_data/real46",
+                parquet_rel_path="data/chunk-000/episode_000118.parquet",
+                parquet_abs_path=str(ds_dir / "data/chunk-000/episode_000118.parquet"),
+                raw_npz_abs_path=None,
+                raw_dataset_name="real46",
+                parquet_bytes=12345,
+                raw_npz_bytes=0,
+            )
+            up.enqueue_episode(ep, ds_dir)
+            # First sync_all_pending queues 1 job
+            self.assertEqual(up.sync_all_pending("g1_brainco_data/real46", ds_dir, unlimited_speed=False), 1)
+            # Repeated clicks while still queued MUST NOT duplicate the queue entry!
+            self.assertEqual(up.sync_all_pending("g1_brainco_data/real46", ds_dir, unlimited_speed=False), 0)
+            # Clicking full-speed while queued upgrades speed override without duplicating the job!
+            self.assertEqual(up.sync_all_pending("g1_brainco_data/real46", ds_dir, unlimited_speed=True), 0)
+            self.assertEqual(up._queue.qsize(), 1)
+            self.assertIn(("g1_brainco_data/real46", "000118"), up._unlimited_overrides)
 
 
 if __name__ == "__main__":

@@ -460,7 +460,13 @@ async function syncPending(unlimited = false) {
     patch.unlimited_speed = !!unlimited;
     const res = await apiPost("/api/remote/sync_pending", patch);
     renderStatus(res.status);
-    showToast(`已将 ${res.queued} 条待同步分集加入${unlimited ? "全速" : "限速"}上传队列`);
+    if (res.queued > 0) {
+      showToast(`已将 ${res.queued} 条待同步分集加入${unlimited ? "全速" : "限速"}上传队列`);
+    } else if (res.status.remote.pending_episodes > 0) {
+      showToast(unlimited ? "上传队列已在运行中，已切换后续排队分集为全速上传" : "待传分集已在上传队列中，无需重复点击");
+    } else {
+      showToast("当前没有待上传分集");
+    }
   } catch (e) { showToast("同步失败：" + e.message, true); }
 }
 
@@ -615,9 +621,14 @@ function renderStatus(st) {
   const btnIng = document.getElementById("btnIngest");
   btnIng.textContent = rc.auto_upload ? "⬆ 入库并限速上传 .150 [Enter]" : "💾 本地极速入库 [Enter]";
   const btnSync = document.getElementById("btnSyncPending");
-  btnSync.textContent = st.remote.pending_episodes > 0
-    ? `🔄 限速同步待传 (${st.remote.pending_episodes}条)`
-    : "🔄 限速同步待传到 .150";
+  const inflightCount = (st.remote.episodes || []).filter(e => e.status === "uploading" || e.status === "queued").length;
+  if (inflightCount > 0) {
+    btnSync.textContent = `⏳ 上传中 (${inflightCount}/${st.remote.pending_episodes}条)`;
+  } else if (st.remote.pending_episodes > 0) {
+    btnSync.textContent = `🔄 限速同步待传 (${st.remote.pending_episodes}条)`;
+  } else {
+    btnSync.textContent = "🔄 限速同步待传到 .150";
+  }
   document.getElementById("localDirHint").textContent = st.dataset.dataset_dir;
   document.getElementById("remoteProbeMsg").textContent =
     (probe.checked_at ? `[${probe.checked_at}] ` : "") + (probe.message || "") +
