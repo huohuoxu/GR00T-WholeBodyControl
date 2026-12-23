@@ -106,6 +106,13 @@ def compute_pregrasp_pose(side, obj_3d, primitive="auto", cfg=None, *, lift_m=.1
             radius = max(extent[:2]) / 2 if extent is not None else (.031 if name == "soft_adaptive" else .028)
             u = float(np.clip((radius - .028) / .003, 0, 1))
             grasp += [-.016 - .004 * u, sign * (.026 + .001 * u), .003 * u]
+            # For short cylinders, approach around the vertical axis to keep
+            # the wrist level within the pitch cap. Rotate the whole pocket
+            # so the cylinder and the hand retain the same relative pose.
+            if extent is not None and extent[2] / 2 <= clearance:
+                rot = rpy_to_rotmat(0., 0., sign * math.radians(15))
+                grasp = center + rot @ (grasp - center)
+                offset = rot @ offset
             close = [320, 860, 480, 480, 480, 480]
     geom = None
     if extent is not None:
@@ -130,6 +137,14 @@ def compute_pregrasp_pose(side, obj_3d, primitive="auto", cfg=None, *, lift_m=.1
                 preshape_primitive=name, preshape_progress=.22, preshape_idle_pose=idle,
                 preshape_pos_1000=preshape, expected_aux_1000=preshape[1],
                 close_pos_1000=list(close), obj_geom=geom)
+
+
+def _waypoint_rotation(plan, key):
+    # The side approach angle is only needed near the support. Carry the
+    # cylinder upright with the wrist facing forward for placement.
+    if key == "lift_xyz" and plan["palm_mode"] == "side_envelope":
+        return np.eye(3).tolist()
+    return plan["target_rot"]
 
 
 class ManipulationSkills(VisualServo, TactileVerify):
@@ -195,7 +210,7 @@ class ManipulationSkills(VisualServo, TactileVerify):
         seed = np.array(state["body_q"], float)
         for key in ("pre_grasp_xyz", "grasp_xyz", "lift_xyz"):
             ik = self.kin.solve_arm_ik(side, plan[key], seed, state["base_quat"], allow_waist=True,
-                                       palm_mode=plan["palm_mode"], target_rot=plan["target_rot"],
+                                       palm_mode=plan["palm_mode"], target_rot=_waypoint_rotation(plan, key),
                                        min_z_pelvis=plan["min_z_pelvis"], cancel=self._cancel)
             if not ik["ok"]:
                 return False
@@ -667,7 +682,7 @@ class ManipulationSkills(VisualServo, TactileVerify):
         for key in ("grasp_xyz", "lift_xyz"):
             # The object moves with the hand during lift.
             seed, error = self._checked_hand_pose(
-                side, seed, quat, _xyz(plan[key]), plan["target_rot"], plan["palm_mode"],
+                side, seed, quat, _xyz(plan[key]), _waypoint_rotation(plan, key), plan["palm_mode"],
                 plan["min_z_pelvis"], plan["preshape_pos_1000"], table_z,
                 plan["obj_geom"] if key == "grasp_xyz" else None)
             if error:
@@ -733,6 +748,7 @@ class ManipulationSkills(VisualServo, TactileVerify):
                      and grasp[2] < float(self.safety.get("low_grasp_z_thresh_m", -.005))
                      and callable(getattr(self, "squat", None)) and self._is_live_pose())
         squat_h = float(self.safety.get("low_grasp_squat_height_m", .72))
+        yaw_at_reloc = None
 
         def do_squat():
             nonlocal plan, pre, grasp, lift, center, table_z, floor, initial_floor
@@ -753,7 +769,7 @@ class ManipulationSkills(VisualServo, TactileVerify):
             return result
 
         def relocalize():
-            nonlocal plan, grasp, lift, center, table_z, floor, remaining, obj
+            nonlocal plan, grasp, lift, center, table_z, floor, remaining, obj, yaw_at_reloc
             settle = self._wait_settled(side, timeout_s=1.5)
             report = dict(ok=False, relocalized=False, settle=settle)
             if not settle["ok"]:
@@ -798,6 +814,8 @@ class ManipulationSkills(VisualServo, TactileVerify):
             plan, center, table_z = updated, new_center.tolist(), new_table
             grasp, lift, remaining, floor = new_grasp, new_lift, new_remaining, plan["min_z_pelvis"]
             opts.update(target_rot=plan["target_rot"], palm_mode=plan["palm_mode"])
+            if self._is_live_pose():
+                yaw_at_reloc = float(self._state().get("yaw_rel_init_rad", 0.0))
             return dict(report, ok=True, relocalized=True, relocalize_status="updated",
                         updated_center_xyz=center, updated_table_z_m=table_z,
                         updated_grasp_xyz=grasp.tolist(), updated_lift_xyz=lift.tolist())
@@ -811,6 +829,7 @@ class ManipulationSkills(VisualServo, TactileVerify):
             return result
 
         def approach():
+            nonlocal grasp
             guard = nullcontext()
             if tabletop and (table_z is not None or plan["obj_geom"] is not None):
                 guard = self.kin.guard_hand_approach(side, plan["preshape_pos_1000"], table_z,
@@ -829,6 +848,16 @@ class ManipulationSkills(VisualServo, TactileVerify):
                     if not via["ok"]:
                         return via
                     result = dict(reach_grasp(), via_pre_grasp=via)
+            # Express the stationary grasp pocket in the new pelvis heading before trim.
+            if result["ok"] and yaw_at_reloc is not None and self._is_live_pose():
+                cur_yaw = float(self._state().get("yaw_rel_init_rad", yaw_at_reloc))
+                dyaw = wrap_angle(cur_yaw - yaw_at_reloc)
+                if .005 < abs(dyaw) <= .15:
+                    c, s = math.cos(-dyaw), math.sin(-dyaw)
+                    x, y, z = grasp
+                    grasp = np.array([c * x - s * y, s * x + c * y, z])
+                    result = dict(result, approach_yaw_comp_deg=round(math.degrees(dyaw), 3))
+
             # Integral compliance trim intentionally commands past the virtual grasp
             # pocket to cancel SONIC steady-state lag; keep table-only protection here
             # while initial pre_grasp -> grasp retains full table + object protection.
@@ -854,12 +883,15 @@ class ManipulationSkills(VisualServo, TactileVerify):
             baseline.update(self._tactile(side, name, 3.))
             return baseline.copy()
 
-        def lift_hand(distance):
+        def lift_hand(distance, *, final=False):
             self._begin_lift(side)
             # Preserve any lateral and vertical corrections throughout lift.
             corrected, _ = self._commanded_palm(side)
+            lift_opts = opts
+            if final and tabletop:
+                lift_opts = dict(opts, target_rot=_waypoint_rotation(plan, "lift_xyz"))
             return self.move_arm(side, xyz=corrected + [0., 0., distance], linear=True,
-                                 min_z_pelvis=floor, **opts)
+                                 min_z_pelvis=floor, **lift_opts)
 
         def verify():
             return self.verify_grasp(side, name, 0., self.cfg["grasp_verify"]["hold_check_s"],
@@ -896,7 +928,7 @@ class ManipulationSkills(VisualServo, TactileVerify):
         stages.extend([("close", close), ("hold", hold)])
         if trial:
             stages.extend([("trial_lift", lambda: lift_hand(trial)), ("verify_trial", verify_trial)])
-        stages.extend([("lift", lambda: lift_hand(remaining)), ("verify_hold", verify)])
+        stages.extend([("lift", lambda: lift_hand(remaining, final=True)), ("verify_hold", verify)])
         with self._arm_lock():
             if _action_id is None:
                 self._next_action_id += 1

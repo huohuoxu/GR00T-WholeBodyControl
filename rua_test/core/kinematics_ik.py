@@ -400,6 +400,32 @@ class G1KinematicsIK:
         return self._solve(targets, current_body_q29, base_quat_wxyz, use_palm_center,
                            allow_waist, orientation_weight, max_iters, min_z_pelvis, cancel)
 
+    def _arm_bounds(self, *, bimanual=False):
+        """Return MJCF bounds and posture weights in 29-joint body order."""
+        lo, hi = self.body_jnt_min + .01, self.body_jnt_max - .01
+        reg = np.full(29, .004)
+        if bimanual:
+            # Bimanual IK has its own shared pitch range and no yaw adjustment.
+            lo[14], hi[14] = -.25, .36
+            reg[14] = .016
+            return lo, hi, reg
+
+        for joint, axis, limits, weight in ((12, "yaw", (-.45, .45), .018),
+                                            (14, "pitch", (-.12, .18), .065)):
+            low, high = self.safety.get(f"ik_waist_{axis}_limits_rad", limits)
+            lo[joint] = max(self.body_jnt_min[joint], float(low))
+            hi[joint] = min(self.body_jnt_max[joint], float(high))
+            reg[joint] = float(self.safety.get(f"ik_waist_{axis}_reg", weight))
+
+        # Use the wrist margin in place of the generic 0.01 rad inset.
+        wrists = [20, 21, 27, 28]
+        margin = float(self.safety.get("ik_wrist_limit_margin_rad", .04))
+        lo[wrists] = self.body_jnt_min[wrists] + margin
+        hi[wrists] = self.body_jnt_max[wrists] - margin
+        if margin < 0 or not np.all(lo < hi):
+            raise ValueError("Invalid IK joint limits or wrist margin")
+        return lo, hi, reg
+
     def _solve(self, targets, seed, quat, palm, waist, orientation_weight, iterations, floor, cancel,
                tabletop=False):
         q = np.asarray(seed, float).reshape(29).copy()
@@ -433,13 +459,17 @@ class G1KinematicsIK:
                 # displace the working wrist by over 15 mm via the waist.
                 idle_low[2] = max(idle_low[2], .16)
 
-        lo, hi = self.body_jnt_min + .01, self.body_jnt_max - .01
-        lo[12], hi[12], lo[14], hi[14] = -.45, .45, -.25, .36
+        lo, hi, reg = self._arm_bounds(bimanual=both)
         dofs = self.body_dof_adrs[active]
-        prior = q[active].copy()
-        reg = np.full(len(active), .004)
-        if waist:
-            reg[:1 if both else 2] = .016
+        prior = q.copy()
+        if tabletop and waist:
+            # Bias toward a bent elbow during lift so that later retraction
+            # doesn't exhaust the tighter waist limits at full extension.
+            elbow = start + 3
+            prior[elbow] = min(.75, q[elbow])
+        prior, reg = prior[active], reg[active]
+        # Tabletop pockets need sub-mm accuracy for wrist camera alignment.
+        task_weight = 5. if tabletop else 1.
         jp, jr = np.zeros((2, 3, self.model.nv))
 
         def evaluate(x, jac=False):
@@ -458,10 +488,10 @@ class G1KinematicsIK:
                     # The base link is rigidly attached to the wrist. Each rotated
                     # basis vector has derivative omega x vector.
                     mujoco.mj_jac(self.model, self.data, jp, jr, pos, wrist)
-                    parts.append(jp[:, dofs])
+                    parts.append(task_weight * jp[:, dofs])
                     parts.extend(weight * np.cross(jr[:, dofs].T, v).T for v in cur.T)
                 else:
-                    parts.extend((pos - aim, weight * (cur - rot).T.ravel()))
+                    parts.extend((task_weight * (pos - aim), weight * (cur - rot).T.ravel()))
             if compensate:
                 pos = self._palm_pose(idle)[0]
                 excess = pos - np.clip(pos, idle_low + .006, idle_high - .006)
@@ -478,10 +508,10 @@ class G1KinematicsIK:
             # Bounded trust-region least squares avoids sticking at a clipped
             # wrist limit. Reduce orientation weight only if position suffers.
             lower, upper = lo[active], hi[active]
-            x = np.clip(prior, lower, upper)
+            x = np.clip(q[active], lower, upper)
             result = {}
             for scale in (1., .18, .04):
-                weight = orientation_weight * scale
+                weight = task_weight * orientation_weight * scale
                 fit = least_squares(evaluate, x, jac=lambda a: evaluate(a, True),
                                     bounds=(lower, upper), max_nfev=iterations, ftol=1e-6)
                 x = fit.x

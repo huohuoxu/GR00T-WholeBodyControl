@@ -507,7 +507,7 @@ class TestFeedback(unittest.TestCase):
 
     def test_pick_skips_unreachable_trim_after_approach(self):
         d = self.d
-        d._palm = Mock(side_effect=[d._palm("left"), (np.array([.49, .123, .022]), np.eye(3))])
+        d._palm = Mock(side_effect=[d._palm("left"), (np.array([.383, .123, .022]), np.eye(3))])
         d._open_hand = Mock(return_value=dict(ok=True))
         d.hands.set_primitive.side_effect = [dict(ok=True), dict(ok=False, error="Stop after approach")]
         d._schedule_upper_body = Mock(wraps=d._schedule_upper_body)
@@ -519,7 +519,7 @@ class TestFeedback(unittest.TestCase):
             return solve(*args, **kwargs)
 
         with patch.object(d.kin, "solve_arm_ik", side_effect=reject_trim):
-            result = d.pick_object("left", [.527, .105, .022], "p1", table_z=-.073, enable_fk_trim=True)
+            result = d.pick_object("left", [.420, .105, .022], "p1", table_z=-.073, enable_fk_trim=True)
         self.assertEqual(result.get("failed_stage"), "close", result)
         self.assertEqual(d._schedule_upper_body.call_count, 3)
         trim = next(s["result"]["fk_trim"] for s in result["stages"] if s["stage"] == "approach")

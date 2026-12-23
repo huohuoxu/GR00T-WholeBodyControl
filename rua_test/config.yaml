@@ -44,6 +44,13 @@ safety:
   low_grasp_z_thresh_m: -0.005
   low_grasp_squat_height_m: 0.72
 
+  # Stage 10: SONIC-aware waist/wrist IK bounds & regularization
+  ik_waist_yaw_limits_rad: [-0.45, 0.45]
+  ik_waist_pitch_limits_rad: [-0.12, 0.18]
+  ik_waist_yaw_reg: 0.018
+  ik_waist_pitch_reg: 0.065
+  ik_wrist_limit_margin_rad: 0.04
+
   # Upper-body Cartesian workspace envelope in gravity-leveled pelvis frame (meters)
   # (+X forward, +Y left, +Z vertically up from pelvis)
   palm_workspace:
