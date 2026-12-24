@@ -10,6 +10,7 @@ from __future__ import annotations
 import base64
 from dataclasses import dataclass
 import hashlib
+import json
 import os
 import select
 import shlex
@@ -239,6 +240,12 @@ class MinimalRFC6455Client:
             self._sock.close()
         except Exception:
             pass
+
+
+DEFAULT_MODELS_ROOT = "/data/nvme/LLM1/xuyan/G1_OpenHLM/models"
+DEFAULT_CKPT_BASE_DIR = (
+    "/data/nvme/LLM1/xuyan/G1_OpenHLM/models/runs/brainco_dual_s3_real_teleop/s3_real_teleop200_bs64_20k"
+)
 
 
 # ---------------------------------------------------------------------------
@@ -674,6 +681,8 @@ class OpenPIPolicyConnectionManager:
         self.disconnect(cancel_switch=True)
         cfg = self.get_config()
         step_clean = str(step_or_path).strip()
+        if not step_clean:
+            raise ValueError("权重步数或绝对路径不能为空")
         jump_c, target_c = _open_paramiko_ssh(cfg, timeout=10.0)
         try:
             cmd = (
@@ -681,6 +690,7 @@ class OpenPIPolicyConnectionManager:
                 + shlex.quote(
                     f"pkill -INT -f '[s]erve_policy.py --port {int(cfg.vla_port)}' 2>/dev/null || true; "
                     f"sleep 1; "
+                    f"tmux has-session -t 111 2>/dev/null || tmux new-session -d -s 111; "
                     f"tmux kill-window -t 111:vla_server 2>/dev/null || true; "
                     f"tmux new-window -t 111: -n vla_server "
                     f"\"bash /data/nvme/LLM1/xuyan/G1_OpenHLM/logs/scripts/run_vla_server_real.sh "
@@ -715,22 +725,300 @@ class OpenPIPolicyConnectionManager:
             "status": self.status_dict(),
         }
 
-    def list_remote_checkpoints(self) -> List[str]:
+    def list_remote_checkpoints(self, base_dir: Optional[str] = None) -> Dict[str, Any]:
+        """Scan a remote run directory (or single checkpoint leaf directory) on `.150` via SSH."""
         cfg = self.get_config()
-        jump_c, target_c = _open_paramiko_ssh(cfg, timeout=8.0)
+        d_clean = (str(base_dir).strip() if base_dir else DEFAULT_CKPT_BASE_DIR).rstrip("/")
+        if not d_clean or not d_clean.startswith("/"):
+            raise ValueError("请输入远端 .150 上的绝对路径（以 / 开头）")
+        jump_c, target_c = _open_paramiko_ssh(cfg, timeout=10.0)
         try:
-            cmd = (
-                "ls -1d /data/nvme/LLM1/xuyan/G1_OpenHLM/models/runs/brainco_dual_s3_real_teleop/s3_real_teleop_bs64_7k/* "
-                "2>/dev/null | xargs -n1 basename | sort -n"
+            script = (
+                f"D={shlex.quote(d_clean)}\n"
+                "if [ ! -d \"$D\" ]; then echo '__NOT_FOUND__'; exit 0; fi\n"
+                "if [ -f \"$D/model.safetensors\" ] || [ -f \"$D/metadata.pt\" ] || [ -d \"$D/params\" ]; then\n"
+                "  echo '__DIRECT_CKPT__'\n"
+                "  exit 0\n"
+                "fi\n"
+                "for sub in \"$D\"/*; do\n"
+                "  [ -d \"$sub\" ] || continue\n"
+                "  name=$(basename \"$sub\")\n"
+                "  if [ -f \"$sub/model.safetensors\" ] || [ -f \"$sub/metadata.pt\" ] || [ -d \"$sub/params\" ] || [[ \"$name\" =~ ^[0-9]+$ ]]; then\n"
+                "    echo \"$name\"\n"
+                "  fi\n"
+                "done\n"
             )
-            _, stdout, _ = target_c.exec_command(cmd, timeout=8.0)
+            _, stdout, stderr = target_c.exec_command("bash -lc " + shlex.quote(script), timeout=10.0)
+            rc = stdout.channel.recv_exit_status()
             out = stdout.read().decode("utf-8", errors="replace").strip()
-            steps = [line.strip() for line in out.splitlines() if line.strip()]
-            return steps
+            err = stderr.read().decode("utf-8", errors="replace").strip()
+            if rc != 0:
+                raise RuntimeError(f"扫描远端目录失败 (rc={rc}): {err}")
         finally:
             target_c.close()
             if jump_c is not None:
                 jump_c.close()
+
+        lines = [ln.strip() for ln in out.splitlines() if ln.strip()]
+        if "__NOT_FOUND__" in lines:
+            raise FileNotFoundError(f".150 上不存在目录: {d_clean}")
+        if "__DIRECT_CKPT__" in lines:
+            leaf_name = os.path.basename(d_clean)
+            return {
+                "ok": True,
+                "base_dir": d_clean,
+                "is_direct_ckpt": True,
+                "checkpoints": [{"step": leaf_name, "path": d_clean}],
+            }
+
+        def _sort_key(name: str) -> Tuple[int, int, str]:
+            return (1, int(name), name) if name.isdigit() else (0, 0, name)
+
+        steps_sorted = sorted(lines, key=_sort_key, reverse=True)
+        return {
+            "ok": True,
+            "base_dir": d_clean,
+            "is_direct_ckpt": False,
+            "checkpoints": [{"step": s, "path": f"{d_clean}/{s}"} for s in steps_sorted],
+        }
+
+    def browse_remote_models(self, root_dir: Optional[str] = None) -> Dict[str, Any]:
+        """Scan the full model directory hierarchy under `/data/nvme/LLM1/xuyan/G1_OpenHLM/models` on `.150`,
+        returning cascading folders, per-run checkpoints, policy configs, and real computed epochs.
+        """
+        cfg = self.get_config()
+        root_clean = (str(root_dir).strip() if root_dir else DEFAULT_MODELS_ROOT).rstrip("/")
+        if not root_clean or not root_clean.startswith("/"):
+            raise ValueError("模型根目录必须是远端绝对路径（以 / 开头）")
+
+        remote_py = r"""
+import glob, json, os, sys
+import torch
+
+ROOT = sys.argv[1].rstrip("/")
+DATASETS_ROOT = "/data/nvme/LLM1/xuyan/G1_OpenHLM/datasets/lerobot"
+KNOWN_RUN_FRAMES = {
+    # 62-episode snapshot before g1_brainco_real_teleop46 expanded to 200 episodes
+    "s3_real_teleop_bs64_7k": (54831, 62),
+}
+
+if not os.path.isdir(ROOT):
+    print(json.dumps({"ok": False, "error": f".150 上不存在模型根目录: {ROOT}"}))
+    sys.exit(0)
+
+repo_stats = {}
+for info_path in glob.glob(os.path.join(DATASETS_ROOT, "**", "meta", "info.json"), recursive=True):
+    try:
+        with open(info_path, "r", encoding="utf-8") as f:
+            info = json.load(f)
+        repo_name = os.path.basename(os.path.dirname(os.path.dirname(info_path)))
+        repo_stats[repo_name] = (int(info.get("total_frames") or 0), int(info.get("total_episodes") or 0))
+    except Exception:
+        pass
+
+def is_ckpt_leaf(p):
+    return (
+        os.path.isfile(os.path.join(p, "model.safetensors"))
+        or os.path.isfile(os.path.join(p, "metadata.pt"))
+        or os.path.isdir(os.path.join(p, "params"))
+    )
+
+def read_run_meta(run_path, step_dirs):
+    run_name = os.path.basename(run_path)
+    policy_config = ""
+    batch_size = None
+    total_frames = None
+    total_episodes = None
+    for s in step_dirs:
+        mp = os.path.join(run_path, s, "metadata.pt")
+        if os.path.isfile(mp):
+            try:
+                d = torch.load(mp, map_location="cpu", weights_only=False)
+                c = d.get("config", {}) if isinstance(d, dict) else {}
+                policy_config = str(c.get("name") or "")
+                bs = c.get("batch_size")
+                batch_size = int(bs) if bs else None
+                data = c.get("data", {}) if isinstance(c, dict) else {}
+                if run_name in KNOWN_RUN_FRAMES:
+                    total_frames, total_episodes = KNOWN_RUN_FRAMES[run_name]
+                else:
+                    rw = data.get("repo_weights")
+                    if isinstance(rw, dict) and rw:
+                        tf, te = 0, 0
+                        for k in rw.keys():
+                            rn = str(k).rstrip("/").split("/")[-1]
+                            if rn in repo_stats:
+                                tf += repo_stats[rn][0]
+                                te += repo_stats[rn][1]
+                        if tf > 0:
+                            total_frames, total_episodes = tf, te
+                    elif data.get("repo_id"):
+                        rn = str(data.get("repo_id")).rstrip("/").split("/")[-1]
+                        if rn in repo_stats and repo_stats[rn][0] > 0:
+                            total_frames, total_episodes = repo_stats[rn]
+            except Exception:
+                pass
+            break
+    return policy_config, batch_size, total_frames, total_episodes
+
+def sort_step_key(name):
+    return (1, int(name), name) if name.isdigit() else (0, 0, name)
+
+def scan_dir(d):
+    name = os.path.basename(d) or d
+    if d != ROOT and is_ckpt_leaf(d):
+        return {
+            "name": name,
+            "path": d,
+            "type": "run",
+            "policy_config": "brainco_dual_s3_real_teleop",
+            "batch_size": None,
+            "total_frames": None,
+            "total_episodes": None,
+            "checkpoints": [{"step": name, "path": d, "epoch": None, "label": name}],
+        }
+    try:
+        entries = sorted(os.listdir(d))
+    except OSError:
+        return None
+    sub_dirs = [e for e in entries if not e.startswith(".") and os.path.isdir(os.path.join(d, e))]
+    ckpt_subs = [e for e in sub_dirs if is_ckpt_leaf(os.path.join(d, e))]
+    numeric_ckpts = [e for e in ckpt_subs if e.isdigit()]
+    if numeric_ckpts:
+        steps_sorted = sorted(ckpt_subs, key=sort_step_key, reverse=True)
+        pcfg, bs, tf, te = read_run_meta(d, steps_sorted)
+        ckpts = []
+        for s in steps_sorted:
+            ep = None
+            if s.isdigit() and bs and tf and tf > 0:
+                ep = round(int(s) * int(bs) / float(tf), 1)
+            lbl = f"step {s} (~{ep:.1f} epoch)" if ep is not None else f"step {s}"
+            ckpts.append({"step": s, "path": os.path.join(d, s), "epoch": ep, "label": lbl})
+        return {
+            "name": name,
+            "path": d,
+            "type": "run",
+            "policy_config": pcfg or "brainco_dual_s3_real_teleop",
+            "batch_size": bs,
+            "total_frames": tf,
+            "total_episodes": te,
+            "checkpoints": ckpts,
+        }
+
+    children = []
+    for e in sub_dirs:
+        if e in ("norm_stats", "assets"):
+            continue
+        child = scan_dir(os.path.join(d, e))
+        if child is not None:
+            children.append(child)
+    if not children:
+        return None
+    # Put `runs` first at root, and newer/higher-stage names first inside folders
+    def _child_order(item):
+        n = item["name"]
+        if d == ROOT:
+            return (0 if n == "runs" else 1, n)
+        return (0 if item["type"] == "dir" else 1, n)
+    children.sort(key=_child_order)
+    if d != ROOT:
+        # Sort run directories by latest modification time descending so newest trainings always appear first
+        if all(c["type"] == "run" for c in children):
+            children.sort(key=lambda x: os.path.getmtime(x["path"]), reverse=True)
+        elif os.path.basename(d) == "runs":
+            children.sort(key=lambda x: max((os.path.getmtime(c["path"]) for c in x.get("children", [])), default=os.path.getmtime(x["path"])), reverse=True)
+    return {"name": name, "path": d, "type": "dir", "children": children}
+
+tree = scan_dir(ROOT) or {"name": os.path.basename(ROOT), "path": ROOT, "type": "dir", "children": []}
+print(json.dumps({"ok": True, "root": ROOT, "tree": tree}, ensure_ascii=False))
+"""
+        jump_c, target_c = _open_paramiko_ssh(cfg, timeout=10.0)
+        try:
+            cmd = (
+                "CUDA_VISIBLE_DEVICES='' "
+                "/home/LLM1/xuyan/my_project/G1/OpenHLM/src/openpi4OpenHLM/.venv/bin/python - "
+                + shlex.quote(root_clean)
+            )
+            stdin, stdout, stderr = target_c.exec_command(cmd, timeout=20.0)
+            stdin.write(remote_py)
+            stdin.channel.shutdown_write()
+            rc = stdout.channel.recv_exit_status()
+            out = stdout.read().decode("utf-8", errors="replace").strip()
+            err = stderr.read().decode("utf-8", errors="replace").strip()
+            if rc != 0:
+                raise RuntimeError(f"扫描模型目录树失败 (rc={rc}): {err}")
+        finally:
+            target_c.close()
+            if jump_c is not None:
+                jump_c.close()
+
+        last_line = [ln.strip() for ln in out.splitlines() if ln.strip()][-1] if out else ""
+        res = json.loads(last_line)
+        if not res.get("ok"):
+            raise FileNotFoundError(res.get("error") or f"无法扫描模型目录: {root_clean}")
+        return res
+
+    def stop_remote_server(self) -> Dict[str, Any]:
+        """Stop `.150`'s `serve_policy.py` process & `tmux 111:vla_server` window to release GPU VRAM."""
+        self.disconnect(cancel_switch=True)
+        cfg = self.get_config()
+        port_i = int(cfg.vla_port)
+        jump_c, target_c = _open_paramiko_ssh(cfg, timeout=10.0)
+        try:
+            script = (
+                f"pkill -INT -f '[s]erve_policy.py --port {port_i}' 2>/dev/null || true\n"
+                "sleep 1.2\n"
+                f"if pgrep -f '[s]erve_policy.py --port {port_i}' >/dev/null 2>&1; then\n"
+                f"  pkill -9 -f '[s]erve_policy.py --port {port_i}' 2>/dev/null || true\n"
+                "  sleep 0.5\n"
+                "fi\n"
+                "tmux kill-window -t 111:vla_server 2>/dev/null || true\n"
+                f"if pgrep -f '[s]erve_policy.py --port {port_i}' >/dev/null 2>&1; then\n"
+                "  echo '__STILL_RUNNING__'\n"
+                "else\n"
+                "  echo '__STOPPED__'\n"
+                "fi\n"
+                "nvidia-smi --query-gpu=memory.used,memory.free,memory.total --format=csv,noheader 2>/dev/null | head -n 1 || true\n"
+            )
+            _, stdout, stderr = target_c.exec_command("bash -lc " + shlex.quote(script), timeout=15.0)
+            rc = stdout.channel.recv_exit_status()
+            out = stdout.read().decode("utf-8", errors="replace").strip()
+            err = stderr.read().decode("utf-8", errors="replace").strip()
+            if rc != 0:
+                raise RuntimeError(f"停止远端推理服失败 (rc={rc}): {err}")
+        finally:
+            target_c.close()
+            if jump_c is not None:
+                jump_c.close()
+
+        lines = [ln.strip() for ln in out.splitlines() if ln.strip()]
+        if "__STILL_RUNNING__" in lines:
+            raise RuntimeError(f".150 上端口 {port_i} 的 serve_policy.py 仍在运行，请手动检查")
+
+        gpu_info = ""
+        for ln in lines:
+            if ln not in ("__STOPPED__", "__STILL_RUNNING__"):
+                gpu_info = ln
+                break
+
+        msg = "已停止 .150 推理服并释放显存"
+        if gpu_info:
+            msg += f"（当前 GPU 已用/空闲/总计：{gpu_info}）"
+        msg += "，现在可放心关闭本机终端。"
+
+        with self._lock:
+            self._switching = False
+            self._switch_status_msg = msg
+            self.server_metadata = {}
+            self.last_error = ""
+
+        return {
+            "ok": True,
+            "stopped": True,
+            "gpu_memory": gpu_info,
+            "message": msg,
+            "status": self.status_dict(),
+        }
 
     def status_dict(self) -> Dict[str, Any]:
         cfg = self.get_config()

@@ -130,6 +130,48 @@
   .hint { font-size: 12px; color: var(--muted); }
   .toggle-row { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; font-size: 12px; }
   .toggle-row label { display: inline-flex; align-items: center; gap: 5px; cursor: pointer; }
+
+  /* Cascading directory selector */
+  .cascader-wrap { position: relative; flex: 1; min-width: 160px; }
+  .cascader-trigger {
+    width: 100%; display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    padding: 7px 9px; border-radius: 6px; border: 1px solid var(--border);
+    background: #0d1117; color: var(--text); font-size: 12px; font-weight: 500;
+    font-family: ui-monospace, SFMono-Regular, monospace; text-align: left;
+  }
+  .cascader-trigger:hover { border-color: var(--blue); filter: none; }
+  .cascader-trigger.open { border-color: var(--blue); box-shadow: 0 0 0 2px rgba(47,129,247,0.22); }
+  .cascader-text { overflow: hidden; word-break: break-all; line-height: 1.35; text-align: left; }
+  .cascader-arrow { color: var(--muted); flex-shrink: 0; font-size: 11px; }
+  .cascader-menu {
+    display: none; position: absolute; top: calc(100% + 4px); right: 0; z-index: 60;
+    background: var(--panel); border: 1px solid var(--border); border-radius: 8px;
+    box-shadow: 0 12px 32px rgba(0,0,0,0.58); max-width: min(780px, calc(100vw - 32px));
+    overflow: hidden;
+  }
+  .cascader-menu.open { display: block; }
+  .cascader-hd {
+    padding: 6px 10px; font-size: 11px; color: var(--muted); background: var(--panel-2);
+    border-bottom: 1px solid var(--border); font-family: ui-monospace, SFMono-Regular, monospace;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .cascader-cols { display: flex; overflow-x: auto; }
+  .cascader-col {
+    min-width: 168px; max-width: 260px; max-height: 270px; overflow-y: auto;
+    border-right: 1px solid var(--border); padding: 4px;
+  }
+  .cascader-col:last-child { border-right: none; }
+  .cascader-item {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    padding: 6px 8px; border-radius: 5px; cursor: pointer; font-size: 12px;
+    font-family: ui-monospace, SFMono-Regular, monospace; color: var(--text);
+    white-space: nowrap;
+  }
+  .cascader-item:hover { background: rgba(47,129,247,0.14); }
+  .cascader-item.active { background: rgba(47,129,247,0.26); color: #79c0ff; font-weight: 700; }
+  .cascader-item.selected { background: rgba(46,160,67,0.22); color: #7ee787; font-weight: 700; }
+  .cascader-item-name { overflow: hidden; text-overflow: ellipsis; }
+  .cascader-item-meta { font-size: 11px; color: var(--muted); flex-shrink: 0; }
 </style>
 </head>
 <body>
@@ -273,20 +315,32 @@
         </div>
 
         <div style="border-top:1px solid var(--border); padding-top:10px; margin-top:6px;">
-          <label class="fld">一键切换 .150 H200 上的微调权重 (`s3_real_teleop_bs64_7k/*`)</label>
+          <label class="fld">模型目录（根目录 <code>/data/nvme/LLM1/xuyan/G1_OpenHLM/models</code>，逐层下拉选择）</label>
+          <div style="display:flex; gap:6px; margin-bottom:8px;">
+            <div id="dirCascaderWrap" class="cascader-wrap">
+              <button type="button" id="dirCascaderTrigger" class="cascader-trigger" onclick="toggleCascader(event)">
+                <span id="dirCascaderText" class="cascader-text">runs / brainco_dual_s3_real_teleop / s3_real_teleop200_bs64_20k</span>
+                <span class="cascader-arrow">▾</span>
+              </button>
+              <div id="dirCascaderMenu" class="cascader-menu">
+                <div id="dirCascaderHd" class="cascader-hd">根目录: /data/nvme/LLM1/xuyan/G1_OpenHLM/models</div>
+                <div id="dirCascaderCols" class="cascader-cols"></div>
+              </div>
+            </div>
+            <button id="btnRefreshTree" class="btn-sm" style="white-space:nowrap;" onclick="refreshModelTree(false)">🔎 刷新目录</button>
+          </div>
+          <div style="display:flex; align-items:center; justify-content:space-between; gap:6px; margin-bottom:3px;">
+            <label class="fld" style="margin:0;">所选目录内的模型权重（括号内为 epoch）</label>
+            <span id="dirMetaBadge" class="hint" style="font-size:11px; font-family:monospace;"></span>
+          </div>
           <div style="display:flex; gap:6px; flex-wrap:wrap;">
-            <select id="selCkpt" style="flex:1; min-width:160px;">
-              <option value="5000">step 5000 (~5.8 ep, 推荐首选)</option>
-              <option value="7000">step 7000 (~8.2 ep, 收敛最细)</option>
-              <option value="4000">step 4000 (~4.7 ep, 强泛化)</option>
-              <option value="6000">step 6000 (~7.0 ep)</option>
-              <option value="3000">step 3000 (~3.5 ep)</option>
-              <option value="2000">step 2000 (~2.3 ep)</option>
-              <option value="1000">step 1000 (~1.2 ep)</option>
-              <option value="/data/nvme/LLM1/xuyan/G1_OpenHLM/models/runs/brainco_dual_s2_openhlm/s2_brainco_bs32/40000">基座 s2_brainco_40000 (未微调对照)</option>
-            </select>
+            <select id="selCkpt" style="flex:1; min-width:160px;" onchange="updateCkptPreview()"></select>
             <button id="btnSwitchCkpt" class="btn-sm" onclick="switchCkpt()">🔄 通知 .150 切换权重</button>
           </div>
+          <div style="display:flex; gap:6px; margin-top:6px;">
+            <button id="btnStopRemote" class="btn-sm" style="width:100%; background:#da3633; border-color:#f85149; color:#fff;" onclick="stopRemoteVLA()">⏹ 停止 .150 推理服（释放显存）</button>
+          </div>
+          <div id="ckptPathPreview" class="hint" style="margin-top:4px; font-family:ui-monospace,SFMono-Regular,monospace; word-break:break-all;"></div>
           <div id="switchHint" class="hint" style="margin-top:4px;">切换后 .150 H200 重新加载约需 20~35 秒，后台将自动等待并重连（就绪后自动变绿，无需再手动点连接）。</div>
         </div>
       </div>
@@ -397,6 +451,7 @@ async function connectVLA() {
     const st = await apiPost("/api/vla/connect", collectPatch());
     renderStatus(st);
     showToast(`VLA 已连接 (${st.vla.route_mode})`);
+    refreshModelTree(true);
   } catch (e) { showToast("VLA 连接失败：" + e.message, true); }
 }
 
@@ -408,16 +463,329 @@ async function dryOnce() {
   } catch (e) { showToast("干跑失败：" + e.message, true); }
 }
 
+const MODELS_ROOT = "/data/nvme/LLM1/xuyan/G1_OpenHLM/models";
+const DEFAULT_RUN_PATH = `${MODELS_ROOT}/runs/brainco_dual_s3_real_teleop/s3_real_teleop200_bs64_20k`;
+
+function makeDefaultRun(relPath, policyConfig, bs, totalFrames, totalEpisodes, steps) {
+  const fullPath = `${MODELS_ROOT}/${relPath}`;
+  const name = relPath.split("/").pop();
+  return {
+    name,
+    path: fullPath,
+    type: "run",
+    policy_config: policyConfig,
+    batch_size: bs,
+    total_frames: totalFrames,
+    total_episodes: totalEpisodes,
+    checkpoints: steps.map(s => {
+      const ep = (bs && totalFrames) ? +(s * bs / totalFrames).toFixed(1) : null;
+      return {
+        step: String(s),
+        path: `${fullPath}/${s}`,
+        epoch: ep,
+        label: ep !== null ? `step ${s} (~${ep.toFixed(1)} epoch)` : `step ${s}`,
+      };
+    }),
+  };
+}
+
+let modelTree = {
+  name: "models",
+  path: MODELS_ROOT,
+  type: "dir",
+  children: [
+    {
+      name: "runs",
+      path: `${MODELS_ROOT}/runs`,
+      type: "dir",
+      children: [
+        {
+          name: "brainco_dual_s3_real_teleop",
+          path: `${MODELS_ROOT}/runs/brainco_dual_s3_real_teleop`,
+          type: "dir",
+          children: [
+            makeDefaultRun("runs/brainco_dual_s3_real_teleop/s3_real_teleop200_bs64_20k", "brainco_dual_s3_real_teleop", 64, 151442, 200, [14000, 12000, 10000, 8000, 6000, 4000, 2000]),
+            makeDefaultRun("runs/brainco_dual_s3_real_teleop/s3_real_teleop_bs64_7k", "brainco_dual_s3_real_teleop", 64, 54831, 62, [7000, 6000, 5000, 4000, 3000, 2000, 1000]),
+          ],
+        },
+        {
+          name: "brainco_dual_s3_sim_home",
+          path: `${MODELS_ROOT}/runs/brainco_dual_s3_sim_home`,
+          type: "dir",
+          children: [
+            makeDefaultRun("runs/brainco_dual_s3_sim_home/s3_sim_home_bs64_3k", "brainco_dual_s3_sim_home", 64, 40020, 100, [3000, 1500]),
+          ],
+        },
+        {
+          name: "brainco_dual_s2_openhlm",
+          path: `${MODELS_ROOT}/runs/brainco_dual_s2_openhlm`,
+          type: "dir",
+          children: [
+            makeDefaultRun("runs/brainco_dual_s2_openhlm/s2_brainco_bs32", "brainco_dual_s2_openhlm", 32, 622507, 761, [40000, 32000, 24000, 16000, 8000]),
+          ],
+        },
+        {
+          name: "brainco_dual_s1_openhlm",
+          path: `${MODELS_ROOT}/runs/brainco_dual_s1_openhlm`,
+          type: "dir",
+          children: [
+            makeDefaultRun("runs/brainco_dual_s1_openhlm/s1_brainco_bs64", "brainco_dual_s1_openhlm", 64, 622507, 761, [10000, 7500, 5000, 2500]),
+          ],
+        },
+      ],
+    },
+  ],
+};
+
+let selectedRunNode = null;
+let cascaderActiveTrail = [];
+
+function shortCkptLabel(ckpt) {
+  const s = String(ckpt || "").trim().replace(/\/+$/, "");
+  if (!s) return "--";
+  const parts = s.split("/").filter(Boolean);
+  return parts.length >= 2 ? parts.slice(-2).join("/") : s;
+}
+
+function findNodeTrailByPath(node, targetPath) {
+  if (!node) return null;
+  if (node.path === targetPath) return [node];
+  if (node.children) {
+    for (const ch of node.children) {
+      const sub = findNodeTrailByPath(ch, targetPath);
+      if (sub) return [node, ...sub];
+    }
+  }
+  return null;
+}
+
+function findFirstRunTrail(node) {
+  if (!node) return null;
+  if (node.type === "run") return [node];
+  if (node.children) {
+    for (const ch of node.children) {
+      const sub = findFirstRunTrail(ch);
+      if (sub) return [node, ...sub];
+    }
+  }
+  return null;
+}
+
+function selectRunNode(runNode, preferCkptPath = null) {
+  selectedRunNode = runNode;
+  const trigger = document.getElementById("dirCascaderTrigger");
+  const txt = document.getElementById("dirCascaderText");
+  const metaBadge = document.getElementById("dirMetaBadge");
+  const sel = document.getElementById("selCkpt");
+
+  if (!runNode) {
+    txt.textContent = "请选择模型目录...";
+    trigger.title = "";
+    metaBadge.textContent = "";
+    sel.innerHTML = "";
+    updateCkptPreview();
+    return;
+  }
+
+  const rel = runNode.path.startsWith(MODELS_ROOT + "/")
+    ? runNode.path.slice(MODELS_ROOT.length + 1).replaceAll("/", " / ")
+    : runNode.path;
+  txt.textContent = rel;
+  trigger.title = runNode.path;
+
+  const metaParts = [];
+  if (runNode.batch_size) metaParts.push(`bs=${runNode.batch_size}`);
+  if (runNode.total_episodes) metaParts.push(`${runNode.total_episodes}条`);
+  if (runNode.total_frames) metaParts.push(`${runNode.total_frames.toLocaleString()}帧`);
+  metaBadge.textContent = metaParts.join(" · ");
+
+  const ckpts = runNode.checkpoints || [];
+  sel.innerHTML = "";
+  for (const item of ckpts) {
+    const opt = document.createElement("option");
+    opt.value = item.path;
+    opt.textContent = item.label || (item.epoch != null ? `step ${item.step} (~${Number(item.epoch).toFixed(1)} epoch)` : `step ${item.step}`);
+    sel.appendChild(opt);
+  }
+  if (preferCkptPath && ckpts.some(c => c.path === preferCkptPath)) {
+    sel.value = preferCkptPath;
+  } else if (ckpts.length > 0) {
+    sel.value = ckpts[0].path;
+  }
+  updateCkptPreview();
+}
+
+function renderCascaderColumns() {
+  const colsEl = document.getElementById("dirCascaderCols");
+  colsEl.innerHTML = "";
+  let currentList = modelTree.children || [];
+  for (let depth = 0; ; depth++) {
+    if (!currentList || currentList.length === 0) break;
+    const col = document.createElement("div");
+    col.className = "cascader-col";
+    const activeAtDepth = cascaderActiveTrail[depth];
+
+    for (const item of currentList) {
+      const row = document.createElement("div");
+      const isSelectedLeaf = selectedRunNode && item.path === selectedRunNode.path;
+      const isActive = activeAtDepth && item.path === activeAtDepth.path;
+      row.className = "cascader-item" + (isSelectedLeaf ? " selected" : (isActive ? " active" : ""));
+      row.title = item.path;
+
+      const nameSpan = document.createElement("span");
+      nameSpan.className = "cascader-item-name";
+      nameSpan.textContent = item.name;
+      row.appendChild(nameSpan);
+
+      const metaSpan = document.createElement("span");
+      metaSpan.className = "cascader-item-meta";
+      if (item.type === "dir") {
+        metaSpan.textContent = "›";
+      } else {
+        const n = (item.checkpoints || []).length;
+        metaSpan.textContent = `${n}个权重`;
+      }
+      row.appendChild(metaSpan);
+
+      row.addEventListener("mouseenter", () => {
+        if (item.type === "dir") {
+          const prev = cascaderActiveTrail[depth];
+          if (!prev || prev.path !== item.path) {
+            cascaderActiveTrail = cascaderActiveTrail.slice(0, depth);
+            cascaderActiveTrail[depth] = item;
+            renderCascaderColumns();
+          }
+        }
+      });
+
+      row.addEventListener("click", (e) => {
+        e.stopPropagation();
+        cascaderActiveTrail = cascaderActiveTrail.slice(0, depth);
+        cascaderActiveTrail[depth] = item;
+        if (item.type === "dir") {
+          renderCascaderColumns();
+        } else {
+          selectRunNode(item);
+          closeCascader();
+        }
+      });
+
+      col.appendChild(row);
+    }
+    colsEl.appendChild(col);
+
+    if (activeAtDepth && activeAtDepth.type === "dir" && activeAtDepth.children && activeAtDepth.children.length > 0) {
+      currentList = activeAtDepth.children;
+    } else {
+      break;
+    }
+  }
+}
+
+function toggleCascader(e) {
+  if (e) e.stopPropagation();
+  const menu = document.getElementById("dirCascaderMenu");
+  const trigger = document.getElementById("dirCascaderTrigger");
+  const willOpen = !menu.classList.contains("open");
+  if (willOpen) {
+    const trail = selectedRunNode ? findNodeTrailByPath(modelTree, selectedRunNode.path) : null;
+    // Strip root node from trail so depth 0 corresponds to root.children
+    cascaderActiveTrail = trail ? trail.slice(1) : [];
+    renderCascaderColumns();
+    menu.classList.add("open");
+    trigger.classList.add("open");
+  } else {
+    closeCascader();
+  }
+}
+
+function closeCascader() {
+  const menu = document.getElementById("dirCascaderMenu");
+  const trigger = document.getElementById("dirCascaderTrigger");
+  if (menu) menu.classList.remove("open");
+  if (trigger) trigger.classList.remove("open");
+}
+
+function updateCkptPreview() {
+  const el = document.getElementById("ckptPathPreview");
+  const sel = document.getElementById("selCkpt");
+  if (!el || !sel) return;
+  const target = sel.value || "";
+  const pcfg = (selectedRunNode && selectedRunNode.policy_config) || "brainco_dual_s3_real_teleop";
+  el.textContent = target
+    ? `将加载路径: ${target}  |  config: ${pcfg}`
+    : "⚠️ 当前所选目录下暂无可用权重";
+}
+
+async function refreshModelTree(silent = false) {
+  const btn = document.getElementById("btnRefreshTree");
+  const prevRunPath = selectedRunNode ? selectedRunNode.path : DEFAULT_RUN_PATH;
+  const prevCkptPath = document.getElementById("selCkpt").value || null;
+  try {
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = "⏳ 扫描中...";
+    }
+    const p = collectPatch();
+    p.root_dir = MODELS_ROOT;
+    const res = await apiPost("/api/vla/browse_models", p);
+    if (res.tree) {
+      modelTree = res.tree;
+      const hd = document.getElementById("dirCascaderHd");
+      if (hd) hd.textContent = `根目录: ${res.root || MODELS_ROOT}`;
+      const trail = findNodeTrailByPath(modelTree, prevRunPath)
+        || findNodeTrailByPath(modelTree, DEFAULT_RUN_PATH)
+        || findFirstRunTrail(modelTree);
+      if (trail && trail.length > 0) {
+        selectRunNode(trail[trail.length - 1], prevCkptPath);
+      }
+      if (!silent) {
+        const curName = selectedRunNode ? selectedRunNode.name : "";
+        const n = selectedRunNode ? (selectedRunNode.checkpoints || []).length : 0;
+        showToast(`已刷新 .150 模型目录树（当前 ${curName} 共 ${n} 个权重）`);
+      }
+    }
+  } catch (e) {
+    if (!silent) showToast("刷新模型目录失败：" + e.message, true);
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = "🔎 刷新目录";
+    }
+  }
+}
+
 async function switchCkpt() {
   try {
-    const ck = document.getElementById("selCkpt").value;
+    const ck = document.getElementById("selCkpt").value || "";
+    if (!ck) {
+      showToast("请先选择模型目录和具体步数权重", true);
+      return;
+    }
     const p = collectPatch();
     p.checkpoint = ck;
-    showToast(`正在通知 .150 切换至权重 ${ck}...`);
+    p.policy_config = (selectedRunNode && selectedRunNode.policy_config) || "brainco_dual_s3_real_teleop";
+    showToast(`正在通知 .150 切换至权重 ${shortCkptLabel(ck)}...`);
     const res = await apiPost("/api/vla/switch_checkpoint", p);
     renderStatus(res.bridge_status);
     showToast(res.message);
   } catch (e) { showToast("切换失败：" + e.message, true); }
+}
+
+async function stopRemoteVLA() {
+  const btn = document.getElementById("btnStopRemote");
+  try {
+    btn.disabled = true;
+    btn.textContent = "⏳ 正在停止 .150 推理服...";
+    const res = await apiPost("/api/vla/stop_server", collectPatch());
+    renderStatus(res.bridge_status);
+    showToast(res.message || "已停止 .150 推理服并释放显存");
+  } catch (e) {
+    showToast("停止远端推理服失败：" + e.message, true);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "⏹ 停止 .150 推理服（释放显存）";
+  }
 }
 
 async function actDryToggle() {
@@ -508,23 +876,29 @@ function renderStatus(st) {
   const pVLA = document.getElementById("pillVLA");
   const swBtn = document.getElementById("btnSwitchCkpt");
   const swHint = document.getElementById("switchHint");
+  const activeCkptFull = st.vla.config.active_checkpoint || "";
+  const activeCkptShort = shortCkptLabel(activeCkptFull);
   if (st.vla.switching) {
     pVLA.className = "badge warn";
-    pVLA.textContent = `.150 切换权重中 (${st.vla.config.active_checkpoint})...`;
+    pVLA.textContent = `.150 切换权重中 (${activeCkptShort})...`;
+    pVLA.title = activeCkptFull;
     if (swBtn) swBtn.disabled = true;
     if (swHint) swHint.textContent = st.vla.switch_message || "正在等待 .150 加载新权重并自动重连...";
   } else if (st.vla.connected) {
     pVLA.className = "badge ok";
     pVLA.textContent = `.150 VLA 在线 (${st.vla.infer_ms_ema || st.vla.last_infer_ms}ms)`;
+    pVLA.title = activeCkptFull;
     if (swBtn) swBtn.disabled = false;
     if (prevSwitching) {
-      showToast(`✅ 权重 ${st.vla.config.active_checkpoint} 已加载并自动重连成功！`);
+      showToast(`✅ 权重 ${activeCkptShort} 已加载并自动重连成功！`);
     }
-    if (swHint) swHint.textContent = `当前已自动连接权重 ${st.vla.config.active_checkpoint}；切换其他权重后同样会自动重连。`;
+    if (swHint) swHint.textContent = `当前已自动连接权重 ${activeCkptShort}；切换其他权重后同样会自动重连。`;
   } else {
     pVLA.className = "badge warn";
     pVLA.textContent = ".150 VLA 未连接";
+    pVLA.title = "";
     if (swBtn) swBtn.disabled = false;
+    if (swHint && st.vla.switch_message) swHint.textContent = st.vla.switch_message;
   }
   prevSwitching = !!st.vla.switching;
 
@@ -546,13 +920,14 @@ function renderStatus(st) {
   pHand.textContent = st.hand.online ? `Revo2 ${st.hand.hz}Hz` : "Revo2 离线";
 
   const rb = document.getElementById("routeBadge");
+  rb.title = activeCkptFull;
   if (st.vla.switching) {
     rb.className = "badge warn";
-    rb.textContent = `切换中: ckpt=${st.vla.config.active_checkpoint} (自动重连中...)`;
+    rb.textContent = `切换中: ${activeCkptShort} (自动重连中...)`;
   } else {
     rb.className = st.vla.connected ? "badge ok" : "badge warn";
     rb.textContent = st.vla.connected
-      ? `路由: ${st.vla.route_mode} | ckpt=${st.vla.config.active_checkpoint}`
+      ? `路由: ${st.vla.route_mode} | ${activeCkptShort}`
       : "未连接";
   }
 
@@ -605,6 +980,17 @@ document.getElementById("chkRotWrist").addEventListener("change", (e) => {
 document.getElementById("chkPadGuide").addEventListener("change", (e) => {
   document.getElementById("camsContainer").classList.toggle("show-guide", e.target.checked);
 });
+document.addEventListener("click", (e) => {
+  const wrap = document.getElementById("dirCascaderWrap");
+  if (wrap && !wrap.contains(e.target)) closeCascader();
+});
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape") closeCascader();
+});
+{
+  const initTrail = findNodeTrailByPath(modelTree, DEFAULT_RUN_PATH) || findFirstRunTrail(modelTree);
+  if (initTrail && initTrail.length > 0) selectRunNode(initTrail[initTrail.length - 1]);
+}
 
 window.addEventListener("keydown", (e) => {
   const tag = (e.target && e.target.tagName || "").toUpperCase();

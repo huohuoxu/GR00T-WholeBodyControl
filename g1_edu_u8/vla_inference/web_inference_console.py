@@ -142,6 +142,28 @@ def make_inference_http_server(
                     bridge.run_single_inference_step(require_sonic=False)
                     self._send_json(bridge.status_dict())
                     return
+                if path == "/api/vla/browse_models":
+                    if body:
+                        bridge.vla_client.update_config(body)
+                    root_dir = str(body.get("root_dir", "") or "").strip() or None
+                    self._send_json(bridge.vla_client.browse_remote_models(root_dir=root_dir))
+                    return
+                if path == "/api/vla/list_checkpoints":
+                    if body:
+                        bridge.vla_client.update_config(body)
+                    base_dir = str(body.get("base_dir", "") or "").strip() or None
+                    self._send_json(bridge.vla_client.list_remote_checkpoints(base_dir=base_dir))
+                    return
+                if path == "/api/vla/stop_server":
+                    if body:
+                        bridge.vla_client.update_config(body)
+                    if bridge._mode == "VLA_ACTIVE":
+                        bridge.pause_to_stand()
+                    elif bridge._mode == "DRY_RUN":
+                        bridge.set_disarmed()
+                    res = bridge.vla_client.stop_remote_server()
+                    self._send_json({**res, "bridge_status": bridge.status_dict()})
+                    return
                 if path == "/api/vla/switch_checkpoint":
                     if body:
                         bridge.vla_client.update_config(body)
