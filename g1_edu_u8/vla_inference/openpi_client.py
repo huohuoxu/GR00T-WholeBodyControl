@@ -486,6 +486,14 @@ class OpenPIPolicyConnectionManager:
         self.last_error: str = ""
         self.last_infer_ms: float = 0.0
         self.infer_ms_ema: float = 0.0
+        self.last_gpu_ms: float = 0.0
+        self.gpu_ms_ema: float = 0.0
+        self.last_net_ms: float = 0.0
+        self.net_ms_ema: float = 0.0
+        self.last_decode_ms: float = 0.0
+        self.last_payload_kb: float = 0.0
+        self.last_rtc_active: bool = False
+        self.last_num_steps: int = 10
         self.total_inferences: int = 0
         self._switching: bool = False
         self._switch_status_msg: str = ""
@@ -602,11 +610,12 @@ class OpenPIPolicyConnectionManager:
     def infer(self, obs_request: Dict[str, Any]) -> Tuple[np.ndarray, float, Dict[str, Any]]:
         """Execute one synchronous VLA inference call (thread-safe); auto-reconnects once on drop."""
         payload = packb_numpy(obs_request)
+        payload_kb = round(len(payload) / 1024.0, 1)
         with self._infer_lock:
             t0 = time.perf_counter()
             for attempt in range(2):
                 try:
-                    ws = self._connect_ws_locked(timeout_s=25.0)
+                    ws = self._connect_ws_locked(timeout_s=45.0)
                     ws.send_binary(payload)
                     raw_resp = ws.recv_message()
                     if isinstance(raw_resp, str):
@@ -614,10 +623,30 @@ class OpenPIPolicyConnectionManager:
                     resp = unpackb_numpy(raw_resp)
                     actions = np.asarray(resp["actions"], dtype=np.float32)
                     dt_ms = (time.perf_counter() - t0) * 1000.0
+                    srv_t = resp.get("server_timing", {}) if isinstance(resp, dict) else {}
+                    pol_t = resp.get("policy_timing", {}) if isinstance(resp, dict) else {}
+                    srv_infer_ms = float(srv_t.get("infer_ms", 0.0) or 0.0)
+                    gpu_ms = float(srv_t.get("gpu_ms", pol_t.get("infer_ms", 0.0)) or 0.0)
+                    dec_ms = float(srv_t.get("decode_ms", 0.0) or 0.0)
+                    net_ms = max(0.0, dt_ms - srv_infer_ms) if srv_infer_ms > 0.0 else 0.0
+
                     self.last_infer_ms = round(dt_ms, 1)
                     self.infer_ms_ema = round(
                         dt_ms if self.infer_ms_ema <= 0.0 else (0.8 * self.infer_ms_ema + 0.2 * dt_ms), 1
                     )
+                    self.last_gpu_ms = round(gpu_ms, 1)
+                    self.gpu_ms_ema = round(
+                        gpu_ms if self.gpu_ms_ema <= 0.0 else (0.8 * self.gpu_ms_ema + 0.2 * gpu_ms), 1
+                    )
+                    self.last_net_ms = round(net_ms, 1)
+                    self.net_ms_ema = round(
+                        net_ms if self.net_ms_ema <= 0.0 else (0.8 * self.net_ms_ema + 0.2 * net_ms), 1
+                    )
+                    self.last_decode_ms = round(dec_ms, 1)
+                    self.last_payload_kb = payload_kb
+                    self.last_rtc_active = bool(srv_t.get("rtc_active", False))
+                    if "num_steps" in srv_t:
+                        self.last_num_steps = int(srv_t["num_steps"])
                     self.total_inferences += 1
                     self.last_error = ""
                     return actions, dt_ms, resp
@@ -631,7 +660,7 @@ class OpenPIPolicyConnectionManager:
                         raise
         raise RuntimeError("Unreachable")
 
-    def _wait_and_reconnect_after_switch(self, gen: int, step_clean: str, timeout_s: float = 95.0) -> None:
+    def _wait_and_reconnect_after_switch(self, gen: int, step_clean: str, timeout_s: float = 180.0) -> None:
         """Background poller that automatically reconnects after `.150` finishes loading the new checkpoint."""
         deadline = time.monotonic() + float(timeout_s)
         # Wait briefly so the old serve_policy.py process has fully exited before probing port 8012
@@ -1033,6 +1062,14 @@ print(json.dumps({"ok": True, "root": ROOT, "tree": tree}, ensure_ascii=False))
             "tunnel_port": self._tunnel.bound_port if self._tunnel.is_alive() else None,
             "last_infer_ms": self.last_infer_ms,
             "infer_ms_ema": self.infer_ms_ema,
+            "last_gpu_ms": self.last_gpu_ms,
+            "gpu_ms_ema": self.gpu_ms_ema,
+            "last_net_ms": self.last_net_ms,
+            "net_ms_ema": self.net_ms_ema,
+            "last_decode_ms": self.last_decode_ms,
+            "last_payload_kb": self.last_payload_kb,
+            "last_rtc_active": self.last_rtc_active,
+            "last_num_steps": self.last_num_steps,
             "total_inferences": self.total_inferences,
             "server_metadata": self.server_metadata,
             "last_error": self.last_error,

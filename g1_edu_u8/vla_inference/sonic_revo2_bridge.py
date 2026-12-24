@@ -20,11 +20,13 @@ from collections import deque
 from dataclasses import dataclass
 import http.client
 import json
+import math
 import socket
 import threading
 import time
 from typing import Any, Deque, Dict, Optional, Tuple
 
+import cv2
 import numpy as np
 from scipy.spatial.transform import Rotation as R
 import zmq
@@ -59,19 +61,28 @@ from g1_edu_u8.vla_data_collector.streams import (
 
 from . import (
     DEFAULT_CHUNK_BLEND_S,
+    DEFAULT_DENOISE_STEPS,
     DEFAULT_ENTRY_RAMP_S,
     DEFAULT_HAND_SPEED_1000,
+    DEFAULT_IMAGE_TRANSPORT,
+    DEFAULT_JPEG_QUALITY,
     DEFAULT_MAX_JOINT_VEL_RAD_S,
     DEFAULT_MAX_YAW_VEL_RAD_S,
     DEFAULT_ORIN_HOST,
     DEFAULT_ORIN_PORT,
     DEFAULT_REPLAN_INTERVAL_S,
+    DEFAULT_RTC_ENABLED,
+    DEFAULT_RTC_EXECUTION_HORIZON,
+    DEFAULT_RTC_INFERENCE_DELAY,
+    DEFAULT_RTC_MAX_GUIDANCE_WEIGHT,
+    DEFAULT_RTC_POST_BLEND_S,
     DEFAULT_SONIC_CMD_PORT,
     DEFAULT_SONIC_DEBUG_HOST,
     DEFAULT_SONIC_DEBUG_PORT,
     DEFAULT_TASK_PROMPT,
     HAND_CONTROL_HZ,
     SONIC_CONTROL_HZ,
+    VLA_ACTION_HORIZON,
     VLA_CHUNK_FPS,
 )
 from .openpi_client import OpenPIPolicyConnectionManager, VLAServerEndpointConfig
@@ -146,6 +157,41 @@ def interpolate_chunk_30hz(chunk_50x46: np.ndarray, elapsed_s: float, chunk_fps:
     return ((1.0 - frac) * chunk_50x46[i0] + frac * chunk_50x46[i1]).astype(np.float32)
 
 
+def extract_rtc_prefix_30hz(
+    chunk_50x46: np.ndarray, elapsed_s: float, chunk_fps: float = VLA_CHUNK_FPS
+) -> Optional[np.ndarray]:
+    """Slice remaining future 30 Hz trajectory starting at `elapsed_s` into the previous chunk.
+
+    Returns `(L_valid, 46)` float32 aligned to `t_obs` (using continuous linear interpolation for sub-frame
+    start offset), or `None` if fewer than 2 valid future frames remain.
+    """
+    n_h = int(chunk_50x46.shape[0])
+    u0 = float(elapsed_s) * float(chunk_fps)
+    if u0 < 0.0:
+        u0 = 0.0
+    if u0 >= float(n_h - 2):
+        return None
+    n_rem = int(math.floor(float(n_h - 1) - u0)) + 1
+    if n_rem < 2:
+        return None
+    sample_u = u0 + np.arange(n_rem, dtype=np.float32)
+    sample_u = np.clip(sample_u, 0.0, float(n_h - 1))
+    i0 = np.floor(sample_u).astype(np.int64)
+    i1 = np.minimum(i0 + 1, n_h - 1)
+    frac = (sample_u - i0.astype(np.float32))[:, None]
+    out = (1.0 - frac) * chunk_50x46[i0] + frac * chunk_50x46[i1]
+    return out.astype(np.float32, copy=False)
+
+
+def encode_rgb224_jpeg(rgb_224: np.ndarray, quality: int = DEFAULT_JPEG_QUALITY) -> bytes:
+    """Encode a 224x224 RGB uint8 frame to high-quality JPEG bytes (~10-15 KB) for low-latency SSH transport."""
+    bgr = np.ascontiguousarray(rgb_224[:, :, ::-1])
+    ok, buf = cv2.imencode(".jpg", bgr, [int(cv2.IMWRITE_JPEG_QUALITY), int(np.clip(quality, 70, 98))])
+    if not ok:
+        raise RuntimeError("cv2.imencode('.jpg') failed on 224x224 frame")
+    return buf.tobytes()
+
+
 @dataclass
 class ActiveVLAChunk:
     actions_46: np.ndarray     # (50, 46) float32
@@ -154,6 +200,7 @@ class ActiveVLAChunk:
     infer_ms: float
     chunk_id: int
     prompt: str
+    rtc_used: bool = False
 
 
 class RealRobotVLAClosedLoopBridge:
@@ -185,10 +232,28 @@ class RealRobotVLAClosedLoopBridge:
         self.replan_interval_s = float(DEFAULT_REPLAN_INTERVAL_S)
         self.entry_ramp_s = float(DEFAULT_ENTRY_RAMP_S)
         self.chunk_blend_s = float(DEFAULT_CHUNK_BLEND_S)
+        self.rtc_post_blend_s = float(DEFAULT_RTC_POST_BLEND_S)
         self.max_joint_vel_rad_s = float(DEFAULT_MAX_JOINT_VEL_RAD_S)
         self.max_yaw_vel_rad_s = float(DEFAULT_MAX_YAW_VEL_RAD_S)
         self.hand_driver_mode = "direct_6dof"  # "direct_6dof" | "primitive_p1"
         self.hand_speed_1000 = int(DEFAULT_HAND_SPEED_1000)
+
+        # Inference engine & Real-Time Chunking (RTC) runtime parameters
+        self.num_steps = int(DEFAULT_DENOISE_STEPS)
+        self.image_transport = str(DEFAULT_IMAGE_TRANSPORT)  # "jpeg" | "raw"
+        self.jpeg_quality = int(DEFAULT_JPEG_QUALITY)
+        self.rtc_enabled = bool(DEFAULT_RTC_ENABLED)
+        self.rtc_inference_delay = int(DEFAULT_RTC_INFERENCE_DELAY)        # 0 = auto from live latency EMA
+        self.rtc_execution_horizon = int(DEFAULT_RTC_EXECUTION_HORIZON)    # 0 = auto from replan_interval_s
+        self.rtc_max_guidance_weight = float(DEFAULT_RTC_MAX_GUIDANCE_WEIGHT)
+        self._last_rtc_info: Dict[str, Any] = {
+            "rtc_used": False,
+            "delay_d": 0,
+            "exec_s": 0,
+            "prefix_len": 0,
+            "seam_arm_jump_rad": None,
+            "seam_hand_jump": None,
+        }
 
         # Subsystems
         self.cam_hub = OrinCameraHub(orin_host=self.orin_host, orin_port=self.orin_port, target_fps=30)
@@ -334,20 +399,86 @@ class RealRobotVLAClosedLoopBridge:
         state_46 = assemble_frame_46_from_mujoco29(bq, root_3, hs12)
         with self._lock:
             prompt = self.task_prompt
+            num_steps = int(self.num_steps)
+            img_transport = self.image_transport
+            jpg_q = int(self.jpeg_quality)
+            rtc_on = bool(self.rtc_enabled)
+            rtc_d_cfg = int(self.rtc_inference_delay)
+            rtc_s_cfg = int(self.rtc_execution_horizon)
+            rtc_beta = float(self.rtc_max_guidance_weight)
+            replan_s = float(self.replan_interval_s)
+            prev_chunk = self._active_chunk
 
-        req = {
-            "observation/head_image_left": head_224,
-            "observation/left_wrist_image": lw_224,
-            "observation/right_wrist_image": rw_224,
+        if img_transport == "jpeg":
+            head_payload: Any = encode_rgb224_jpeg(head_224, quality=jpg_q)
+            lw_payload: Any = encode_rgb224_jpeg(lw_224, quality=jpg_q)
+            rw_payload: Any = encode_rgb224_jpeg(rw_224, quality=jpg_q)
+        else:
+            head_payload = head_224
+            lw_payload = lw_224
+            rw_payload = rw_224
+
+        req: Dict[str, Any] = {
+            "observation/head_image_left": head_payload,
+            "observation/left_wrist_image": lw_payload,
+            "observation/right_wrist_image": rw_payload,
             "observation/state": state_46,
             "prompt": prompt,
+            "inference/num_steps": num_steps,
         }
-        meta = {"body_q_29": bq, "root_3": root_3, "hand_state_12": hs12, "sonic_fresh": sonic_fresh}
+
+        rtc_meta = {
+            "rtc_requested": False,
+            "delay_d": 0,
+            "exec_s": 0,
+            "prefix_len": 0,
+            "prev_chunk": prev_chunk,
+        }
+        if rtc_on and prev_chunk is not None:
+            elapsed_prev = max(0.0, now_m - prev_chunk.obs_mono_ts)
+            prefix_rem = extract_rtc_prefix_30hz(prev_chunk.actions_46, elapsed_prev, chunk_fps=VLA_CHUNK_FPS)
+            if prefix_rem is not None and prefix_rem.shape[0] >= 3:
+                vlen = int(prefix_rem.shape[0])
+                if rtc_d_cfg > 0:
+                    d_eff = min(rtc_d_cfg, max(1, vlen - 1), VLA_ACTION_HORIZON - 5)
+                else:
+                    ema_ms = float(self.vla_client.infer_ms_ema or self.vla_client.last_infer_ms or 0.0)
+                    est_d = int(math.ceil((ema_ms / 1000.0) * VLA_CHUNK_FPS)) + 1 if ema_ms > 0.0 else 5
+                    d_eff = int(np.clip(est_d, 1, min(25, max(1, vlen - 1))))
+
+                if rtc_s_cfg > 0:
+                    s_eff = min(rtc_s_cfg, max(1, VLA_ACTION_HORIZON - d_eff - 2))
+                else:
+                    auto_s = int(round(replan_s * VLA_CHUNK_FPS))
+                    s_eff = int(np.clip(auto_s, 1, max(1, VLA_ACTION_HORIZON - d_eff - 4)))
+
+                req["rtc/action_prefix"] = prefix_rem
+                req["rtc/inference_delay"] = d_eff
+                req["rtc/execution_horizon"] = s_eff
+                req["rtc/max_guidance_weight"] = rtc_beta
+                rtc_meta.update(
+                    {
+                        "rtc_requested": True,
+                        "delay_d": d_eff,
+                        "exec_s": s_eff,
+                        "prefix_len": vlen,
+                    }
+                )
+
+        meta = {
+            "body_q_29": bq,
+            "root_3": root_3,
+            "hand_state_12": hs12,
+            "sonic_fresh": sonic_fresh,
+            "num_steps": num_steps,
+            "image_transport": img_transport,
+            "rtc_meta": rtc_meta,
+        }
         return req, now_m, meta
 
     def run_single_inference_step(self, require_sonic: bool = False) -> ActiveVLAChunk:
         req, t_obs, meta = self.build_live_observation(require_sonic=require_sonic)
-        actions_46, infer_ms, _ = self.vla_client.infer(req)
+        actions_46, infer_ms, resp = self.vla_client.infer(req)
         if actions_46.ndim != 2 or actions_46.shape[1] < TOTAL_DIM:
             raise RuntimeError(f"VLA 返回动作维度异常: {actions_46.shape}")
         actions_46 = actions_46[:, :TOTAL_DIM].astype(np.float32)
@@ -355,6 +486,21 @@ class RealRobotVLAClosedLoopBridge:
             raise RuntimeError("VLA 返回动作包含 NaN/Inf，已拒绝执行！")
 
         t_recv = time.monotonic()
+        rtc_meta = meta["rtc_meta"]
+        prev_chunk: Optional[ActiveVLAChunk] = rtc_meta["prev_chunk"]
+        seam_arm_jump: Optional[float] = None
+        seam_hand_jump: Optional[float] = None
+        if prev_chunk is not None and (t_recv - prev_chunk.obs_mono_ts) < 1.65:
+            old_at_recv = interpolate_chunk_30hz(prev_chunk.actions_46, t_recv - prev_chunk.obs_mono_ts)
+            new_at_recv = interpolate_chunk_30hz(actions_46, t_recv - t_obs)
+            q_old, _, h_old = unpack_action46_to_mujoco(old_at_recv)
+            q_new, _, h_new = unpack_action46_to_mujoco(new_at_recv)
+            seam_arm_jump = round(float(np.max(np.abs(q_new[15:29] - q_old[15:29]))), 4)
+            seam_hand_jump = round(float(np.max(np.abs(h_new - h_old))), 4)
+
+        srv_t = resp.get("server_timing", {}) if isinstance(resp, dict) else {}
+        rtc_used = bool(srv_t.get("rtc_active", rtc_meta["rtc_requested"]))
+
         with self._lock:
             self._chunk_counter += 1
             cid = self._chunk_counter
@@ -365,10 +511,19 @@ class RealRobotVLAClosedLoopBridge:
                 infer_ms=round(infer_ms, 1),
                 chunk_id=cid,
                 prompt=str(req["prompt"]),
+                rtc_used=rtc_used,
             )
             self._chunk_swap_mono = t_recv
             self._chunk_swap_from46 = self._last_cmd_action46.copy()
             self._active_chunk = chunk
+            self._last_rtc_info = {
+                "rtc_used": rtc_used,
+                "delay_d": int(rtc_meta["delay_d"]) if rtc_used else 0,
+                "exec_s": int(rtc_meta["exec_s"]) if rtc_used else 0,
+                "prefix_len": int(rtc_meta["prefix_len"]) if rtc_used else 0,
+                "seam_arm_jump_rad": seam_arm_jump,
+                "seam_hand_jump": seam_hand_jump,
+            }
 
             q0, r0, h0 = unpack_action46_to_mujoco(actions_46[0])
             q_end, r_end, h_end = unpack_action46_to_mujoco(actions_46[-1])
@@ -376,6 +531,11 @@ class RealRobotVLAClosedLoopBridge:
             self._last_dry_summary = {
                 "chunk_id": cid,
                 "infer_ms": round(infer_ms, 1),
+                "gpu_ms": round(float(srv_t.get("gpu_ms", 0.0) or 0.0), 1),
+                "num_steps": int(meta["num_steps"]),
+                "rtc_used": rtc_used,
+                "seam_arm_jump_rad": seam_arm_jump,
+                "seam_hand_jump": seam_hand_jump,
                 "horizon": int(actions_46.shape[0]),
                 "left_arm_delta_rad": round(float(np.max(np.abs(q_end[15:22] - bq_cur[15:22]))), 3),
                 "right_arm_delta_rad": round(float(np.max(np.abs(q_end[22:29] - bq_cur[22:29]))), 3),
@@ -396,6 +556,7 @@ class RealRobotVLAClosedLoopBridge:
     def set_disarmed(self) -> Dict[str, Any]:
         with self._lock:
             self._mode = "DISARMED"
+            self._active_chunk = None
             self._watchdog_stalled = False
             self._sonic_ever_online_in_active_mode = False
             self._stand_wake_deadline_mono = 0.0
@@ -408,6 +569,7 @@ class RealRobotVLAClosedLoopBridge:
         with self._lock:
             if self._mode in ("PLANNER_STAND", "VLA_ACTIVE"):
                 raise RuntimeError("当前处于真机运控激活态，不能直接切 Dry-Run；请先停机或暂停")
+            self._active_chunk = None
         # Run 1 immediate dry-run query so user gets instant feedback
         self.run_single_inference_step(require_sonic=False)
         with self._lock:
@@ -438,6 +600,7 @@ class RealRobotVLAClosedLoopBridge:
         now_m = time.monotonic()
         with self._lock:
             self._mode = "PLANNER_STAND"
+            self._active_chunk = None
             self._watchdog_stalled = False
             self._last_bridge_error = ""
             self._sonic_ever_online_in_active_mode = sonic_online
@@ -458,7 +621,9 @@ class RealRobotVLAClosedLoopBridge:
         if sonic_msg is None or (now_m - sonic_ts) > 0.8:
             raise RuntimeError("SONIC (:5557) 未在线，禁止切入 VLA 闭环！请先点击「① 站立就绪」确认 G1 站稳")
 
-        # 2. Fetch 1 fresh verified VLA chunk BEFORE switching SONIC mode!
+        # 2. Clear any stale chunk from prior trial & fetch 1 fresh unconditioned chunk BEFORE switching SONIC mode!
+        with self._lock:
+            self._active_chunk = None
         chunk = self.run_single_inference_step(require_sonic=True)
 
         meas_q29 = sonic_msg["body_q"].copy()
@@ -543,6 +708,21 @@ class RealRobotVLAClosedLoopBridge:
                 self.hand_driver_mode = str(patch["hand_driver_mode"])
             if "hand_speed_1000" in patch and patch["hand_speed_1000"] is not None:
                 self.hand_speed_1000 = int(np.clip(int(patch["hand_speed_1000"]), 80, 900))
+            if "num_steps" in patch and patch["num_steps"] is not None:
+                self.num_steps = int(np.clip(int(patch["num_steps"]), 1, 20))
+            if "image_transport" in patch and patch["image_transport"] in ("jpeg", "raw"):
+                self.image_transport = str(patch["image_transport"])
+            if "jpeg_quality" in patch and patch["jpeg_quality"] is not None:
+                self.jpeg_quality = int(np.clip(int(patch["jpeg_quality"]), 75, 98))
+            if "rtc_enabled" in patch and patch["rtc_enabled"] is not None:
+                val = patch["rtc_enabled"]
+                self.rtc_enabled = val if isinstance(val, bool) else str(val).strip().lower() in ("1", "true", "yes", "on")
+            if "rtc_inference_delay" in patch and patch["rtc_inference_delay"] is not None:
+                self.rtc_inference_delay = int(np.clip(int(patch["rtc_inference_delay"]), 0, 25))
+            if "rtc_execution_horizon" in patch and patch["rtc_execution_horizon"] is not None:
+                self.rtc_execution_horizon = int(np.clip(int(patch["rtc_execution_horizon"]), 0, 40))
+            if "rtc_max_guidance_weight" in patch and patch["rtc_max_guidance_weight"] is not None:
+                self.rtc_max_guidance_weight = float(np.clip(float(patch["rtc_max_guidance_weight"]), 0.5, 10.0))
         self.vla_client.update_config(patch)
         return self.status_dict()
 
@@ -665,9 +845,10 @@ class RealRobotVLAClosedLoopBridge:
 
             raw_46 = interpolate_chunk_30hz(chunk.actions_46, chunk_age, chunk_fps=VLA_CHUNK_FPS)
 
-            # 1. Inter-chunk raised-cosine blend (0.16s)
-            if self.chunk_blend_s > 1e-3 and (now_m - self._chunk_swap_mono) < self.chunk_blend_s:
-                u_b = np.clip((now_m - self._chunk_swap_mono) / self.chunk_blend_s, 0.0, 1.0)
+            # 1. Inter-chunk raised-cosine blend (0.04s tiny anti-jitter when RTC guided, 0.16s when RTC OFF)
+            eff_blend_s = self.rtc_post_blend_s if chunk.rtc_used else self.chunk_blend_s
+            if eff_blend_s > 1e-3 and (now_m - self._chunk_swap_mono) < eff_blend_s:
+                u_b = np.clip((now_m - self._chunk_swap_mono) / eff_blend_s, 0.0, 1.0)
                 w_b = 0.5 * (1.0 - float(np.cos(np.pi * u_b)))
                 act_46 = ((1.0 - w_b) * self._chunk_swap_from46 + w_b * raw_46).astype(np.float32)
             else:
@@ -853,6 +1034,14 @@ class RealRobotVLAClosedLoopBridge:
             max_jv = self.max_joint_vel_rad_s
             drv = self.hand_driver_mode
             hspd = self.hand_speed_1000
+            num_steps = self.num_steps
+            img_transport = self.image_transport
+            jpg_q = self.jpeg_quality
+            rtc_on = self.rtc_enabled
+            rtc_d = self.rtc_inference_delay
+            rtc_s = self.rtc_execution_horizon
+            rtc_beta = self.rtc_max_guidance_weight
+            rtc_info = dict(self._last_rtc_info)
             shz = round(self._sonic_send_hz, 1) if mode in ("PLANNER_STAND", "VLA_ACTIVE") else 0.0
 
         chunk_progress = None
@@ -881,7 +1070,15 @@ class RealRobotVLAClosedLoopBridge:
                 "max_joint_vel_rad_s": max_jv,
                 "hand_driver_mode": drv,
                 "hand_speed_1000": hspd,
+                "num_steps": num_steps,
+                "image_transport": img_transport,
+                "jpeg_quality": jpg_q,
+                "rtc_enabled": rtc_on,
+                "rtc_inference_delay": rtc_d,
+                "rtc_execution_horizon": rtc_s,
+                "rtc_max_guidance_weight": rtc_beta,
             },
+            "rtc": rtc_info,
             "vla": self.vla_client.status_dict(),
             "chunk": chunk_progress,
             "last_prediction": dry,

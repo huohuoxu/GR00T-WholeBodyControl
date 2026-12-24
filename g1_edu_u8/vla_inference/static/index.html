@@ -246,9 +246,9 @@
           <span id="chunkInfo" class="badge">Chunk --</span>
         </div>
         <div class="kv-grid">
-          <div class="kv"><div class="k">VLA 推理延迟 (最新 / EMA)</div><div id="kvInferMs" class="v">--</div></div>
-          <div class="kv"><div class="k">机身姿态 R/P/Y | 累计偏航</div><div id="kvBodyPose" class="v">--</div></div>
-          <div class="kv"><div class="k">预测臂幅 Δ (左臂 / 右臂)</div><div id="kvArmDelta" class="v">--</div></div>
+          <div class="kv"><div class="k">端到端延迟 (总 | GPU | 网络)</div><div id="kvInferMs" class="v">--</div></div>
+          <div class="kv"><div class="k">RTC 接缝跳变 (臂 / 手)</div><div id="kvSeamJump" class="v">--</div></div>
+          <div class="kv"><div class="k">机身姿态 R/P/Y | 预测臂幅</div><div id="kvBodyPose" class="v">--</div></div>
           <div class="kv"><div class="k">触觉峰值 / 电流 (L | R)</div><div id="kvTactile" class="v">--</div></div>
         </div>
 
@@ -346,6 +346,47 @@
       </div>
 
       <div class="card">
+        <div class="card-hd">
+          <span>推理引擎与 Inference-Time RTC（在线热更新，无需重启 .150）</span>
+          <span id="rtcBadge" class="badge ok">RTC ON</span>
+        </div>
+        <div class="form-row-3">
+          <div>
+            <label class="fld">去噪步数 (1~20，默认 10)</label>
+            <input type="number" step="1" min="1" max="20" id="inNumSteps" />
+          </div>
+          <div>
+            <label class="fld">图像传输格式</label>
+            <select id="inImgTransport">
+              <option value="jpeg">高质量 JPEG Q95 (~42KB 省延迟)</option>
+              <option value="raw">原始无损 RGB (~441KB)</option>
+            </select>
+          </div>
+          <div style="display:flex; align-items:flex-end; padding-bottom:6px;">
+            <label style="display:inline-flex; align-items:center; gap:6px; cursor:pointer; font-weight:700;">
+              <input type="checkbox" id="chkRtcEnabled" /> 启用 Inference-Time RTC
+            </label>
+          </div>
+        </div>
+        <div class="form-row-3">
+          <div>
+            <label class="fld">RTC 延迟帧 d (0=自动)</label>
+            <input type="number" step="1" min="0" max="25" id="inRtcDelay" />
+          </div>
+          <div>
+            <label class="fld">RTC 执行帧 s (0=自动)</label>
+            <input type="number" step="1" min="0" max="40" id="inRtcExec" />
+          </div>
+          <div>
+            <label class="fld">RTC 引导上限 β_max</label>
+            <input type="number" step="0.5" min="0.5" max="10.0" id="inRtcBeta" />
+          </div>
+        </div>
+        <div class="hint" style="margin-bottom:8px;">提示：修改去噪步数、开关 RTC 或切换 JPEG/RGB 均无需重编译或重启 .150；<code>d=0</code> 按实时延迟自动估算并 +1 帧安全裕量。</div>
+        <button class="btn-sm" style="width:100%;" onclick="saveParams()">应用推理与 RTC 参数</button>
+      </div>
+
+      <div class="card">
         <div class="card-hd"><span>闭环运动平滑与安全限幅参数（在线热更新）</span></div>
         <div class="form-row-3">
           <div>
@@ -429,6 +470,12 @@ function collectPatch() {
     max_joint_vel_rad_s: parseFloat(document.getElementById("inMaxVel").value) || 2.20,
     hand_driver_mode: document.getElementById("inHandMode").value,
     hand_speed_1000: parseInt(document.getElementById("inHandSpd").value, 10) || 420,
+    num_steps: parseInt(document.getElementById("inNumSteps").value, 10) || 10,
+    image_transport: document.getElementById("inImgTransport").value,
+    rtc_enabled: !!document.getElementById("chkRtcEnabled").checked,
+    rtc_inference_delay: parseInt(document.getElementById("inRtcDelay").value, 10) || 0,
+    rtc_execution_horizon: parseInt(document.getElementById("inRtcExec").value, 10) || 0,
+    rtc_max_guidance_weight: parseFloat(document.getElementById("inRtcBeta").value) || 5.0,
   };
   const jpwd = document.getElementById("inJumpPwd").value;
   const rpwd = document.getElementById("inRemotePwd").value;
@@ -934,17 +981,38 @@ function renderStatus(st) {
   document.getElementById("errLine").textContent = st.bridge_error || st.vla.last_error || "";
 
   // KVs & Chunk
+  const rtcInfo = st.rtc || {};
+  const rtcBadge = document.getElementById("rtcBadge");
+  if (rtcBadge) {
+    if (st.params && st.params.rtc_enabled) {
+      rtcBadge.className = "badge ok";
+      rtcBadge.textContent = rtcInfo.rtc_used
+        ? `RTC 生效 (d=${rtcInfo.delay_d}, s=${rtcInfo.exec_s})`
+        : "RTC 待首块就绪";
+    } else {
+      rtcBadge.className = "badge warn";
+      rtcBadge.textContent = "RTC OFF";
+    }
+  }
+  const kbTxt = st.vla.last_payload_kb ? ` | ${st.vla.last_payload_kb}KB` : "";
   document.getElementById("chunkInfo").textContent = st.chunk
-    ? `Chunk #${st.chunk.chunk_id} (${st.chunk.step_of_50}/50 | ${st.chunk.infer_ms}ms)`
+    ? `Chunk #${st.chunk.chunk_id} (${st.chunk.step_of_50}/50 | ${st.vla.last_num_steps || st.params.num_steps}步${kbTxt})`
     : `累计推理 ${st.vla.total_inferences} 次`;
   document.getElementById("kvInferMs").textContent = st.vla.total_inferences > 0
-    ? `${st.vla.last_infer_ms} / ${st.vla.infer_ms_ema} ms` : "--";
-  document.getElementById("kvBodyPose").textContent = st.sonic.rpy_deg
-    ? `${st.sonic.rpy_deg.map(x => x.toFixed(1)).join("/")}° | Δψ ${st.accumulated_yaw_deg}°`
-    : "SONIC 离线";
+    ? `${st.vla.last_infer_ms}ms | G:${st.vla.last_gpu_ms} | N:${st.vla.last_net_ms}` : "--";
+  const sjEl = document.getElementById("kvSeamJump");
+  if (sjEl) {
+    if (rtcInfo.seam_arm_jump_rad != null) {
+      sjEl.textContent = `${rtcInfo.rtc_used ? "RTC" : "无"} 臂:${rtcInfo.seam_arm_jump_rad}r / 手:${rtcInfo.seam_hand_jump}`;
+    } else {
+      sjEl.textContent = (st.params && st.params.rtc_enabled) ? "首块待续接" : "RTC 已关闭";
+    }
+  }
   const lp = st.last_prediction;
-  document.getElementById("kvArmDelta").textContent = lp
-    ? `L:${lp.left_arm_delta_rad}r / R:${lp.right_arm_delta_rad}r` : "--";
+  const armTxt = lp ? `ΔL:${lp.left_arm_delta_rad}/R:${lp.right_arm_delta_rad}r` : "--";
+  document.getElementById("kvBodyPose").textContent = st.sonic.rpy_deg
+    ? `${st.sonic.rpy_deg.map(x => x.toFixed(1)).join("/")}° | ${armTxt}`
+    : `离线 | ${armTxt}`;
   document.getElementById("kvTactile").textContent = st.hand.online
     ? `F:${st.hand.left_touch_max}/${st.hand.right_touch_max} | I:${st.hand.left_current_max}/${st.hand.right_current_max}mA`
     : "--";
@@ -968,6 +1036,12 @@ function renderStatus(st) {
     document.getElementById("inMaxVel").value = st.params.max_joint_vel_rad_s;
     document.getElementById("inHandMode").value = st.params.hand_driver_mode;
     document.getElementById("inHandSpd").value = st.params.hand_speed_1000;
+    document.getElementById("inNumSteps").value = st.params.num_steps ?? 10;
+    document.getElementById("inImgTransport").value = st.params.image_transport || "jpeg";
+    document.getElementById("chkRtcEnabled").checked = st.params.rtc_enabled !== false;
+    document.getElementById("inRtcDelay").value = st.params.rtc_inference_delay ?? 0;
+    document.getElementById("inRtcExec").value = st.params.rtc_execution_horizon ?? 0;
+    document.getElementById("inRtcBeta").value = st.params.rtc_max_guidance_weight ?? 5.0;
     if (st.vla.config.has_jump_password) document.getElementById("inJumpPwd").placeholder = "已加载跳板密码（内存中）";
     if (st.vla.config.has_remote_password) document.getElementById("inRemotePwd").placeholder = "已加载 .150 密码（内存中）";
   }

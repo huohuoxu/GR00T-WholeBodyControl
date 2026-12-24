@@ -15,7 +15,9 @@ from g1_edu_u8.vla_inference.openpi_client import packb_numpy, unpackb_numpy
 from g1_edu_u8.vla_inference.sonic_revo2_bridge import (
     ISAACLAB_TO_MUJOCO_IDX,
     MUJOCO_TO_ISAACLAB_IDX,
+    encode_rgb224_jpeg,
     euler_xyz_to_quat_wxyz,
+    extract_rtc_prefix_30hz,
     interpolate_chunk_30hz,
     sanitize_revo2_6dof_1000,
     unpack_action46_to_mujoco,
@@ -94,6 +96,37 @@ class TestVLABridgeContracts(unittest.TestCase):
         np.testing.assert_array_equal(unpacked["observation/head_image_left"], req["observation/head_image_left"])
         np.testing.assert_allclose(unpacked["observation/state"], req["observation/state"])
         self.assertEqual(unpacked["prompt"], req["prompt"])
+
+    def test_extract_rtc_prefix_30hz_and_jpeg_encode(self) -> None:
+        chunk = np.arange(50, dtype=np.float32)[:, None] * np.ones((1, 46), dtype=np.float32)
+        # Elapsed 0.50s -> u0 = 15.0 -> 35 remaining frames [15..49]
+        pref = extract_rtc_prefix_30hz(chunk, 0.50)
+        self.assertIsNotNone(pref)
+        self.assertEqual(pref.shape, (35, 46))
+        np.testing.assert_allclose(pref[0], np.full(46, 15.0), atol=1e-5)
+        np.testing.assert_allclose(pref[-1], np.full(46, 49.0), atol=1e-5)
+
+        # Fractional elapsed: 15.5 frames -> [15.5, 16.5, ..., 48.5] (34 frames)
+        pref_frac = extract_rtc_prefix_30hz(chunk, 15.5 / 30.0)
+        self.assertIsNotNone(pref_frac)
+        self.assertEqual(pref_frac.shape, (34, 46))
+        np.testing.assert_allclose(pref_frac[0], np.full(46, 15.5), atol=1e-5)
+
+        # Stale chunk (>= 48 frames elapsed) -> None
+        self.assertIsNone(extract_rtc_prefix_30hz(chunk, 1.65))
+
+        # High-quality JPEG roundtrip on 224x224 RGB frame
+        import cv2
+        rgb = np.zeros((224, 224, 3), dtype=np.uint8)
+        rgb[:, :, 0] = 200  # R
+        rgb[:, :, 1] = 80   # G
+        rgb[:, :, 2] = 30   # B
+        jpg = encode_rgb224_jpeg(rgb, quality=95)
+        self.assertTrue(jpg.startswith(b"\xff\xd8"))
+        self.assertLess(len(jpg), 10000)
+        dec_rgb = cv2.cvtColor(cv2.imdecode(np.frombuffer(jpg, dtype=np.uint8), cv2.IMREAD_COLOR), cv2.COLOR_BGR2RGB)
+        self.assertEqual(dec_rgb.shape, (224, 224, 3))
+        self.assertLess(float(np.mean(np.abs(dec_rgb.astype(np.float32) - rgb.astype(np.float32)))), 2.0)
 
     def test_sonic_drop_auto_disarms_and_wake_window_expires(self) -> None:
         import time
