@@ -471,3 +471,737 @@ class TestAutonomyWiring(unittest.TestCase):
                                       [1., 0., 0., 0.], plan["preshape_pos_1000"],
                                       -.065, plan["obj_geom"], steps=51)
         self.assertGreater(sw["min_obj_clearance_m"], .010, sw)
+
+
+class TestLiveAuditRegressions(unittest.TestCase):
+    def test_fk_trim_clearance_candidate_tries_xy_and_exits_ok(self):
+        d = skills()
+        d.kin = Mock()
+        d.kin.guard_hand_approach.side_effect = lambda *args: nullcontext()
+        d.kin.hand_geom_clearance.return_value = dict(min_table_clearance_m=.012, min_obj_clearance_m=.01)
+        d._state = Mock(return_value=dict(index=1, body_q=np.zeros(29), base_quat=[1., 0., 0., 0.]))
+        d._wait_settled = Mock(return_value=dict(ok=True, settled=True))
+        d._commanded_palm = Mock(return_value=(np.array([.40, -.14, -.005]), np.eye(3)))
+        d._palm = Mock(return_value=(np.array([.415, -.14, .012]), np.eye(3)))
+        d._arm_seed = Mock(return_value=(np.zeros(29), [1., 0., 0., 0.]))
+        d.move_arm = Mock(return_value=dict(ok=True))
+
+        # Reject descending Z candidates; accept horizontal-only fallback with clean target_rot.
+        def reject_down(side, seed, quat, xyz, rot, *args, **kwargs):
+            if xyz[2] < -.005 - 1e-6:
+                return None, "Unsafe table clearance"
+            return np.zeros(29), None
+
+        d._checked_hand_pose = Mock(side_effect=reject_down)
+        ok_xy = d._fk_trim("right", np.array([.40, -.14, -.005]), -.006,
+                           target_rot=np.eye(3), table_z=-.065,
+                           hand_q6_1000=[0, 860, 0, 0, 0, 0])
+        self.assertTrue(ok_xy["ok"] and ok_xy["applied"], ok_xy)
+        self.assertAlmostEqual(ok_xy["command_delta_m"][2], 0., places=6)
+        self.assertLess(ok_xy["command_delta_m"][0], 0.)
+
+        # If every candidate step is rejected by virtual guard after real hand passed, exit ok=True.
+        d._checked_hand_pose = Mock(return_value=(None, "Unsafe table clearance"))
+        d.move_arm.reset_mock()
+        stopped = d._fk_trim("right", np.array([.40, -.14, -.005]), -.006,
+                             target_rot=np.eye(3), table_z=-.065,
+                             hand_q6_1000=[0, 860, 0, 0, 0, 0])
+        self.assertTrue(stopped["ok"] and not stopped["applied"], stopped)
+        self.assertEqual(stopped["reason"], "Unsafe table clearance")
+        d.move_arm.assert_not_called()
+
+        # Real physical hand < 4 mm must still fail fatally.
+        d.kin.hand_geom_clearance.return_value = dict(min_table_clearance_m=.002, min_obj_clearance_m=.01)
+        bad = d._fk_trim("right", np.array([.40, -.14, -.005]), -.006,
+                         target_rot=np.eye(3), table_z=-.065,
+                         hand_q6_1000=[0, 860, 0, 0, 0, 0])
+        self.assertFalse(bad["ok"])
+        self.assertEqual(bad["error"], "Unsafe table clearance")
+
+    def test_live_height_cup_squats_restores_table_z_and_clears_follow_up_squat(self):
+        from rua_test.tests.perception_scene import config as scene_cfg
+        d = skills()
+        d.cfg = scene_cfg()
+        d.safety = d.cfg["safety"]
+        d.squat = Mock(return_value=dict(ok=True))
+        d._palm = Mock(return_value=(np.array([.24, .25, .04]), np.eye(3)))
+        d._commanded_palm = lambda side: d._palm(side)
+        d.kin = Mock()
+        d.kin.guard_hand_approach.side_effect = lambda *args: nullcontext()
+        d.hands = Mock()
+        d._hand_call = Mock(return_value=dict(ok=True))
+        d._wait_settled = Mock(return_value=dict(ok=True))
+        d._validate_relocalized_plan = Mock(return_value=None)
+        d._tactile = Mock(return_value=dict(ok=True))
+        d.verify_grasp = Mock(return_value=dict(ok=True, verdict="GRASPED"))
+        d.move_arm = Mock(side_effect=lambda side, xyz, **kw: (
+            d._palm.__setattr__("return_value", (np.array(xyz), np.eye(3))),
+            dict(ok=True, clamped_xyz=list(xyz)))[1])
+        live_cup = dict(center_xyz_m=[.36, .25, -.010], table_z_m=-.060,
+                        extent_xyz_m=[.057, .057, .10], recommended_primitive="p6")
+        squatted_cup = dict(live_cup, center_xyz_m=[.36, .25, .055], table_z_m=.005)
+        d.perception.locate.return_value = dict(ok=True, object_3d=squatted_cup)
+        res = d.pick_object("left", live_cup, "p6", enable_fk_trim=False,
+                            enable_wrist_align=False, target_color="green", enable_relocalize=True)
+        self.assertTrue(res["ok"] and res["squat_assist"], res)
+        self.assertAlmostEqual(res["held_object"]["table_z_m"], -.060, places=3)
+        self.assertFalse(d._squatted_for_pick)
+
+        # Simulate prior failed squat leaving _squatted_for_pick=True and squat_height=.72.
+        d._squatted_for_pick = True
+        d.squat_height = .72
+        d._squat_dz = .065
+        d._set_arm_state("left", grasp_phase="IDLE", object_info=None, support_confirmed=True)
+        d.squat.reset_mock()
+        res2 = d.pick_object("left", squatted_cup, "p6", enable_fk_trim=False,
+                             enable_wrist_align=False, target_color="green", enable_relocalize=False)
+        self.assertTrue(res2["ok"], res2)
+        d.squat.assert_called_with(height_m=None)
+        self.assertFalse(d._squatted_for_pick)
+
+    def test_walk_visual_stop_hysteresis_gain_reset_and_lateral_turn_escape(self):
+        d = skills()
+        d.walk = Mock(return_value=dict(ok=True))
+        d.turn = Mock(return_value=dict(ok=True))
+        d._reachable_path = Mock(return_value=True)
+        # First step overshoots slightly past 0.34 to 0.336 (moved >= 0.14) -> accepted by stop hysteresis!
+        d.perception.locate.return_value = dict(ok=True, object_3d=bottle(.336, .16))
+        res = d.walk_to_reach([.56, .16, .022], target_color="blue", backend="fallback")
+        self.assertTrue(res["ok"] and res["visual_verified"], res)
+        self.assertEqual(res["steps_taken"], 1)
+
+        # Pure-lateral stall triggers lateral_turn_escape on the next step.
+        d.walk.reset_mock()
+        d.turn.reset_mock()
+        d._reachable_path.return_value = True
+        d.perception.locate.side_effect = [
+            dict(ok=True, object_3d=bottle(.38, .28)),  # stall (moved=0.01 < 0.035) -> pulse_gain=1.35
+            dict(ok=True, object_3d=bottle(.38, .16)),  # after lateral_turn_escape -> reached
+        ]
+        res_lat = d.walk_to_reach([.38, .29, .022], target_color="blue", backend="fallback")
+        self.assertTrue(res_lat["ok"] and res_lat["visual_verified"], res_lat)
+        self.assertTrue(res_lat["steps"][1].get("lateral_turn_escape"), res_lat["steps"])
+        d.turn.assert_called_once()
+
+    def test_walk_visual_resets_gain_on_large_forward_stride(self):
+        d = skills()
+        d.walk = Mock(return_value=dict(ok=True))
+        d.turn = Mock(return_value=dict(ok=True))
+        d._reachable_path = Mock(return_value=True)
+        # Stall -> gain 1.35; then forward stride 0.22 m crossing aim_x=0.38 to 0.31 -> resets gain to 1.0!
+        d.perception.locate.side_effect = [
+            dict(ok=True, object_3d=bottle(.53, .16)),  # stall -> 1.35
+            dict(ok=True, object_3d=bottle(.31, .16)),  # moved=0.22, crossed aim_x -> reset 1.0
+            dict(ok=True, object_3d=bottle(.38, .16)),  # backup with gain 1.0
+        ]
+        res = d.walk_to_reach([.54, .16, .022], target_color="blue", backend="fallback")
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(res["steps"][1]["pulse_gain"], 1.35)
+        self.assertEqual(res["steps"][2]["pulse_gain"], 1.0)
+
+    def test_color_seed_uses_interior_pixel_and_boxes_flood(self):
+        from rua_test.skills.perception_3d import SegmenterBackend, _color_seed_and_box
+        # C-shaped yellow contour whose bbox center is an occluding hand at depth 400 mm.
+        img = np.zeros((160, 160, 3), np.uint8)
+        img[50:110, 50:65] = (0, 255, 255)
+        img[50:65, 50:110] = (0, 255, 255)
+        img[95:110, 50:110] = (0, 255, 255)
+        depth = np.full((160, 160), 600, np.uint16)
+        depth[66:94, 66:110] = 400  # occluding hand inside bbox center
+        valid = depth > 0
+        seed, box = _color_seed_and_box(img, "yellow", depth, valid)
+        self.assertEqual(box, (50, 50, 109, 109))
+        self.assertIsNotNone(seed)
+        self.assertEqual(int(depth[seed[1], seed[0]]), 600)
+        self.assertTrue(np.array_equal(img[seed[1], seed[0]], (0, 255, 255)))
+        seg = SegmenterBackend({"backend": "fallback"})
+        mask, *_ = seg.segment(img, depth, text_prompt="yellow", backend="depth_flood")
+        # Flood must not spread far outside the padded color box or onto the 400 mm hand.
+        self.assertFalse(mask[80, 80])
+        self.assertFalse(mask[0, 0])
+
+    def test_relocalize_occlusion_guard_keeps_clean_pregrasp_plan(self):
+        d = skills()
+        d.kin = Mock()
+        d.kin.guard_hand_approach.side_effect = lambda *args: nullcontext()
+        d._open_hand = Mock(return_value=dict(ok=True))
+        d._pre_shape = Mock(return_value=dict(ok=True))
+        d._wait_settled = Mock(return_value=dict(ok=True))
+        d._validate_relocalized_plan = Mock(return_value=None)
+        d._tactile = Mock(return_value=dict(ok=True))
+        d.verify_grasp = Mock(return_value=dict(ok=True, verdict="GRASPED"))
+        d._palm = Mock(return_value=(np.array([.37, -.10, .06]), np.eye(3)))
+        d._commanded_palm = lambda side: d._palm(side)
+        d.hands = Mock()
+        d._hand_call = Mock(return_value=dict(ok=True))
+        d.move_arm = Mock(side_effect=lambda side, xyz, **kw: (
+            d._palm.__setattr__("return_value", (np.array(xyz), np.eye(3))),
+            dict(ok=True, clamped_xyz=list(xyz)))[1])
+        block = dict(center_xyz_m=[.376, -.097, -.048], table_z_m=-.066,
+                     extent_xyz_m=[.032, .033, .036], recommended_primitive="p3")
+        contaminated = dict(center_xyz_m=[.370, -.097, .055], table_z_m=-.066,
+                            extent_xyz_m=[.090, .085, .120], recommended_primitive="p3")
+        d.perception.locate.return_value = dict(ok=True, object_3d=contaminated)
+        res = d.pick_object("right", block, "p3", enable_fk_trim=False,
+                            enable_wrist_align=False, target_color="yellow", enable_relocalize=True)
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(res["relocalize"]["relocalize_status"], "occluded_fallback")
+        self.assertTrue(res["relocalize"]["occluded"])
+
+    def test_client_envelope_and_cardboard_schema(self):
+        from rua_test.agent_api.client import envelope
+        shortfall = envelope("pick_object", dict(
+            ok=False, failed_stage="approach", error="APPROACH_TRACKING_SHORTFALL: XY 0.03",
+            stages=[dict(stage="approach", result=dict(error_code="APPROACH_TRACKING_SHORTFALL"))]))
+        self.assertEqual(shortfall["error_code"], "APPROACH_TRACKING_SHORTFALL")
+        self.assertEqual(shortfall["recovery_hint"], "CHECK_CLEARANCE_WALK_TO_REACH_AND_RELOCATE")
+        shallow = envelope("verify_grasp", dict(
+            ok=False, verdict="PARTIAL_CONTACT", recovery_hint="RETRY_NUDGE_CLOSER",
+            error="PARTIAL_CONTACT"))
+        self.assertEqual(shallow["error_code"], "PARTIAL_CONTACT")
+        self.assertEqual(shallow["recovery_hint"], "RETRY_NUDGE_CLOSER")
+
+        robot = G1RuaRobot()
+        robot._request = Mock(return_value=(dict(ok=True, engaged=True), 200))
+        self.assertTrue(dispatch_tool_call(robot, "walk_to_reach", dict(
+            target_xyz_pelvis=[.55, .16, .02], target_color="cardboard"))["ok"])
+        self.assertTrue(dispatch_tool_call(robot, "pick_object", dict(
+            side="left", target_xyz_or_obj3d=bottle(), target_color="cardboard"))["ok"])
+
+    def test_sonic_waist_pitch_reg_and_adaptive_squat_keep_wrist_level(self):
+        from rua_test.tests.perception_scene import config as scene_cfg
+        from rua_test.core.kinematics_ik import G1KinematicsIK
+        from rua_test.rua_daemon import WALK_CLEAR_UPPER17
+        from rua_test.skills.manipulation import _shift_plan_xyz, _waypoint_rotation, compute_pregrasp_pose
+        cfg = scene_cfg()
+        kin = G1KinematicsIK(head_camera=cfg["head_camera"], safety=cfg["safety"])
+        seed = np.zeros(29)
+        seed[12:] = WALK_CLEAR_UPPER17
+        st = dict(index=1, body_q=seed, base_quat=[1., 0., 0., 0.])
+
+        d = skills()
+        d.cfg = cfg
+        d.safety = cfg["safety"]
+        d.kin = kin
+        d._state = Mock(return_value=st)
+
+        # 1. ik_waist_pitch_reg=0.16 keeps waist_pitch near zero across all 4 objects.
+        wp_cases = [
+            ("bottle", "left", "p1", dict(center_xyz_m=[.38, .16, .030], extent_xyz_m=[.050, .050, .190], table_z_m=-.064)),
+            ("cup_sq", "left", "p6", dict(center_xyz_m=[.38, .18, .110], extent_xyz_m=[.057, .057, .100], table_z_m=.060)),
+            ("apple", "right", "p2", dict(center_xyz_m=[.36, -.12, -.031], extent_xyz_m=[.065, .065, .065], table_z_m=-.063)),
+            ("block", "right", "p3", dict(center_xyz_m=[.39, -.10, -.048], extent_xyz_m=[.035, .035, .035], table_z_m=-.066)),
+        ]
+        for label, side, prim, obj in wp_cases:
+            with self.subTest(case=label):
+                plan = compute_pregrasp_pose(side, obj, prim, cfg)
+                ik = kin.solve_arm_ik(side, plan["grasp_xyz"], seed, [1., 0., 0., 0.],
+                                      allow_waist=True, palm_mode=plan["palm_mode"],
+                                      target_rot=plan["target_rot"], min_z_pelvis=plan["min_z_pelvis"])
+                self.assertTrue(ik["ok"], ik)
+                q = np.r_[seed[:12], ik["upper_body_mj17"]]
+                self.assertLess(abs(float(q[14])), .03, q[14])
+
+        # 2. _select_pick_squat chooses deep squat for bottle/cup and None for top-angled apple/block.
+        bottle_obj = dict(center_xyz_m=[.36, .16, .030], extent_xyz_m=[.050, .050, .190], table_z_m=-.064)
+        cup_obj = dict(center_xyz_m=[.36, .18, -.016], extent_xyz_m=[.057, .057, .100], table_z_m=-.066)
+        apple_obj = dict(center_xyz_m=[.36, -.12, -.031], extent_xyz_m=[.065, .065, .065], table_z_m=-.063)
+        block_obj = dict(center_xyz_m=[.39, -.10, -.048], extent_xyz_m=[.035, .035, .035], table_z_m=-.066)
+
+        h_bot = d._select_pick_squat("left", st, compute_pregrasp_pose("left", bottle_obj, "p1", cfg))
+        h_cup = d._select_pick_squat("left", st, compute_pregrasp_pose("left", cup_obj, "p6", cfg))
+        h_app = d._select_pick_squat("right", st, compute_pregrasp_pose("right", apple_obj, "p2", cfg))
+        h_blk = d._select_pick_squat("right", st, compute_pregrasp_pose("right", block_obj, "p3", cfg))
+        self.assertIsNotNone(h_bot)
+        self.assertLessEqual(h_bot, .68)
+        self.assertIsNotNone(h_cup)
+        self.assertLessEqual(h_cup, .65)
+        self.assertIsNone(h_app)
+        self.assertIsNone(h_blk)
+
+        # 3. Post-squat poses solve cleanly with level wrist pitch and near-zero waist pitch.
+        from rua_test.skills.manipulation import _sonic_squat_shift
+        for label, prim, obj, h in (("bottle", "p1", bottle_obj, h_bot), ("cup", "p6", cup_obj, h_cup)):
+            with self.subTest(post_squat=label):
+                dx_est, dz_est = _sonic_squat_shift(h)
+                shifted = _shift_plan_xyz(compute_pregrasp_pose("left", obj, prim, cfg), [dx_est, 0., dz_est])
+                cur = seed.copy()
+                qg = None
+                for key in ("pre_grasp_xyz", "grasp_xyz", "lift_xyz"):
+                    ik = kin.solve_arm_ik("left", shifted[key], cur, [1., 0., 0., 0.],
+                                          allow_waist=True, palm_mode=shifted["palm_mode"],
+                                          target_rot=_waypoint_rotation(shifted, key),
+                                          min_z_pelvis=shifted["min_z_pelvis"])
+                    self.assertTrue(ik["ok"], (label, key, ik))
+                    cur[12:] = ik["upper_body_mj17"]
+                    if key == "grasp_xyz":
+                        qg = cur.copy()
+                self.assertLessEqual(abs(float(qg[20])), .26, qg[20])
+                self.assertLess(abs(float(qg[14])), .02, qg[14])
+
+    def test_fk_trim_lifts_recoverable_gravity_droop_upward(self):
+        d = skills()
+        d.kin = Mock()
+        d.kin.guard_hand_approach.side_effect = lambda *args: nullcontext()
+        d.kin.hand_geom_clearance.side_effect = [
+            dict(min_table_clearance_m=-.004, min_obj_clearance_m=.01),
+            dict(min_table_clearance_m=.008, min_obj_clearance_m=.01),
+        ]
+        d._state = Mock(return_value=dict(index=1, body_q=np.zeros(29), base_quat=[1., 0., 0., 0.]))
+        d._wait_settled = Mock(return_value=dict(ok=True, settled=True))
+        d._arm_seed = Mock(return_value=(np.zeros(29), [1., 0., 0., 0.]))
+        d._checked_hand_pose = Mock(return_value=(np.zeros(29), None))
+        d._commanded_palm = Mock(return_value=(np.array([.38, .16, .030]), np.eye(3)))
+        d._palm = Mock(side_effect=[
+            (np.array([.38, .16, .010]), np.eye(3)),
+            (np.array([.38, .16, .030]), np.eye(3)),
+        ])
+        d.move_arm = Mock(return_value=dict(ok=True))
+        info = d._fk_trim("left", np.array([.38, .16, .030]), -.015,
+                          target_rot=np.eye(3), table_z=-.063,
+                          hand_q6_1000=[0, 860, 0, 0, 0, 0])
+        self.assertTrue(info["ok"] and info["applied"], info)
+        self.assertEqual(info["steps_taken"], 1)
+        self.assertGreater(d.move_arm.call_args.kwargs["xyz"][2], .030)
+
+    def test_retreat_and_lift_apply_lag_z_to_floor(self):
+        d = skills()
+        d.kin = Mock()
+        d.kin.guard_hand_approach.side_effect = lambda *args: nullcontext()
+        d._open_hand = Mock(return_value=dict(ok=True))
+        d._pre_shape = Mock(return_value=dict(ok=True))
+        d._wait_settled = Mock(return_value=dict(ok=True))
+        d._locate_at_pregrasp = Mock(return_value=dict(ok=True, object_3d=bottle()))
+        d._validate_relocalized_plan = Mock(return_value=None)
+        d._tactile = Mock(side_effect=[dict(ok=False, error="EMPTY_GRASP"), dict(ok=True)])
+        d.verify_grasp = Mock(return_value=dict(ok=True, verdict="GRASPED"))
+        d.hands = Mock()
+        d._hand_call = Mock(return_value=dict(ok=True))
+        # Physical palm lags 18 mm above commanded palm -> lag_z = 0.018.
+        cmd_z = {"val": .022}
+        d._commanded_palm = lambda side: (np.array([.364, .186, cmd_z["val"]]), np.eye(3))
+        d._palm = lambda side: (np.array([.364, .186, cmd_z["val"] + .018]), np.eye(3))
+        floors = []
+
+        def move(side, xyz, **kw):
+            floors.append((kw.get("min_z_pelvis"), kw.get("xyz", xyz)))
+            return dict(ok=True, clamped_xyz=list(xyz))
+
+        d.move_arm = Mock(side_effect=move)
+        res = d.pick_object("left", bottle(), enable_fk_trim=False, enable_wrist_align=False,
+                            enable_relocalize=False, max_retries=1)
+        self.assertTrue(res["ok"], res)
+        # Initial raise(0)/pre(1)/approach(2), retry retreat(3)/approach(4)/trial_lift(5)/lift(6).
+        # Floor for bottle (table_z=-0.073) is -0.023; with lag_z=0.018 -> -0.041.
+        self.assertAlmostEqual(floors[3][0], -.023 - .018, places=4)  # retreat
+        self.assertAlmostEqual(floors[5][0], -.023 - .018, places=4)  # trial_lift
+        self.assertAlmostEqual(floors[6][0], -.023 - .018, places=4)  # final lift
+
+    def test_tactile_waits_for_primary_finger_seating_after_pinky_contact(self):
+        d = skills()
+        d._hand_call = lambda method, *args, **kwargs: method(*args, **kwargs)
+        d.hands = Mock()
+        seq = {"i": 0}
+        samples = [
+            dict(primitive_status={"left": dict(primitive="cylinder_power", stage="FORCE_HOLD")},
+                 left_touch_net=[80., 0., 0., 0., 60.], left_pos_1000=[200, 860, 260, 260, 260, 250]),
+            dict(primitive_status={"left": dict(primitive="cylinder_power", stage="FORCE_HOLD")},
+                 left_touch_net=[90., 0., 0., 0., 65.], left_pos_1000=[180, 860, 280, 280, 280, 260]),
+            dict(primitive_status={"left": dict(primitive="cylinder_power", stage="FORCE_HOLD")},
+                 left_touch_net=[100., 0., 0., 0., 70.], left_pos_1000=[170, 860, 300, 300, 300, 270]),
+            dict(primitive_status={"left": dict(primitive="cylinder_power", stage="FORCE_HOLD")},
+                 left_touch_net=[120., 75., 50., 0., 70.], left_pos_1000=[150, 859, 340, 380, 390, 390]),
+            dict(primitive_status={"left": dict(primitive="cylinder_power", stage="FORCE_HOLD")},
+                 left_touch_net=[130., 85., 60., 0., 70.], left_pos_1000=[145, 859, 345, 385, 395, 395]),
+            dict(primitive_status={"left": dict(primitive="cylinder_power", stage="FORCE_HOLD")},
+                 left_touch_net=[135., 90., 65., 0., 70.], left_pos_1000=[140, 859, 350, 390, 400, 400]),
+        ]
+
+        def next_state():
+            idx = min(seq["i"], len(samples) - 1)
+            seq["i"] += 1
+            return dict(samples[idx], sample_seq=seq["i"], sim_time=seq["i"] * .05, episode_id=1)
+
+        d.hands.get_state.side_effect = next_state
+        res = d._tactile("left", "cylinder_power", 3., obj_diameter_m=.051)
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(res["verdict"], "GRASPED")
+        self.assertGreaterEqual(seq["i"], 6)
+
+    def test_place_on_adaptive_squat_for_low_cup(self):
+        from rua_test.tests.perception_scene import config as scene_cfg
+        from rua_test.core.kinematics_ik import G1KinematicsIK
+        from rua_test.core.kinematics_ik import rpy_to_rotmat
+        from rua_test.rua_daemon import WALK_CLEAR_UPPER17
+        cfg = scene_cfg()
+        kin = G1KinematicsIK(head_camera=cfg["head_camera"], safety=cfg["safety"])
+        seed = np.zeros(29)
+        seed[12:] = WALK_CLEAR_UPPER17
+        st = dict(index=1, body_q=seed, base_quat=[1., 0., 0., 0.])
+        d = skills()
+        d.cfg = cfg
+        d.safety = cfg["safety"]
+        d.kin = kin
+        d.squat = Mock(return_value=dict(ok=True))
+        d._state = Mock(return_value=st)
+        goal = np.array([.40, .23, .003])
+        above = goal + [0., 0., .10]
+        h_cup = d._select_place_squat("left", st, above, goal, np.eye(3), -.013)
+        self.assertIsNotNone(h_cup)
+        self.assertLessEqual(h_cup, .65)
+        # Top-angled palm (apple/block) must not trigger side-grasp place squat.
+        top_rot = rpy_to_rotmat(-np.pi / 2, np.deg2rad(30), 0.)
+        h_top = d._select_place_squat("right", st, np.array([.38, -.12, .10]),
+                                      np.array([.38, -.12, .00]), top_rot, -.005)
+        self.assertIsNone(h_top)
+
+    def test_verify_grasp_post_lift_reseating_and_soft_adaptive_reflex(self):
+        d = skills()
+        d._hand_call = lambda method, *args, **kwargs: method(*args, **kwargs)
+        d.hands = Mock()
+        baseline = dict(
+            mode="sim", sample_seq=1, sim_time=1.0, episode_id=1,
+            blocked_channels=[], status=dict(primitive="soft_adaptive", stage="FORCE_HOLD", slip_events=0),
+            primitive="soft_adaptive", stage="FORCE_HOLD",
+            touch_net=[40., 30., 0., 0., 0.], pos_1000=[200, 860, 320, 350, 360, 360],
+            external_touch_forces_N=None, slip_events=0, stiffness_class="medium",
+            contacts=[True, True, False, False, False], holding=True, not_empty_air=True, below_endstop=True,
+        )
+        # During lift, contact shifts from index -> middle+ring and slip reflex boosts grip once,
+        # then holds solidly with zero new slips during verify_hold -> GRASPED.
+        seq = {"i": 20}
+        def stable_after_lift():
+            seq["i"] += 1
+            return dict(
+                mode="sim", sample_seq=seq["i"], sim_time=seq["i"] * .05, episode_id=1,
+                primitive_status={"left": dict(primitive="soft_adaptive", stage="FORCE_HOLD", slip_events=1)},
+                left_touch_net=[45., 0., 35., 30., 0.], left_pos_1000=[200, 860, 340, 330, 340, 360],
+            )
+        d.hands.get_state.side_effect = stable_after_lift
+        res = d.verify_grasp("left", "p6", 0., .08, obj_diameter_m=.056, _baseline=baseline)
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(res["verdict"], "GRASPED")
+
+        # Ongoing slip during the hold window itself must still fail as SLIPPED.
+        seq2 = {"i": 20}
+        def still_slipping():
+            seq2["i"] += 1
+            return dict(
+                mode="sim", sample_seq=seq2["i"], sim_time=seq2["i"] * .05, episode_id=1,
+                primitive_status={"left": dict(primitive="soft_adaptive", stage="FORCE_HOLD",
+                                               slip_events=1 if seq2["i"] == 21 else 2)},
+                left_touch_net=[45., 0., 35., 30., 0.], left_pos_1000=[200, 860, 340, 330, 340, 360],
+            )
+        d.hands.get_state.side_effect = still_slipping
+        bad = d.verify_grasp("left", "p6", 0., .08, obj_diameter_m=.056, _baseline=baseline)
+        self.assertFalse(bad["ok"], bad)
+        self.assertEqual(bad["verdict"], "SLIPPED")
+
+    def test_fk_trim_tries_extended_lag_z_before_half_step(self):
+        d = skills()
+        d.kin = Mock()
+        d.kin.guard_hand_approach.side_effect = lambda *args: nullcontext()
+        d.kin.hand_geom_clearance.return_value = dict(min_table_clearance_m=.014, min_obj_clearance_m=.01)
+        d._state = Mock(return_value=dict(index=1, body_q=np.zeros(29), base_quat=[1., 0., 0., 0.]))
+        d._wait_settled = Mock(return_value=dict(ok=True, settled=True))
+        d._arm_seed = Mock(return_value=(np.zeros(29), [1., 0., 0., 0.]))
+        d._commanded_palm = Mock(return_value=(np.array([.40, -.15, -.004]), np.eye(3)))
+        d._palm = Mock(side_effect=[
+            (np.array([.40, -.15, .018]), np.eye(3)),
+            (np.array([.40, -.15, -.004]), np.eye(3)),
+        ])
+        # Reject primary 0.55*lag_z check, accept extended 0.90*lag_z check (c_table_z < -0.080).
+        def check_pose(side, seed, quat, xyz, rot, mode, floor, hand, tbl_z, obj):
+            if tbl_z > -.080:
+                return None, "Unsafe table clearance"
+            return np.zeros(29), None
+        d._checked_hand_pose = Mock(side_effect=check_pose)
+        d.move_arm = Mock(return_value=dict(ok=True))
+        info = d._fk_trim("right", np.array([.40, -.15, -.004]), -.007,
+                          table_z=-.066, hand_q6_1000=[0, 840, 0, 0, 180, 180])
+        self.assertTrue(info["ok"] and info["applied"], info)
+        self.assertEqual(info["steps_taken"], 1)
+        self.assertLess(info["command_delta_m"][2], -.018)
+
+    def test_fk_trim_uses_clean_target_rot_for_top_angled_descent_and_place_squat_checks_path(self):
+        from rua_test.tests.perception_scene import config as scene_cfg
+        from rua_test.core.kinematics_ik import G1KinematicsIK, rpy_to_rotmat
+        from rua_test.rua_daemon import WALK_CLEAR_UPPER17
+        # 1. When pitched-down rot_step violates clearance on top_angled descent,
+        #    _fk_trim must fall back to clean target_rot with full Z descent instead of stalling in Z.
+        d = skills()
+        d.kin = Mock()
+        d.kin.guard_hand_approach.side_effect = lambda *args: nullcontext()
+        d.kin.hand_geom_clearance.return_value = dict(min_table_clearance_m=.020, min_obj_clearance_m=.01)
+        d._state = Mock(return_value=dict(index=1, body_q=np.zeros(29), base_quat=[1., 0., 0., 0.]))
+        d._wait_settled = Mock(return_value=dict(ok=True, settled=True))
+        d._arm_seed = Mock(return_value=(np.zeros(29), [1., 0., 0., 0.]))
+        target_rot = rpy_to_rotmat(-np.pi / 2, np.deg2rad(30), np.deg2rad(20))
+        drooped_rot = rpy_to_rotmat(-np.pi / 2, np.deg2rad(15), np.deg2rad(20))
+        d._commanded_palm = Mock(return_value=(np.array([.353, -.163, -.0045]), target_rot))
+        d._palm = Mock(side_effect=[
+            (np.array([.353, -.163, .035]), drooped_rot),
+            (np.array([.353, -.163, -.0045]), target_rot),
+        ])
+
+        def reject_rotated(side, seed, quat, xyz, rot, *args, **kwargs):
+            if not np.allclose(rot, target_rot, atol=1e-4):
+                return None, "Unsafe table clearance"
+            return np.zeros(29), None
+
+        d._checked_hand_pose = Mock(side_effect=reject_rotated)
+        d.move_arm = Mock(return_value=dict(ok=True))
+        info = d._fk_trim("right", np.array([.353, -.163, -.0045]), -.0063,
+                          target_rot=target_rot, table_z=-.0653,
+                          hand_q6_1000=[0, 880, 120, 120, 100, 80])
+        self.assertTrue(info["ok"] and info["applied"], info)
+        self.assertLess(info["command_delta_m"][2], -.015)
+
+        # 2. _select_place_squat keeps unreachable far placements standing (x+dx > 0.518 m)
+        #    while allowing safe shallow squat (h=0.72 m) at demo_goal (x=0.448 m, x+dx=0.510 m)
+        #    and deeper squat (<= 0.65 m) for near low targets.
+        cfg = scene_cfg()
+        kin = G1KinematicsIK(head_camera=cfg["head_camera"], safety=cfg["safety"])
+        seed = np.zeros(29)
+        seed[12:] = WALK_CLEAR_UPPER17
+        st = dict(index=1, body_q=seed, base_quat=[1., 0., 0., 0.])
+        d2 = skills()
+        d2.cfg = cfg
+        d2.safety = cfg["safety"]
+        d2.kin = kin
+        d2.squat = Mock(return_value=dict(ok=True))
+        d2._state = Mock(return_value=st)
+        far_goal = np.array([.492, .046, .052])
+        demo_goal = np.array([.448, -.015, .050])
+        near_cup_goal = np.array([.400, .230, .003])
+        self.assertIsNone(d2._select_place_squat("left", st, far_goal + [0., 0., .10], far_goal, np.eye(3), -.005))
+        self.assertEqual(d2._select_place_squat("left", st, demo_goal + [0., 0., .10], demo_goal, np.eye(3), -.004), .72)
+        h_cup = d2._select_place_squat("left", st, near_cup_goal + [0., 0., .10], near_cup_goal, np.eye(3), -.013)
+        self.assertIsNotNone(h_cup)
+        self.assertLessEqual(h_cup, .65)
+
+    def test_do_squat_and_relocalize_reject_corrupted_table_plane_jump(self):
+        from rua_test.tests.perception_scene import config as scene_cfg
+        from rua_test.core.kinematics_ik import G1KinematicsIK
+        from rua_test.rua_daemon import WALK_CLEAR_UPPER17
+        cfg = scene_cfg()
+        kin = G1KinematicsIK(head_camera=cfg["head_camera"], safety=cfg["safety"])
+        seed = np.zeros(29)
+        seed[12:] = WALK_CLEAR_UPPER17
+        d = skills()
+        d.cfg = cfg
+        d.safety = cfg["safety"]
+        d.kin = kin
+        d._state = Mock(return_value=dict(index=1, body_q=seed, base_quat=[1., 0., 0., 0.], yaw_rel_init_rad=0.))
+        d.squat = Mock(return_value=dict(ok=True))
+        d._palm = Mock(return_value=(np.array([.24, .22, .20]), np.eye(3)))
+        d._commanded_palm = lambda side: d._palm(side)
+        d._open_hand = Mock(return_value=dict(ok=True))
+        d._pre_shape = Mock(return_value=dict(ok=True))
+        d._wait_settled = Mock(return_value=dict(ok=True))
+        d._validate_relocalized_plan = Mock(return_value=None)
+        d._tactile = Mock(return_value=dict(ok=True))
+        d.verify_grasp = Mock(return_value=dict(ok=True, verdict="GRASPED"))
+        d.hands = Mock()
+        d._hand_call = Mock(return_value=dict(ok=True))
+        d.move_arm = Mock(side_effect=lambda side, xyz, **kw: (
+            d._palm.__setattr__("return_value", (np.array(xyz), np.eye(3))),
+            dict(ok=True, clamped_xyz=list(xyz)))[1])
+
+        cup = dict(center_xyz_m=[.36, .20, -.016], table_z_m=-.066,
+                   extent_xyz_m=[.057, .057, .100], recommended_primitive="p6")
+        # 1. Post-squat detect returns a corrupted table_z_m (>30 mm jump from shifted ref)
+        #    and relocalize returns a vertically crushed extent (new_ext[2] < 0.50 * prev_ext[2]).
+        from rua_test.skills.manipulation import _sonic_squat_shift
+        expected_tbl = -.066 + _sonic_squat_shift(.62)[1]
+        squat_det = dict(center_xyz_m=[.437, .20, .069], table_z_m=expected_tbl + .045,
+                         extent_xyz_m=[.057, .057, .100], recommended_primitive="p6")
+        crushed_det = dict(center_xyz_m=[.437, .20, .069], table_z_m=expected_tbl,
+                           extent_xyz_m=[.057, .057, .040], recommended_primitive="p6")
+        d.perception.locate.side_effect = [
+            dict(ok=True, object_3d=squat_det),
+            dict(ok=True, object_3d=crushed_det),
+        ]
+        res = d.pick_object("left", cup, "p6", enable_fk_trim=False,
+                            enable_wrist_align=False, target_color="green", enable_relocalize=True)
+        self.assertTrue(res["ok"], res)
+        sq_stage = next(s["result"] for s in res["stages"] if s["stage"] == "squat")
+        self.assertAlmostEqual(sq_stage["post_squat_table_z_m"], expected_tbl, places=2)
+        self.assertEqual(res["relocalize"]["relocalize_status"], "occluded_fallback")
+        self.assertTrue(res["relocalize"]["occluded"])
+
+    def test_fk_trim_blocks_downward_z_when_real_clearance_below_10mm(self):
+        d = skills()
+        d.kin = Mock()
+        d.kin.guard_hand_approach.side_effect = lambda *args: nullcontext()
+        d.kin.hand_geom_clearance.return_value = dict(min_table_clearance_m=.008, min_obj_clearance_m=.01)
+        d._state = Mock(return_value=dict(index=1, body_q=np.zeros(29), base_quat=[1., 0., 0., 0.]))
+        d._wait_settled = Mock(return_value=dict(ok=True, settled=True))
+        d._arm_seed = Mock(return_value=(np.zeros(29), [1., 0., 0., 0.]))
+        d._checked_hand_pose = Mock(return_value=(np.zeros(29), None))
+        d.move_arm = Mock(return_value=dict(ok=True))
+
+        # Horizontal error + downward Z error with real_tbl_clr = 8 mm -> XY only, zero Z drop.
+        d._commanded_palm = Mock(return_value=(np.array([.38, .16, .010]), np.eye(3)))
+        d._palm = Mock(side_effect=[
+            (np.array([.395, .16, .025]), np.eye(3)),
+            (np.array([.38, .16, .025]), np.eye(3)),
+        ])
+        info = d._fk_trim("left", np.array([.38, .16, .010]), -.010,
+                          target_rot=np.eye(3), table_z=-.060,
+                          hand_q6_1000=[0, 860, 0, 0, 0, 0])
+        self.assertTrue(info["ok"] and info["applied"], info)
+        self.assertAlmostEqual(info["command_delta_m"][2], 0., places=6)
+        self.assertLess(info["command_delta_m"][0], 0.)
+
+        # Pure downward Z error with real_tbl_clr = 8 mm -> exits cleanly ok=True without moving.
+        d.move_arm.reset_mock()
+        d._palm = Mock(return_value=(np.array([.38, .16, .025]), np.eye(3)))
+        stopped = d._fk_trim("left", np.array([.38, .16, .010]), -.010,
+                             target_rot=np.eye(3), table_z=-.060,
+                             hand_q6_1000=[0, 860, 0, 0, 0, 0])
+        self.assertTrue(stopped["ok"] and not stopped["applied"], stopped)
+        self.assertEqual(stopped["reason"], "Real table clearance margin")
+        d.move_arm.assert_not_called()
+
+    def test_walk_visual_stops_after_fov_recovery_inside_comfortable_reach(self):
+        d = skills()
+        d.walk = Mock(return_value=dict(ok=True))
+        d.turn = Mock(return_value=dict(ok=True))
+        d._reachable_path = Mock(return_value=True)
+        apple = lambda x: dict(center_xyz_m=[x, -.15, -.032], table_z_m=-.065,
+                               extent_xyz_m=[.055, .055, .068], recommended_primitive="p2")
+
+        # 1. p2 top_angled accepts x = 0.445 m right after Step 1 without taking a second lunge.
+        d.perception.locate.return_value = dict(ok=True, object_3d=apple(.445))
+        res_p2 = d.walk_to_reach([.69, -.15, -.032], preferred_arm="right", primitive="p2",
+                                 obj_3d=apple(.69), target_color="red", backend="fallback")
+        self.assertTrue(res_p2["ok"] and res_p2["visual_verified"], res_p2)
+        self.assertEqual(res_p2["steps_taken"], 1)
+
+        # 2. After fov_recovery finds target at x = 0.455 m (<= 0.46 m), stop immediately!
+        d.walk.reset_mock()
+        d.perception.locate.side_effect = [
+            dict(ok=False, error="NO_COLOR_MATCH: red"),
+            dict(ok=True, object_3d=apple(.455)),
+        ]
+        res_fov = d.walk_to_reach([.46, -.15, -.032], preferred_arm="right", primitive="p2",
+                                  obj_3d=apple(.46), target_color="red", backend="fallback")
+        self.assertTrue(res_fov["ok"] and res_fov["visual_verified"], res_fov)
+        self.assertEqual(res_fov["steps_taken"], 2)
+        self.assertTrue(res_fov["steps"][1]["fov_recovery"])
+
+    def test_s1_verify_hold_waits_settled_best_effort_on_live_pose(self):
+        d = skills()
+        d.kin = Mock()
+        d.kin.guard_hand_approach.side_effect = lambda *args: nullcontext()
+        d.hands = Mock()
+        d._hand_call = Mock(return_value=dict(ok=True))
+        d._is_live_pose = Mock(return_value=True)
+        d._state = Mock(return_value=dict(index=1, body_q=np.zeros(29), base_quat=[1., 0., 0., 0.]))
+        d._palm = Mock(return_value=(np.array([.38, .16, .02]), np.eye(3)))
+        d._commanded_palm = Mock(return_value=(np.array([.38, .16, .02]), np.eye(3)))
+        d._open_hand = Mock(return_value=dict(ok=True))
+        d._pre_shape = Mock(return_value=dict(ok=True))
+        d.move_arm = Mock(side_effect=lambda side, xyz, **kw: (
+            d._palm.__setattr__("return_value", (np.array(xyz, float), np.eye(3))),
+            d._commanded_palm.__setattr__("return_value", (np.array(xyz, float), np.eye(3))),
+            dict(ok=True))[2])
+        d._tactile = Mock(return_value=dict(ok=True, primitive="soft_adaptive", slip_events=0))
+        events = []
+
+        def fake_settle(side, timeout_s=1.5):
+            events.append(("settle", side, timeout_s))
+            return dict(ok=False, settled=False, error="Arm did not settle in time")
+
+        def fake_verify(*args, **kwargs):
+            events.append(("verify",))
+            d._finish_lift("left", True)
+            return dict(ok=True, verdict="GRASPED")
+
+        d._wait_settled = Mock(side_effect=fake_settle)
+        d.verify_grasp = Mock(side_effect=fake_verify)
+        cup = dict(center_xyz_m=[.38, .16, .01], table_z_m=-.04,
+                   extent_xyz_m=[.057, .057, .100], recommended_primitive="p6")
+        res = d.pick_object("left", cup, "p6", lift_m=.14,
+                            enable_fk_trim=False, enable_wrist_align=False, enable_relocalize=False)
+        self.assertTrue(res["ok"], res)
+        # verify_trial runs without settle; final verify_hold settles best-effort (0.6 s)
+        # before verify_grasp and ignores settle timeout.
+        self.assertEqual(events, [("verify",), ("settle", "left", .6), ("verify",)])
+
+    def test_s2_low_non_squat_aim_and_post_recovery_step_and_budget(self):
+        d = skills()
+        d.walk = Mock(return_value=dict(ok=True))
+        d.turn = Mock(return_value=dict(ok=True))
+        d._reachable_path = Mock(return_value=True)
+        block = lambda x: dict(center_xyz_m=[x, -.16, -.045], table_z_m=-.065,
+                               extent_xyz_m=[.036, .036, .036], recommended_primitive="p3")
+        # Step 1 (forward): overshoots -> NO_COLOR_MATCH
+        # Recovery 1 & 2: land back at x=0.61 m (dist ~0.205 m to aim_x=0.405)
+        # Steps 4-5 (forward budget NOT starved by 2 recoveries!): conservative toward 0.42 m
+        d.perception.locate.side_effect = [
+            dict(ok=False, error="NO_COLOR_MATCH: yellow"),  # after fwd 1
+            dict(ok=False, error="NO_COLOR_MATCH: yellow"),  # after rec 1
+            dict(ok=True, object_3d=block(.61)),             # after rec 2
+            dict(ok=True, object_3d=block(.51)),             # after post-rec fwd 2
+            dict(ok=True, object_3d=block(.44)),             # after post-rec fwd 3 -> reachable!
+        ]
+        res = d.walk_to_reach([.61, -.16, -.045], preferred_arm="right", primitive="p3",
+                              obj_3d=block(.61), target_color="yellow", backend="fallback",
+                              max_steps=3)
+        self.assertTrue(res["ok"] and res["visual_verified"], res)
+        # 3 forward steps + 2 recovery steps = 5 total commands (not starved at max_steps=3).
+        self.assertEqual(res["steps_taken"], 5)
+        self.assertEqual(sum(1 for s in res["steps"] if s.get("fov_recovery")), 2)
+        post_rec_1 = res["steps"][3]
+        post_rec_2 = res["steps"][4]
+        self.assertLessEqual(post_rec_1["duration_s"], .80)
+        self.assertLessEqual(post_rec_2["duration_s"], .80)
+        # Forward distance toward x=0.42 m: (0.61 - 0.42) = 0.19 m -> speed * dur ~ 0.19 m.
+        self.assertAlmostEqual(post_rec_1["vx"] * post_rec_1["duration_s"], .19, delta=.01)
+        # Step 1 aimed at x=0.405 m (not 0.380 m) -> vx*dur ~ 0.205 m, not 0.230 m.
+        self.assertAlmostEqual(res["steps"][0]["vx"] * res["steps"][0]["duration_s"], .205, delta=.02)
+
+    def test_s3_place_squat_x_cap_and_tall_bottle_horizontal_backoff(self):
+        from rua_test.tests.perception_scene import config as scene_cfg
+        from rua_test.core.kinematics_ik import G1KinematicsIK
+        from rua_test.rua_daemon import WALK_CLEAR_UPPER17
+        cfg = scene_cfg()
+        kin = G1KinematicsIK(head_camera=cfg["head_camera"], safety=cfg["safety"])
+        seed = np.zeros(29)
+        seed[12:] = WALK_CLEAR_UPPER17
+        st = dict(index=1, body_q=seed, base_quat=[1., 0., 0., 0.])
+        d = skills()
+        d.cfg = cfg
+        d.safety = cfg["safety"]
+        d.kin = kin
+        d.squat = Mock(return_value=dict(ok=True))
+        d._state = Mock(return_value=st)
+        d._wait = Mock()
+        d._wait_settled = Mock(return_value=dict(ok=True, settled=True))
+        d._commanded_palm = Mock(return_value=(np.array([.435, -.015, .050]), np.eye(3)))
+        d._palm = Mock(return_value=(np.array([.435, -.015, .050]), np.eye(3)))
+        d._release_hand = Mock(return_value=dict(ok=True))
+        d.move_arm = Mock(return_value=dict(ok=True))
+
+        # 1. bottle at x=0.435 m triggers place_squat (0.435 + 0.083 = 0.518 <= 0.518).
+        bottle_goal = np.array([.435, -.015, .050])
+        h_bot = d._select_place_squat("left", st, bottle_goal + [0., 0., .10], bottle_goal, np.eye(3), -.004)
+        self.assertIsNotNone(h_bot)
+        self.assertAlmostEqual(h_bot, .62, places=2)
+
+        # 2. On real kin, tall side-grasped bottle (extent_z >= 0.14) uses pure horizontal
+        #    0.065 m pull-out (dz = 0.0) before vertical retract.
+        held = dict(extent_xyz_m=[.056, .056, .190], obj_bottom_to_palm_z_m=.095,
+                    obj_center_in_palm_local_m=[0., 0., 0.],
+                    backoff_dir_palm_local=[-.7328, 0., -.6805])
+        d._set_arm_state("left", grasp_phase="LIFTED_HOLDING", object_info=held)
+        d._select_place_squat = Mock(return_value=None)
+        res = d.place_on("left", [.435, -.015, -.053], table_z=-.054, release_clearance_m=.05)
+        self.assertTrue(res["ok"], res)
+        self.assertEqual([s["stage"] for s in res["stages"]], ["above", "lower", "release", "backoff", "retract"])
+        goal = np.array(res["computed_release_xyz"])
+        backoff_xyz = np.array(d.move_arm.call_args_list[2].kwargs["xyz"])
+        self.assertAlmostEqual(float(backoff_xyz[2] - goal[2]), 0., places=6)
+        self.assertAlmostEqual(float(np.linalg.norm(backoff_xyz[:2] - goal[:2])), .065, places=4)

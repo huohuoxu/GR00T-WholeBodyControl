@@ -314,3 +314,21 @@ python rua_test/rua_cli.py safe_recover --side left --retract-z-m .10 --retract-
 ```
 
 脚本在 `engage` 后等待 1.5 秒，再从 RGB-D 定位蓝瓶和紫盘，按需步行并重新定位，启用 FK 补偿和腕部对准，执行抓取、提起、原地验抓和放置。它持续监测 IMU 倾角、关节值和数据时效，并检查触觉保持、FK 抬升量、松手状态及蓝瓶与托盘的相对位置。失败时请求 `/abort`并以非零状态退出。可加 `--backend fallback` 单独检查 CPU 深度分割路径。
+
+---
+
+## 六、当前验证状态与已知问题
+
+### 验证基线（`feat/g1-edu-u8-gemini335-rua-sim`）
+
+- **Gate 1（离线单测 + 前端语法 + `5 ms / 1g` 物理微扰矩阵）**：`node --check`（[index.html](web_console/static/index.html)）与 `python -m unittest discover -s rua_test/tests -v` 共 **224/224** 全部通过（含 30/30 物理微扰矩阵与 S1–S3 回归单测）。
+- **Gate 2（默认 `[0, 0]` 起点、无 `RUA_INIT_XY` 瞬移的 C++ TRT SONIC + MuJoCo 7 组端到端实测）**：在 S1–S3 收口补丁之前的一轮独立实跑中，已稳定跑通 `run_sim_e2e_smoke.py`、`target_bottle (left, p1 -> target_tray)`、`target_cup (left, auto->p1)`、`target_apple (right, p2)`（4/7 完全通过，且前一轮已跑通 `target_cup p6` 与 `target_block p3` 完整抓放闭环）。最新 S1–S3 补丁已合入代码并通过 Gate 1 全部单测，但按当前节点冻结要求停止继续迭代，**尚未执行合入 S1–S3 后的最终一轮 7 组 SONIC 实跑复验**。
+
+### 已知问题与待办事项
+
+1. **`soft_adaptive`（P6）抬升转腕后 `verify_hold` 瞬态误报 `SLIPPED`（S1，已打补丁待实跑复验）**：`target_cup (p6)` 实测物理已稳定抓起悬空 `187.5 -> 188.4 mm` 满 1 s，但 `lift_hand(final=True)` 含 `15° -> 0°` 回正转腕，末段减速期触发 1 次机载防滑增流导致误判 `SLIPPED`。当前已在 `rua_test/skills/manipulation.py` 的 `verify_hold` 采样前增加 `0.6 s` best-effort `_wait_settled` 等待（单测已覆盖），待 SONIC 实跑复验。
+2. **近场低矮小目标头部相机底边盲区与 `fov_recovery` 步幅波动（S2，已打补丁待实跑复验）**：头部 Gemini 335（35° 俯角）在 `target_x < 0.335 m` 时，`3.6 cm` 高的 `target_block` 会贴近画面底边（row 479）掉出视场；SONIC 步态单步脉冲存在 `15–22 cm` 步幅方差与纯横移（`vx ≈ 0`）死区，此前二级 `fov_recovery` 大退步后再次前进易重入盲区并挤占 `max_steps` 预算。当前已在 `_walk_visual` 将低矮非下蹲目标引导点抬高至 `aim_x = 0.405 m`、对 `fov_recovery` 后所有正向步采用保守步幅、并将恢复步数与主步数预算解耦（单测已覆盖），待 SONIC 实跑复验。
+3. **中远距站姿放置高水瓶（`demo_rua_episode.py`）退手刮倒风险（S3，已打补丁待实跑复验）**：当底盘停在偏后位置（如 `x ≈ 0.17 m`）未触发 `place_squat` 时，站姿腕部微垂叠加原 `0.045 m` 短后撤 + `0.015 m` 同步上挑容易刮倒 `19 cm` 高水瓶（`tilt ≈ 85.8°`）；触发 `place_squat` 时可保持 `0.0°` 倾角平稳入盘。当前已将 `_select_place_squat` 的 `max_squat_x` 放宽至 `0.518 m`，并在真实运动学下对高圆柱（`extent_z >= 0.14 m`）改为 `0.065 m` 纯水平（`dz = 0`）退手脱出瓶身包络（单测已覆盖），待 SONIC 实跑复验。
+4. **视觉提示与分割后端限制**：默认无外部 VLM / 开放词检测器（`text_detector`）时，仅支持 7 类预置 HSV 颜色（`yellow`、`orange`、`cardboard`、`red`、`blue`、`purple`、`green`）；光照剧烈变化、反光或相近色干扰场景需通过外部 VLM/Skydive 传入 `point_uv` / `bbox_xyxy` 或注入 `text_detector`。
+5. **腕部视觉伺服（`enable_wrist_align`）默认关闭**：当前自主抓放链路默认依赖头部 RGB-D 预抓取重定位 + FK 柔顺补偿（`config.yaml` 中 `enable_wrist_align: false`）；如需启用腕部伺服，需确保目标完整落在腕部 640×480 视野与 6–25 cm 有效景深内。
+6. **真机 Sim-to-Real 台架标定待办**：当前下蹲骨盆后移拟合曲线（`_sonic_squat_shift`）、仿真力映射（`sim_force_to_norm`）、手指追随超程上限（`tracking_caps_1000`）及 Revo2 持续/峰值电流与近节指骨安全载荷均基于 MuJoCo 仿真标定，真机部署前必须在吊架保护下完成低速台架标定与安全验证。

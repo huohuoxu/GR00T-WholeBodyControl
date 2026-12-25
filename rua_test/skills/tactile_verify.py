@@ -229,13 +229,16 @@ class TactileVerify:
     def _verify_contacts(self, side, first, hold_check_s, resample, lift=None, obj_diameter_m=None):
         cfg = self.cfg["grasp_verify"]
         name = first["primitive"]
-        sustained = _evidence(first)
+        # When verifying after a lift/rotation, evaluate sustained contacts across the
+        # post-lift hold window rather than ANDing with the pre-lift finger pattern.
+        sustained = None if resample else _evidence(first)
         started = _grasped(first)
         last = first
         lost = False
         any_touch = any(first["contacts"])
         deadline = time.monotonic() + hold_check_s
         count = 0 if resample else 1
+        slip_ref = first["slip_events"]
         # A pre-lift baseline is not a post-lift observation.
         while True:
             remaining = deadline - time.monotonic()
@@ -256,10 +259,21 @@ class TactileVerify:
             last = sample
             count += 1
             any_touch |= any(sample["contacts"])
-            sustained = [a and b for a, b in zip(sustained, _evidence(sample))]
+            ev = _evidence(sample)
+            if sustained is None:
+                sustained = ev
+                # On soft_adaptive, the onboard slip reflex may boost hold current during
+                # lift/rotation and arrest micro-slip before the static hold check begins.
+                if (name == "soft_adaptive" and started and _grasped(sample)
+                        and sample["slip_events"] <= first["slip_events"] + 2):
+                    slip_ref = sample["slip_events"]
+            else:
+                sustained = [a and b for a, b in zip(sustained, ev)]
             if started and (not _grasped(sample)
-                            or sample["slip_events"] > first["slip_events"]):
+                            or sample["slip_events"] > slip_ref):
                 lost = True
+        if sustained is None:
+            sustained = _evidence(first)
         clocked = last.get("sample_seq") is not None or last.get("sim_time") is not None
         return _verdict(side, first, last, sustained, lost, any_touch, count, lift,
                         stable=count >= (3 if clocked else 1), obj_diameter_m=obj_diameter_m)

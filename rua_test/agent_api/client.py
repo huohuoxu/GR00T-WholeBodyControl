@@ -8,6 +8,7 @@ import urllib.request
 
 HINTS = {
     "UNREACHABLE": "CHECK_CLEARANCE_WALK_TO_REACH_AND_RELOCATE",
+    "APPROACH_TRACKING_SHORTFALL": "CHECK_CLEARANCE_WALK_TO_REACH_AND_RELOCATE",
     "EMPTY_GRASP": "RETRY_NUDGE_CLOSER",
     "PARTIAL_CONTACT": "RETRY_WRIST_ALIGN",
     "SLIPPED": "SWITCH_PRIMITIVE",
@@ -51,9 +52,17 @@ def envelope(tool, result, status=200, state=None):
     ok = result.get("ok") is True and 200 <= status < 300
     code = None if ok else _error_code(tool, result, status)
     summary = {k: (state or {}).get(k) for k in ("mode", "engaged", "sonic_connected")}
+    last = (result.get("stages") or [{}])[-1].get("result", {})
+    stage_hint = next(
+        (src.get("recovery_hint") for src in (result, last)
+         if isinstance(src, dict) and isinstance(src.get("recovery_hint"), str)
+         and src["recovery_hint"] not in ("", "NONE")),
+        None,
+    )
     return dict(ok=ok, tool=tool, error_code=code,
                 error=None if ok else result.get("error") or code,
-                recovery_hint="NONE" if ok else HINTS[code], result=result, state_summary=summary)
+                recovery_hint="NONE" if ok else (stage_hint or HINTS[code]),
+                result=result, state_summary=summary)
 
 
 def failure(tool, code, message):

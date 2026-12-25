@@ -26,7 +26,7 @@ _FIELDS = {
     "side": _choice("left", "right"),
     "preferred_arm": _choice("auto", "left", "right"),
     "palm_mode": _choice("side_envelope", "front_hook", "top_angled"),
-    "target_color": _choice("blue", "red", "yellow", "orange", "green", "purple"),
+    "target_color": _choice("blue", "red", "yellow", "orange", "green", "purple", "cardboard"),
     "target_prompt": dict(anyOf=[dict(type="string"), _POINT]),
     "target_xyz_or_obj3d": dict(anyOf=[_XYZ, _OBJ3D]),
     "obj_3d": _OBJ3D,

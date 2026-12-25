@@ -463,13 +463,13 @@ class G1KinematicsIK:
         dofs = self.body_dof_adrs[active]
         prior = q.copy()
         if tabletop and waist:
-            # Bias toward a bent elbow during lift so that later retraction
-            # doesn't exhaust the tighter waist limits at full extension.
+            # Bias toward a bent elbow and let waist pitch stay near zero via
+            # ik_waist_pitch_reg so SONIC's upright torso policy tracks cleanly.
             elbow = start + 3
             prior[elbow] = min(.75, q[elbow])
         prior, reg = prior[active], reg[active]
         # Tabletop pockets need sub-mm accuracy for wrist camera alignment.
-        task_weight = 5. if tabletop else 1.
+        task_weight = 15. if tabletop else 1.
         jp, jr = np.zeros((2, 3, self.model.nv))
 
         def evaluate(x, jac=False):

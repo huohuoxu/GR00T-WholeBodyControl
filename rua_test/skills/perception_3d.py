@@ -56,6 +56,37 @@ def _color_box(image, prompt, foreground=None):
     return x, y, x + w - 1, y + h - 1
 
 
+def _color_seed_and_box(image, prompt, depth_mm, valid, foreground=None):
+    color = "cardboard" if prompt in ("brown", "cardboard box") else prompt
+    if color not in COLOR_HSV_RANGES:
+        raise ValueError(TEXT_ERROR)
+    selected = color_mask(cv2.cvtColor(image, cv2.COLOR_BGR2HSV), color)
+    if foreground is not None:
+        selected &= foreground
+    contours, _ = cv2.findContours(selected, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    if not contours or max(map(cv2.contourArea, contours)) < 16:
+        raise ValueError(f"NO_COLOR_MATCH: {prompt}")
+    contour = max(contours, key=cv2.contourArea)
+    x, y, w, h = cv2.boundingRect(contour)
+    raw_box = (x, y, x + w - 1, y + h - 1)
+    cmask = np.zeros((h, w), dtype=np.uint8)
+    cv2.drawContours(cmask, [contour], -1, 1, thickness=-1, offset=(-x, -y))
+    rs, cs = np.nonzero((cmask > 0) & valid[y:y + h, x:x + w])
+    if len(rs) > 0:
+        dvals = depth_mm[y + rs, x + cs].astype(float)
+        dmed = float(np.median(dvals))
+        mad = float(np.median(np.abs(dvals - dmed)))
+        keep = np.abs(dvals - dmed) <= max(12.0, 2.5 * mad)
+        if np.any(keep):
+            rs, cs = rs[keep], cs[keep]
+        mr, mc = float(np.mean(rs)), float(np.mean(cs))
+        i = int(np.argmin((rs - mr) ** 2 + (cs - mc) ** 2))
+        seed = (int(x + cs[i]), int(y + rs[i]))
+    else:
+        seed = None
+    return seed, raw_box
+
+
 def _pixel(pair, w, h):
     u, v = pair
     if not (0 <= u <= w - 1 and 0 <= v <= h - 1):
@@ -201,13 +232,15 @@ class SegmenterBackend:
         negative = [_pixel(p, w, h) for p in (negative_points or [])]
         box = None
         color_prompt = False
+        color_seed = None
         if text_prompt and point is None and bbox_xyxy is None:
             if not isinstance(text_prompt, str):
                 raise ValueError("text_prompt must be a string")
             if self.text_detector is not None:
                 bbox_xyxy = self.text_detector(ego_bgr, text_prompt)
             if bbox_xyxy is None:
-                bbox_xyxy = _color_box(ego_bgr, text_prompt.strip().lower(), foreground)
+                color_seed, bbox_xyxy = _color_seed_and_box(
+                    ego_bgr, text_prompt.strip().lower(), depth_mm, valid, foreground)
                 color_prompt = True
         if bbox_xyxy is not None:
             x, y, x2, y2 = bbox_xyxy
@@ -227,13 +260,19 @@ class SegmenterBackend:
                 failure = str(exc)
             self.unload()
             self.status = f"SAM inference failed ({failure}), using depth_flood"
-        if foreground is not None:
+        if color_prompt:
+            u, v = color_seed if color_seed is not None else ((box[0] + box[2]) // 2, (box[1] + box[3]) // 2)
+            if foreground is not None and (foreground[v, u] or not valid[v, u]):
+                valid = valid & foreground
+            pad = max(6, min(64, round(0.4 * max(box[2] - box[0], box[3] - box[1]))))
+            padded = (max(0, box[0] - pad), max(0, box[1] - pad),
+                      min(w - 1, box[2] + pad), min(h - 1, box[3] + pad))
+            point, box = (u, v), padded
+        elif foreground is not None:
             # The dominant plane can itself be the top of a large prompted object.
             u, v = point or ((box[0] + box[2]) // 2, (box[1] + box[3]) // 2)
             if foreground[v, u] or not valid[v, u]:
-                valid &= foreground
-            if color_prompt and valid[v, u] and foreground[v, u]:
-                point, box = (u, v), None
+                valid = valid & foreground
         mask = self._flood(depth_mm, valid, point, negative, box)
         return mask, 0., "depth_flood", (perf_counter() - start) * 1000
 
